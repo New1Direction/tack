@@ -1,0 +1,16 @@
+{
+  "name": "minimal-harness",
+  "version": "0.2.0",
+  "type": "module",
+  "private": true,
+  "bin": { "tack": "src/index.ts", "mh": "src/index.ts" },
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.6.0"
+  }
+}

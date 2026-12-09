@@ -1,0 +1,84 @@
+export type ProviderName = "claude-api" | "openai-api" | "chatgpt-sub";
+
+export type ToolName = "read" | "edit" | "search" | "bash";
+
+export interface ToolDefinition {
+  name: ToolName;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface ToolResult {
+  tool_call_id: string;
+  name: string;
+  content: string;
+  is_error: boolean;
+}
+
+export type ImageMediaType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export interface ImagePart {
+  type: "image";
+  mediaType: ImageMediaType;
+  base64: string;
+  path: string;
+}
+
+export interface TextPart {
+  type: "text";
+  text: string;
+}
+
+export type ContentPart = TextPart | ImagePart;
+/** Original ordered provider blocks for a turn that carries reasoning state. */
+export type ProviderOutput = Record<string, unknown>[];
+
+/**
+ * Provider-neutral message. A user message serializes its toolResults
+ * before its content; an assistant message serializes content before toolCalls.
+ */
+export interface Message {
+  role: "user" | "assistant";
+  content: ContentPart[];
+  toolCalls?: ToolCall[];
+  toolResults?: ToolResult[];
+  providerOutput?: ProviderOutput;
+}
+
+/** inputTokens excludes cached tokens. Context size = input + cacheRead + cacheWrite. */
+export interface Usage {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+}
+
+export interface ModelResponse {
+  text: string;
+  toolCalls: ToolCall[];
+  providerOutput?: ProviderOutput;
+  usage: Usage;
+  /** "end": the model finished on its own. "max_tokens": output was cut off. */
+  stopReason: "end" | "max_tokens" | "other";
+  rawStopReason: string;
+}
+
+export interface Provider {
+  readonly name: ProviderName;
+  readonly model: string;
+  call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string): Promise<ModelResponse>;
+}
+
+export function emptyUsage(): Usage {
+  return { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+}
+
+export function contextTokens(u: Usage): number {
+  return u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens;
+}

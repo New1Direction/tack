@@ -1,0 +1,399 @@
+#!/usr/bin/env bun
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { TerminalChat } from "./terminal.ts";
+import { parseArgs } from "node:util";
+import { ExecutionLog } from "./log.ts";
+import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
+import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
+import { createProvider, DEFAULT_MODELS, PROVIDERS } from "./providers/index.ts";
+import { detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
+import { ToolRuntime } from "./tools.ts";
+import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
+import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
+
+export function buildSystemPrompt(logPath: string, transcriptPath: string, tools: ToolDefinition[], interactive = false): string {
+  const toolsList = tools.map((t) => t.name).join(", ");
+  return `You are a coding agent in a minimal runtime. A loop sends you this context, executes your tool calls, and appends their results. You choose the approach.
+Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enforces permissions and resource limits.
+The execution log at ${logPath} is read-only and records every tool call and its full result. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
+Your editable context lives at ${transcriptPath}. Cut what no longer helps; your version is sent next turn. The task block at the top is pinned. The execution log remains independent of context edits. To view an image, add ${IMAGE_PART_SYNTAX} to the transcript.
+After each turn, a meter reports turn, context size, tokens, cost and elapsed time.
+${interactive
+    ? "You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
+    : "This is an unattended run. Finish when the objective is verified, or when evidence shows further progress is blocked.\nA reply without a tool call ends the run. Report the result, its location, verification evidence and any unresolved limitations."}`;
+}
+
+const USAGE = `Tack
+
+  tack [options]                 Open a terminal chat
+  tack [options] "<task>"
+  tack login chatgpt [--port 1455] [--no-browser]
+  tack logout chatgpt
+  tack verify <path/to/execution.log.jsonl>
+
+Options
+  --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt). Default claude-api
+  --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}
+  --effort <level>       Tack recommends max for demanding tasks. Use xhigh if max is unavailable.
+                         Supported levels depend on the model. Omit for the provider default.
+  -w, --workspace <dir>  Default: current directory
+  --task-file <path>     Read the task from a file instead of the arguments
+  --max-turns <n>        Default 100
+  --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub)
+  --max-time <minutes>   Default 120
+  --bash-timeout <ms>    Default bash timeout. Default 120000
+  --max-tokens <n>       Output token cap per reply (claude-api). Default 32000
+  --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
+  --sandbox <mode>       workspace | log | none. Default workspace (falls back if the probe fails)
+  --no-network           Run bash without network (needs a sandbox)
+  --price <in,out[,cacheRead[,cacheWrite]]>  USD per million tokens, overrides the built-in table
+`;
+
+function fmtTok(n: number): string {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(n);
+}
+
+function fmtDur(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return h ? `${h}h${String(m).padStart(2, "0")}m` : m ? `${m}m${String(sec).padStart(2, "0")}s` : `${sec}s`;
+}
+
+function num(v: string | undefined, name: string, def: number): number {
+  if (v === undefined) return def;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`--${name} must be a positive number, got "${v}"`);
+  return n;
+}
+
+const err = (s: string) => process.stderr.write(`${s}\n`);
+
+async function main(): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: Bun.argv.slice(2),
+    options: {
+      provider: { type: "string" },
+      model: { type: "string" },
+      effort: { type: "string" },
+      workspace: { type: "string", short: "w" },
+      "task-file": { type: "string" },
+      "max-turns": { type: "string" },
+      "max-cost": { type: "string" },
+      "max-time": { type: "string" },
+      "bash-timeout": { type: "string" },
+      "max-tokens": { type: "string" },
+      "max-result-chars": { type: "string" },
+      sandbox: { type: "string" },
+      "no-network": { type: "boolean" },
+      price: { type: "string" },
+      port: { type: "string" },
+      "no-browser": { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+    allowPositionals: true,
+  });
+
+  if (values.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  const [cmd, arg] = positionals;
+  if (positionals.length === 2 && cmd === "login" && arg === "chatgpt") {
+    const c = await loginChatGPT({ port: values.port ? Number(values.port) : undefined, openBrowser: !values["no-browser"], log: err });
+    err(`Signed in${c.email ? ` as ${c.email}` : ""}. Token saved; it refreshes automatically.`);
+    return 0;
+  }
+  if (positionals.length === 2 && cmd === "logout" && arg === "chatgpt") {
+    err(logoutChatGPT() ? "Signed out." : "Was not signed in.");
+    return 0;
+  }
+  if (positionals.length === 2 && cmd === "verify" && arg) {
+    const r = ExecutionLog.verifyFile(arg);
+    if (r.ok) process.stdout.write(`OK: ${r.entries} entries, hash chain intact\n`);
+    else process.stdout.write(`FAIL after ${r.entries} good entries: ${r.error}\n`);
+    return r.ok ? 0 : 1;
+  }
+
+  if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
+    const name = (values.provider ?? "claude-api") as ProviderName;
+    if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
+    const chat = new TerminalChat(resolve(values.workspace ?? "."), values.model ?? DEFAULT_MODELS[name], values.effort);
+    try {
+      const task = await chat.read();
+      return task === null ? 0 : await run(values, task, chat);
+    } finally {
+      chat.close();
+    }
+  }
+  if (Bun.argv.length === 2) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  const task = values["task-file"] ? readFileSync(values["task-file"], "utf8").trim() : positionals.join(" ").trim();
+  if (!task) {
+    process.stderr.write(USAGE);
+    return 1;
+  }
+  return run(values, task);
+}
+
+type Values = Record<string, string | boolean | undefined>;
+
+async function run(values: Values, task: string, chat?: TerminalChat): Promise<number> {
+  const providerName = (values.provider ?? "claude-api") as ProviderName;
+  if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
+  const model = (values.model as string | undefined) ?? DEFAULT_MODELS[providerName];
+  const effort = values.effort as string | undefined;
+  const workspace = resolve((values.workspace as string | undefined) ?? ".");
+  if (!existsSync(workspace) || !statSync(workspace).isDirectory()) throw new Error(`workspace is not a directory: ${workspace}`);
+
+  const maxTurns = Math.floor(num(values["max-turns"] as string, "max-turns", 100));
+  const maxCost = num(values["max-cost"] as string, "max-cost", 5);
+  const maxTimeMs = num(values["max-time"] as string, "max-time", 120) * 60_000;
+  const bashTimeoutMs = Math.floor(num(values["bash-timeout"] as string, "bash-timeout", 120_000));
+  const maxTokens = Math.floor(num(values["max-tokens"] as string, "max-tokens", 32_000));
+  const maxResultChars = Math.floor(num(values["max-result-chars"] as string, "max-result-chars", 20_000));
+  const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : undefined;
+  const isSub = providerName === "chatgpt-sub";
+
+  // Run directory: <workspace>/.harness/runs/<id>/{transcript.md, log/execution.log.jsonl}
+  const harnessDir = join(workspace, ".harness");
+  mkdirSync(harnessDir, { recursive: true });
+  if (!existsSync(join(harnessDir, ".gitignore"))) writeFileSync(join(harnessDir, ".gitignore"), "*\n");
+  const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}`;
+  const runDir = join(harnessDir, "runs", runId);
+  mkdirSync(runDir, { recursive: true });
+  const log = new ExecutionLog(join(runDir, "log"));
+  const transcript = new Transcript(join(runDir, "transcript.md"), task, workspace);
+
+  // Sandbox: try the requested mode, prove it works, step down if it doesn't.
+  const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
+  if (!["workspace", "log", "none"].includes(requested)) throw new Error("--sandbox must be workspace, log or none");
+  const kind = detectSandboxKind();
+  const spec: SandboxSpec = { mode: requested, kind, workspace, logDir: log.dir, network: !values["no-network"] };
+  const warnings: string[] = [];
+  if (spec.mode !== "none" && !kind) {
+    warnings.push(`no OS sandbox found (${process.platform === "linux" ? "install bubblewrap" : "sandbox-exec missing"}); running bash unsandboxed`);
+    spec.mode = "none";
+  }
+  for (const mode of ["workspace", "log"] as const) {
+    if (spec.mode !== mode) continue;
+    const problem = probeSandbox(spec, runDir);
+    if (problem) {
+      warnings.push(`sandbox mode "${mode}" failed its probe (${problem}); stepping down`);
+      spec.mode = mode === "workspace" ? "log" : "none";
+    }
+  }
+  if (!spec.network && spec.mode === "none") {
+    warnings.push("--no-network needs a working sandbox; network stays on");
+    spec.network = true;
+  }
+
+  const runtime = new ToolRuntime({
+    workspace,
+    log,
+    sandbox: spec,
+    bashTimeoutMs,
+    maxResultChars,
+    maxCaptureBytes: 8 * 1024 * 1024,
+  });
+  const provider = createProvider(providerName, model, {
+    maxTokens,
+    onRetry: (info) => {
+      log.append({ event: "api_retry", ...info });
+      if (chat) chat.activity(`Retrying in ${fmtDur(info.waitMs)} · ${info.reason}`);
+      else err(`[harness] API retry ${info.attempt} in ${info.waitMs}ms: ${info.reason}`);
+    },
+  });
+  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat);
+  const knownPrice = lookupRates(model, priceOverride) !== null;
+  if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
+
+  log.append({
+    event: "run_start",
+    run_id: runId,
+    provider: providerName,
+    model,
+    effort,
+    workspace,
+    task,
+    sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network },
+    limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
+    warnings,
+    system_prompt: systemPrompt,
+    tools: runtime.definitions,
+  });
+  if (!chat) {
+    err(`[harness] provider=${providerName} model=${model} sandbox=${spec.mode}${spec.kind && spec.mode !== "none" ? `(${spec.kind})` : ""}${spec.network ? "" : " no-network"}`);
+    err(`[harness] transcript=${transcript.path}`);
+    err(`[harness] log=${log.path}`);
+  }
+  for (const w of warnings) {
+    if (chat) chat.activity(w);
+    else err(`[harness] warning: ${w}`);
+  }
+
+  const started = performance.now();
+  const total: Usage = emptyUsage();
+  let cost = 0;
+  let stopping = false;
+
+  const finish = (reason: string, extra: Record<string, unknown> = {}) => {
+    const killed = runtime.cleanup();
+    const intact = log.verifyNow();
+    log.append({
+      event: "run_end",
+      reason,
+      killed_process_groups: killed,
+      totals: total,
+      cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
+      elapsed_ms: Math.round(performance.now() - started),
+      log_tamper_events: log.tamperCount,
+      log_intact: intact,
+      ...extra,
+    });
+    if (log.tamperCount > 0) err(`[harness] warning: the execution log was modified ${log.tamperCount} time(s) during the run and restored`);
+  };
+
+  const onSignal = (sig: string) => {
+    if (stopping) process.exit(130);
+    stopping = true;
+    chat?.close();
+    err(`[harness] ${sig}: stopping`);
+    finish("interrupted", { signal: sig });
+    process.exit(130);
+  };
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+
+  const stop = (reason: string, message: string): number => {
+    chat?.close();
+    finish(reason);
+    err(`[harness] stopped: ${message}`);
+    process.stdout.write(`Run stopped by the runtime: ${message}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
+    return 2;
+  };
+
+  const reportedRepairs = new Set<string>();
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    const elapsed = performance.now() - started;
+    if (elapsed >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
+
+    let { messages, repairs } = transcript.load();
+    // Tell the agent what the runtime fixed in its transcript, once per distinct repair, in this same request.
+    const fresh = repairs.filter((r) => !reportedRepairs.has(r));
+    if (fresh.length) {
+      fresh.forEach((r) => reportedRepairs.add(r));
+      log.append({ event: "transcript_repair", turn, repairs: fresh });
+      transcript.appendNotes(fresh.map((r) => `transcript repaired: ${r}`));
+      ({ messages } = transcript.load());
+    }
+
+    let resp;
+    try {
+      resp = await provider.call(systemPrompt, messages, runtime.definitions, effort);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      chat?.close();
+      finish("provider_error", { error: msg, turn });
+      err(`[harness] provider error: ${msg}`);
+      process.stdout.write(`Run failed: provider error on turn ${turn}: ${msg.slice(0, 500)}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
+      return 1;
+    }
+
+    total.inputTokens += resp.usage.inputTokens;
+    total.cacheReadTokens += resp.usage.cacheReadTokens;
+    total.cacheWriteTokens += resp.usage.cacheWriteTokens;
+    total.outputTokens += resp.usage.outputTokens;
+    cost += estimateCostUsd(model, resp.usage, priceOverride) ?? 0;
+
+    log.append({
+      event: "model_turn",
+      turn,
+      stop_reason: resp.rawStopReason,
+      usage: resp.usage,
+      text: resp.text,
+      tool_calls: resp.toolCalls,
+    });
+
+    const notes: string[] = [];
+    const calls = [...resp.toolCalls];
+    if (resp.stopReason === "max_tokens" && calls.length) {
+      // The last call may be cut off mid-arguments. Running half an edit is worse than running nothing.
+      const cut = calls.pop()!;
+      notes.push(`your reply hit the output limit (${resp.rawStopReason}); the last tool call (${cut.name}) may be incomplete and was not run`);
+      log.append({ event: "tool_call_dropped", id: cut.id, name: cut.name, reason: resp.rawStopReason });
+    }
+    transcript.appendAssistant(resp.text, calls, resp.stopReason === "end" ? resp.providerOutput : undefined);
+
+    if (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0) {
+      if (chat) {
+        chat.reply(resp.text.trim());
+        chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
+      } else {
+        err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? `$${cost.toFixed(4)}` : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
+        process.stdout.write(`${resp.text.trim()}\n`);
+      }
+      if (chat) {
+        if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
+        if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached`);
+        const next = await chat.read();
+        if (next !== null) {
+          transcript.appendUser(next);
+          log.append({ event: "user_message", text: next });
+          continue;
+        }
+      }
+      finish("completed", { turn });
+      return 0;
+    }
+    if (calls.length === 0 && resp.toolCalls.length === 0) {
+      notes.push(`your reply stopped early (${resp.rawStopReason}) without a tool call; nothing was run and the run continues`);
+    }
+
+    const results = [];
+    if (chat && calls.length && resp.text.trim()) chat.reply(resp.text.trim());
+    for (const c of calls) {
+      if (chat) chat.activity(`${c.name}  ${String(c.arguments.command ?? c.arguments.pattern ?? c.arguments.path ?? "").slice(0, 140)}`);
+      else err(`[turn ${turn}] ${c.name} ${JSON.stringify(c.arguments).slice(0, 160)}`);
+      const result = await runtime.execute(c);
+      results.push(result);
+      if (chat && result.is_error) chat.activity(`${c.name} failed · ${result.content.slice(0, 180)}`);
+    }
+
+    const now = performance.now() - started;
+    const costStr = knownPrice
+      ? isSub
+        ? `~$${cost.toFixed(4)} API-equivalent (billed to ChatGPT plan)`
+        : `$${cost.toFixed(4)} of $${maxCost}`
+      : "unknown (no price for this model)";
+    // Transcript size including the results about to be appended (~80 bytes of header each).
+    const transcriptKb = (transcript.bytes() + results.reduce((n, r) => n + Buffer.byteLength(r.content) + 80, 0)) / 1024;
+    const meter =
+      `turn ${turn}/${maxTurns} | context ${fmtTok(contextTokens(resp.usage))} tokens (transcript ${transcriptKb.toFixed(1)} KB)` +
+      ` | tokens in ${fmtTok(contextTokens(total))} (cached ${fmtTok(total.cacheReadTokens)}) out ${fmtTok(total.outputTokens)}` +
+      ` | cost ${costStr} | elapsed ${fmtDur(now)} of ${fmtDur(maxTimeMs)}`;
+    transcript.appendResults(results, meter, notes);
+    if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
+    else err(`[meter] ${meter}`);
+
+    if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
+  }
+  return stop("max_turns", `turn limit of ${maxTurns} reached`);
+}
+
+if (import.meta.main) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((e) => {
+      err(`[harness] fatal: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    });
+}
