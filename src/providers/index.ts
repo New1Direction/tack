@@ -15,7 +15,7 @@ export const DEFAULT_MODELS: Record<ProviderName, string> = {
 export function createProvider(
   name: ProviderName,
   model: string,
-  opts: { maxTokens: number; onRetry: RetryOptions["onRetry"] },
+  opts: { maxTokens: number; onRetry: RetryOptions["onRetry"]; runId: string },
 ): Provider {
   switch (name) {
     case "claude-api": {
@@ -26,9 +26,9 @@ export function createProvider(
     case "openai-api": {
       const key = process.env.OPENAI_API_KEY;
       if (!key) throw new Error("OPENAI_API_KEY is not set.");
-      return new ResponsesProvider(name, model, { token: async () => key }, { onRetry: opts.onRetry });
+      return new ResponsesProvider(name, model, { token: async () => key }, { onRetry: opts.onRetry, cacheKey: opts.runId });
     }
     case "chatgpt-sub":
-      return new ResponsesProvider(name, model, new ChatGPTAuth(), { onRetry: opts.onRetry });
+      return new ResponsesProvider(name, model, new ChatGPTAuth(), { onRetry: opts.onRetry, cacheKey: opts.runId });
   }
 }

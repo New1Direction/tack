@@ -126,6 +126,11 @@ httpTest("openai-api: Responses SSE loop survives a dropped stream", async () =>
   expect(r.stdout).toContain("DONE openai");
   expect(r.stderr).toContain("stream ended early");
   expect(api.rec.bodies.length).toBe(3);
+  // index.ts passes the run ID: one key for every request of the run, equal to run_start.run_id.
+  const keys = new Set(api.rec.bodies.map((b) => b.prompt_cache_key));
+  expect(keys.size).toBe(1);
+  const start = JSON.parse(readFileSync(runPaths(api.rec.bodies[0]!).log, "utf8").split("\n")[0]!);
+  expect([...keys][0]).toBe(start.run_id);
 }, 60_000);
 
 httpTest("no sandbox: a bash write to the log is detected, undone and recorded", async () => {
