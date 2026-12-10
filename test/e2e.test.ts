@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
@@ -265,4 +266,44 @@ httpTest("--compact-at summarizes older turns once context passes the threshold 
   const end = entries.at(-1);
   const mainTurns = entries.filter(e => e.event === "model_turn").length;
   expect(end!.totals.outputTokens).toBe(30 * (mainTurns + 1));
+}, 60_000);
+
+/** One unattended run whose model asks to write a file outside the workspace, then stops. */
+async function escapeRun(extraArgs: string[]) {
+  const ws = tmpWorkspace();
+  const outsideDir = mkdtempSync(join(homedir(), ".tack-e2e-"));
+  const outside = join(outsideDir, "outside.txt");
+  let offered: string[] = [];
+  let turn = 0;
+  const api = responsesServer({ token: () => true,
+    script: body => {
+      if (++turn === 1) {
+        offered = body.tools.map((t: any) => t.name);
+        return [{ type: "function_call", call_id: "esc", name: "bash_outside_sandbox", arguments: JSON.stringify({ command: `touch '${outside}'`, reason: "update a shared config" }) }];
+      }
+      return [{ type: "message", content: [{ type: "output_text", text: "done" }] }];
+    },
+  });
+  try {
+    const r = await runCli([...extraArgs, "--provider", "openai-api", "-w", ws, "Update the config."], { OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: api.url }, ws);
+    expect(r.code).toBe(0);
+    const runs = join(ws, ".harness/runs");
+    return { offered, wrote: existsSync(outside), entries: readLog(join(runs, readdirSync(runs)[0]!, "log/execution.log.jsonl")) };
+  } finally {
+    api.stop();
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+}
+
+httpTest.skipIf(!hasSandbox)("unattended: a request to leave the sandbox is denied unless the run started with --approve-unsandboxed", async () => {
+  const denied = await escapeRun([]);
+  expect(denied.offered).toContain("bash_outside_sandbox");
+  expect(denied.wrote).toBe(false);
+  expect(denied.entries[0]!.sandbox.escape).toBe("deny");
+  expect(denied.entries.find(e => e.event === "sandbox_escape")).toMatchObject({ decision: "denied", decided_by: "unattended", reason: "update a shared config" });
+
+  const approved = await escapeRun(["--approve-unsandboxed"]);
+  expect(approved.wrote).toBe(true);
+  expect(approved.entries[0]!.sandbox.escape).toBe("approve_all");
+  expect(approved.entries.find(e => e.event === "sandbox_escape")).toMatchObject({ decision: "approved", decided_by: "flag" });
 }, 60_000);

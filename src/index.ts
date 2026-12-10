@@ -16,7 +16,8 @@ import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pric
 import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, PROVIDERS } from "./providers/index.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
-import { FileTools, ToolRuntime } from "./tools.ts";
+import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
+import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
 
@@ -61,6 +62,8 @@ Options
   --no-cut               Disable the cut command and its prompt guidance
   --compact-at <tokens>  Once context reaches this, summarize older turns and keep the last ~20k tokens
   --network              Enable tool network access (default off)
+  --approve-unsandboxed  Unattended runs only: approve every request to run a command outside the sandbox.
+                         Without it they are denied. In a terminal chat you are always asked.
   --no-network           Explicitly disable tool network access
   --price <in,out[,cacheRead[,cacheWrite]]>  USD per million tokens, overrides the built-in table
 `;
@@ -119,6 +122,7 @@ async function main(): Promise<number> {
       "no-cut": { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
+      "approve-unsandboxed": { type: "boolean" },
       "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
       price: { type: "string" },
@@ -160,7 +164,8 @@ async function main(): Promise<number> {
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
     const chat = new TerminalChat(resolve(values.workspace ?? "."), values.model ?? DEFAULT_MODELS[name], values.effort);
     try {
-      const task = await chat.read();
+      const task = await readChatMessage(chat, () =>
+        "Start a task first; the sandbox applies once a run starts. To start without it, run tack with --sandbox none --network.");
       return task === null ? 0 : await run(values, task, chat);
     } finally {
       chat.close();
@@ -180,7 +185,22 @@ async function main(): Promise<number> {
 
 type Values = Record<string, string | boolean | undefined>;
 
-type Chat = Pick<TerminalChat, "activity" | "event" | "close" | "reply" | "meter" | "read" | "toolCall" | "toolResult">;
+type Chat = Pick<TerminalChat, "activity" | "event" | "close" | "reply" | "meter" | "read" | "toolCall" | "toolResult"> &
+  Partial<Pick<TerminalChat, "approve">>;
+
+/** Reads the next chat message, handling /sandbox commands without sending them to the model. */
+async function readChatMessage(chat: Chat, onSandbox: (command: SandboxCommand) => string): Promise<string | null> {
+  for (;;) {
+    const text = await chat.read();
+    const command = text === null ? null : parseSandboxCommand(text);
+    if (command === null) return text;
+    try {
+      chat.activity(onSandbox(command));
+    } catch (e) {
+      chat.activity(e instanceof Error ? e.message : String(e));
+    }
+  }
+}
 export async function run(values: Values, task: string, chat?: Chat,
   prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>): Promise<number> {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
@@ -203,6 +223,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   if (!["workspace", "log", "none"].includes(requested)) throw new Error("--sandbox must be workspace, log or none");
   if (values.network && values["no-network"]) throw new Error("Conflicting network options");
   if (requested === "none" && !values.network) throw new Error("--sandbox none requires --network");
+  if (requested === "none" && values["approve-unsandboxed"]) throw new Error("--approve-unsandboxed has no effect with --sandbox none");
   if (requested !== "none") assertWorkspace(workspace);
   if (privateDirs().some(p => within(p, workspace))) throw new Error("Choose a workspace outside Tack's private config");
   // The Linux sandbox masks this directory before the first tool runs.
@@ -228,7 +249,12 @@ export async function run(values: Values, task: string, chat?: Chat,
   if (values["no-cut"] && values["cut-nudge"]) throw new Error("--cut-nudge requires cut to be enabled");
   const compactAt = values["compact-at"] === undefined ? undefined : Math.floor(num(values["compact-at"] as string, "compact-at", 0));
 
+  // Who may let one command out of the sandbox: the person in a chat, else the start flag, else nobody.
+  const approveEscape: ToolRuntimeOptions["approveEscape"] = chat?.approve
+    ? async (request) => ({ approved: await chat.approve!(request), by: "user" })
+    : values["approve-unsandboxed"] ? async () => ({ approved: true, by: "flag" }) : undefined;
   const runtime = new ToolRuntime({
+    approveEscape,
     workspace,
     log,
     sandbox: spec,
@@ -262,7 +288,8 @@ export async function run(values: Values, task: string, chat?: Chat,
     effort,
     workspace,
     task,
-    sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network },
+    sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network,
+      escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny" },
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
     warnings,
     system_prompt: systemPrompt,
@@ -422,7 +449,14 @@ export async function run(values: Values, task: string, chat?: Chat,
       if (chat) {
         if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
         if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached`);
-        const next = await chat.read();
+        const next = await readChatMessage(chat, (command) => {
+          if (command === "status") return `Sandbox is ${runtime.sandboxOn ? "on" : "off"}.`;
+          const on = command === "on";
+          if (!runtime.setSandbox(on)) return `Sandbox is already ${command}.`;
+          log.append({ event: "sandbox_change", mode: on ? spec.mode : "none", by: "user", turn });
+          transcript.appendNotes([sandboxNote(on)]);
+          return on ? "Sandbox on again." : "Sandbox off: commands now run with your full file and network access. Type /sandbox on to restore it.";
+        });
         if (next !== null) {
           transcript.appendUser(next);
           log.append({ event: "user_message", text: next });
