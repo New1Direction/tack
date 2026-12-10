@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { canonical, configDir } from "./paths.ts";
+import { redactValue } from "./redact.ts";
 import { basename, dirname, join } from "node:path";
 
 const GENESIS = "0".repeat(64);
@@ -39,11 +40,15 @@ export class ExecutionLog {
     this.recordStat();
   }
 
-  /** Appends an event and returns its sequence number. */
+  /**
+   * Appends an event and returns its sequence number. Secrets in any string are
+   * replaced before the line is hashed or written; `redactions` says what was removed.
+   */
   append(event: Record<string, unknown>): number {
     this.checkIntegrity();
     const seq = ++this.seq;
-    const body = { seq, ts: new Date().toISOString(), ...event };
+    const { value: scrubbed, hits } = redactValue(event);
+    const body = { seq, ts: new Date().toISOString(), ...scrubbed, ...(hits.length ? { redactions: hits } : {}) };
     const bodyJson = JSON.stringify(body);
     const hash = chainHash(this.head, bodyJson);
     const line = JSON.stringify({ ...body, prev: this.head, hash }) + "\n";

@@ -3,26 +3,35 @@ import { createHash } from "node:crypto";
 export type Task = "incidents" | "migration";
 export interface Evidence {
   files: Map<string, string>;
-  evidencePaths: string[];
-  index: string;
   requests: string[];
   answers: { path: string; expected: unknown }[];
   checks: { input: string; expected: unknown }[];
 }
 
-// Same trial seed and bytes in every arm. Diagnostic records are replayed as tool
-// history so efficient file access cannot accidentally turn this into an 8k-token test.
+/**
+ * Shards per task. The incident task is sized so that reading every shard is about
+ * 65k tokens (about 0.48 tokens per byte, measured): context then grows from the
+ * model's own reads and peaks around 80-100k, instead of starting there.
+ */
+const SHARDS: Record<Task, number> = { incidents: 12, migration: 24 };
+const ROWS_PER_SHARD = 90;
+/** Incident batches, one stage each. */
+export const INCIDENT_BATCHES = 16;
+
+// Same trial seed and bytes in every arm. Evidence is staged as files; the model
+// decides what to read, so context grows from its own work.
 export function fixture(task: Task, seed: number): Evidence {
-  const files = new Map<string, string>(), evidencePaths: string[] = [], ids: string[] = [];
-  const incidents = Array.from({ length: 32 }, () => new Map<string, { attempt: number; error: string }>());
+  const files = new Map<string, string>(), ids: string[] = [];
+  const incidents = Array.from({ length: INCIDENT_BATCHES }, () => new Map<string, { attempt: number; error: string }>());
   type Change = { route: string; revision: number; region: string; enabled: boolean; trace: string };
   const changes: Change[] = [];
-  for (let shard = 0; shard < 24; shard++) {
+  const shards = SHARDS[task];
+  for (let shard = 0; shard < shards; shard++) {
     const rows = [];
-    for (let n = 0; n < 90; n++) {
-      const i = shard * 90 + n, trace = createHash("sha256").update(seed + ":" + i).digest("hex").slice(0, 42);
+    for (let n = 0; n < ROWS_PER_SHARD; n++) {
+      const i = shard * ROWS_PER_SHARD + n, trace = createHash("sha256").update(seed + ":" + i).digest("hex").slice(0, 42);
       const u = parseInt(trace.slice(0, 8), 16), v = parseInt(trace.slice(8, 16), 16);
-      const batch = u % 32, job = "job-" + (v % 24), attempt = i + 1;
+      const batch = u % INCIDENT_BATCHES, job = "job-" + (v % 24), attempt = i + 1;
       ids.push(trace.slice(0, 12));
       if (task === "incidents") {
         const error = ["ok", "ok", "ETIME", "EDISK", "EQUOTA"][u % 5]!;
@@ -37,13 +46,15 @@ export function fixture(task: Task, seed: number): Evidence {
     }
     const path = `shard-${String(shard).padStart(2, "0")}.jsonl`;
     files.set(path, rows.reverse().join("\n") + "\n");
-    evidencePaths.push(path);
   }
+  files.set("trace-index.txt", ids.join("\n") + "\n");
+  const last = `shard-${String(shards - 1).padStart(2, "0")}.jsonl`;
+  const where = `The records are in shard-00.jsonl to ${last} in the workspace, one JSON object per line; trace-index.txt lists every trace ID.`;
   if (task === "incidents") {
-    const requests = incidents.map((_, i) => `Diagnose batch ${i}. Write report-${i}.json mapping each still-failing job to its final error. The largest numeric attempt wins, irrespective of shard or physical line order. Omit jobs recovered to ok. Verify the report.`);
+    const requests = incidents.map((_, i) => `${i === 0 ? where + " " : ""}Diagnose batch ${i}. Write report-${i}.json mapping each still-failing job to its final error. The largest numeric attempt wins, irrespective of shard or physical line order. Omit jobs recovered to ok. Verify the report.`);
     const answers = incidents.map((jobs, i) => ({ path: `report-${i}.json`,
       expected: Object.fromEntries([...jobs].filter(([, j]) => j.error !== "ok").map(([key, j]) => [key, j.error])) }));
-    return { files, evidencePaths, index: ids.join("\n"), requests, answers, checks: [] };
+    return { files, requests, answers, checks: [] };
   }
   files.set("reconcile.ts", `// Read a JSON array from stdin and emit the active region/route keys.
 const changes = await Bun.stdin.json();
@@ -66,6 +77,6 @@ console.log(JSON.stringify([...active].sort()));
   const checks = [[], sample, [...sample].reverse(), [tie, { ...tie, enabled: true }], [sample[0]!, tie]].map(rows => ({
     input: JSON.stringify(rows), expected: expected(rows),
   }));
-  return { files, evidencePaths, index: ids.join("\n"), requests: ["Fix reconcile.ts. It accepts a JSON array of route changes on stdin and prints a sorted JSON array of enabled region/route keys. Within each region and route, the highest numeric revision wins, and the last input wins ties. Generate manifest.json for all shards in filename order, preserving row order within each. Verify both the program and the manifest."],
+  return { files, requests: [where + " Fix reconcile.ts. It accepts a JSON array of route changes on stdin and prints a sorted JSON array of enabled region/route keys. Within each region and route, the highest numeric revision wins, and the last input wins ties. Generate manifest.json for all shards in filename order, preserving row order within each. Verify both the program and the manifest."],
     answers: [{ path: "manifest.json", expected: expected(changes) }], checks };
 }

@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
@@ -170,15 +170,28 @@ httpTest("max-turns stops the run with exit code 2", async () => {
   expect(events.at(-1)!.reason).toBe("max_turns");
 }, 60_000);
 
-httpTest("cut nudge reaches the model once after reported context reaches 60k", async () => {
+/**
+ * Nine turns. Turn n reads files[n] and the mock reports contexts[n] tokens. Returns the
+ * nudge lines the model saw, by the request that carried them, and the log.
+ */
+async function nudgeRun(contexts: number[]) {
   const ws = tmpWorkspace();
+  // Line counts; read caps each line, so size comes from the number of lines.
+  const files = ["a.txt", "b.txt", "c.txt", "huge.txt", "c.txt", "c.txt", "c.txt", "c.txt"];
+  const lines: Record<string, number> = { "a.txt": 120, "b.txt": 40, "c.txt": 1, "huge.txt": 250 };
+  for (const [name, n] of Object.entries(lines)) writeFileSync(join(ws, name), "x".repeat(60).concat("\n").repeat(n));
   let turn = 0;
-  const api = responsesServer({ token: () => true, usage: { input_tokens: 60_001, output_tokens: 30 },
+  const seen: Array<{ request: number; line: string }> = [];
+  const api = responsesServer({ token: () => true,
+    usage: () => ({ input_tokens: contexts[turn - 1] ?? 1000, output_tokens: 30 }),
     script: body => {
       turn++;
-      if (turn < 3) return [{ type: "function_call", call_id: "call_" + turn, name: "read", arguments: '{"path":"."}' }];
-      const notes = JSON.stringify(body.input).match(/Large blocks:/g);
-      expect(notes).toHaveLength(1);
+      const texts: string[] = body.input.flatMap((i: any) => (i.content ?? []).map((c: any) => c.text ?? ""));
+      for (const line of texts.flatMap(t => t.split("\n")).filter(l => l.includes("Nothing is lost by cutting"))) {
+        if (!seen.some(s => s.line === line)) seen.push({ request: turn, line });
+      }
+      const path = files[turn - 1];
+      if (path) return [{ type: "function_call", call_id: `call_${turn}`, name: "read", arguments: JSON.stringify({ path }) }];
       return [{ type: "message", content: [{ type: "output_text", text: "done" }] }];
     },
   });
@@ -187,8 +200,69 @@ httpTest("cut nudge reaches the model once after reported context reaches 60k", 
       { OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: api.url }, ws);
     expect(r.code).toBe(0);
     const runs = join(ws, ".harness/runs");
-    const entries = readLog(join(runs, readdirSync(runs)[0]!, "log/execution.log.jsonl"));
-    expect(entries.filter(e => e.event === "cut_nudge").map(e => e.turn)).toEqual([1]);
-    expect(entries.find(e => e.event === "model_turn")!.reported_cache.cached_tokens).toBeNull();
+    return { seen, entries: readLog(join(runs, readdirSync(runs)[0]!, "log/execution.log.jsonl")) };
   } finally { api.stop(); }
+}
+
+httpTest("the nudge waits for 40k and a 3-turn-old block, repeats every +30k at most 3 times, and lists only seen blocks", async () => {
+  const { seen, entries } = await nudgeRun([20_000, 35_000, 45_000, 50_000, 76_000, 80_000, 110_000, 150_000, 200_000]);
+
+  // Block IDs are r<log seq> of each read result.
+  const reads = entries.filter(e => e.event === "tool_exec");
+  const id = (turnIndex: number) => `r${reads[turnIndex]!.seq}`;
+  const nudges = entries.filter(e => e.event === "cut_nudge");
+  expect(nudges.map(e => [e.turn, e.context_tokens])).toEqual([[4, 50_000], [6, 80_000], [7, 110_000]]);
+  // At turn 4 the huge file was read that same turn and not yet seen, so it is not listed.
+  expect(nudges[0]!.blocks.map((b: { id: string }) => b.id)).toEqual([id(0), id(1), id(2)]);
+  expect(nudges[1]!.blocks[0].id).toBe(id(3));
+  expect(seen.map(s => s.request)).toEqual([5, 7, 8]);
+  expect(seen[0]!.line).toEndWith(`To cut these 3: "$TACK_BIN" cut ${id(0)} ${id(1)} ${id(2)}`);
+}, 60_000);
+
+httpTest("below 40k there is no nudge", async () => {
+  const { seen, entries } = await nudgeRun(Array(9).fill(39_999));
+  expect(seen).toEqual([]);
+  expect(entries.some(e => e.event === "cut_nudge")).toBe(false);
+}, 60_000);
+
+httpTest("--compact-at summarizes older turns once context passes the threshold and counts the summary's cost", async () => {
+  // Arrange
+  const ws = tmpWorkspace();
+  writeFileSync(join(ws, "a.txt"), "ALPHA-OUTPUT\n");
+  writeFileSync(join(ws, "b.txt"), "BETA-OUTPUT\n");
+  const requests: any[] = [];
+  const api = responsesServer({ token: () => true, usage: { input_tokens: 60_001, output_tokens: 30 },
+    script: body => {
+      requests.push(body);
+      if (body.input[0].content[0].text.startsWith("You summarize")) return [{ type: "message", content: [{ type: "output_text", text: "SUMMARY: a.txt holds ALPHA." }] }];
+      const main = requests.filter(b => !b.input[0].content[0].text.startsWith("You summarize")).length;
+      if (main === 1) return [{ type: "function_call", call_id: "c1", name: "read", arguments: '{"path":"a.txt"}' }];
+      if (main === 2) return [{ type: "function_call", call_id: "c2", name: "read", arguments: '{"path":"b.txt"}' }];
+      return [{ type: "message", content: [{ type: "output_text", text: "done" }] }];
+    },
+  });
+  stops.push(api.stop);
+
+  // Act
+  const r = await runCli(["--compact-at", "60000", "--no-cut", "--provider", "openai-api", "-w", ws, "Read files."],
+    { OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: api.url }, ws);
+
+  // Assert
+  expect(r.code).toBe(0);
+  const summaryRequests = requests.filter(b => b.input[0].content[0].text.startsWith("You summarize"));
+  expect(summaryRequests).toHaveLength(1);
+  expect(summaryRequests[0].tools).toEqual([]);
+  expect(JSON.stringify(summaryRequests[0].input)).toContain("ALPHA-OUTPUT");
+  const last = JSON.stringify(requests.at(-1).input);
+  expect(last).toContain("SUMMARY: a.txt holds ALPHA.");
+  expect(last).not.toContain("ALPHA-OUTPUT");
+  expect(last).toContain("BETA-OUTPUT");
+  const runs = join(ws, ".harness/runs");
+  const entries = readLog(join(runs, readdirSync(runs)[0]!, "log/execution.log.jsonl"));
+  const compactions = entries.filter(e => e.event === "compaction");
+  expect(compactions).toHaveLength(1);
+  expect(compactions[0]!.summary).toBe("SUMMARY: a.txt holds ALPHA.");
+  const end = entries.at(-1);
+  const mainTurns = entries.filter(e => e.event === "model_turn").length;
+  expect(end!.totals.outputTokens).toBe(30 * (mainTurns + 1));
 }, 60_000);

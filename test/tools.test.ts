@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
-import { detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "../src/sandbox.ts";
+import { detectSandboxKind, probeSandbox, wrapCommand, type SandboxMode, type SandboxSpec } from "../src/sandbox.ts";
 import { ToolRuntime } from "../src/tools.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { PNG_1X1, tmpWorkspace } from "./helpers.ts";
@@ -209,4 +209,67 @@ test.skipIf(!hasSandbox)("workspace policy protects install directories, Git met
     if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
     if (oldConfig === undefined) delete process.env.MH_CONFIG_DIR; else process.env.MH_CONFIG_DIR = oldConfig;
   }
+});
+
+/** A workspace laid out like a real run: an earlier sealed run and the current one under .harness/runs. */
+function setupRuns(mode: SandboxMode) {
+  const ws = tmpWorkspace();
+  const runs = join(ws, ".harness", "runs");
+  const old = join(runs, "old-run");
+  mkdirSync(join(old, "log"), { recursive: true });
+  writeFileSync(join(old, "log", "execution.log.jsonl"), "{\"seq\":1}\n");
+  writeFileSync(join(old, "transcript.md"), "old\n");
+  const current = join(runs, "current-run");
+  const log = new ExecutionLog(join(current, "log"));
+  writeFileSync(join(current, "transcript.md"), "current\n");
+  const spec: SandboxSpec = { mode, kind: mode === "none" ? null : detectSandboxKind(), workspace: ws, logDir: log.dir, network: mode === "none" };
+  const rt = new ToolRuntime({ workspace: ws, log, sandbox: spec, bashTimeoutMs: 10_000, maxResultChars: 2000, maxCaptureBytes: 1 << 20 });
+  let n = 0;
+  const call = (name: string, args: Record<string, unknown>) => rt.execute({ id: `c${++n}`, name, arguments: args });
+  return { ws, runs, old, current, call, spec };
+}
+
+test.skipIf(!hasSandbox)("sandbox: earlier runs are read-only; the current run's transcript stays writable", async () => {
+  // Arrange
+  const { runs, old, current, call, spec } = setupRuns("workspace");
+  expect(probeSandbox(spec, current)).toBeNull();
+  const oldLog = join(old, "log", "execution.log.jsonl");
+
+  // Act
+  const r = await call("bash", { command: [
+    `echo forged >> '${oldLog}' && echo log-written`,
+    `echo forged >> '${join(old, "transcript.md")}' && echo transcript-written`,
+    `touch '${join(runs, "fake-run")}' && echo run-created`,
+    `rm -rf '${old}' && echo old-removed`,
+    `echo edited >> '${join(current, "transcript.md")}' && echo current-ok`,
+  ].join("; ") });
+  const e = await call("edit", { path: join(old, "transcript.md"), new_text: "x" });
+
+  // Assert
+  expect(r.content).toContain("current-ok");
+  for (const forbidden of ["log-written", "transcript-written", "run-created", "old-removed"]) expect(r.content).not.toContain(forbidden);
+  expect(readFileSync(oldLog, "utf8")).toBe("{\"seq\":1}\n");
+  expect(existsSync(join(runs, "fake-run"))).toBe(false);
+  expect(e.is_error).toBe(true);
+  expect(e.content).toContain("earlier run");
+});
+
+test("file tools refuse earlier runs even without the OS sandbox", async () => {
+  const { old, current, call } = setupRuns("none");
+  const e = await call("edit", { path: join(old, "log", "execution.log.jsonl"), new_text: "x" });
+  expect(e.is_error).toBe(true);
+  expect(e.content).toContain("earlier run");
+  const ok = await call("edit", { path: join(current, "notes.md"), new_text: "x" });
+  expect(ok.is_error).toBe(false);
+});
+
+test("bwrap policy mounts earlier runs read-only, then the current run writable, then its log read-only", () => {
+  const { spec, ...paths } = setupRuns("workspace");
+  const runs = realpathSync(paths.runs), current = realpathSync(paths.current);
+  const argv = wrapCommand({ ...spec, kind: "bwrap" }, ["true"]);
+  const mount = (flag: string, path: string) => argv.findIndex((a, i) => a === flag && argv[i + 1] === path && argv[i + 2] === path);
+  const runsRo = mount("--ro-bind", runs), currentRw = mount("--bind", current), logRo = mount("--ro-bind", join(current, "log"));
+  expect(runsRo).toBeGreaterThan(-1);
+  expect(currentRw).toBeGreaterThan(runsRo);
+  expect(logRo).toBeGreaterThan(currentRw);
 });
