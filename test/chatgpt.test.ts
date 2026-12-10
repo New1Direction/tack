@@ -1,19 +1,27 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { authServer, responsesServer } from "./mock-apis.ts";
 import { CLI, runCli, tmpWorkspace } from "./helpers.ts";
+import { hasLoopback } from "./host.ts";
 
-const auth = authServer();
+const loginTest = test.skipIf(!hasLoopback);
+let auth: ReturnType<typeof authServer>;
 const configDir = tmpWorkspace("mh-cfg-");
-const env = { MH_CONFIG_DIR: configDir, MH_CHATGPT_AUTH_BASE: auth.url };
-afterAll(() => auth.stop());
+const env = { MH_CONFIG_DIR: configDir, MH_CHATGPT_AUTH_BASE: "" };
+beforeAll(() => {
+  if (hasLoopback) {
+    auth = authServer();
+    env.MH_CHATGPT_AUTH_BASE = auth.url;
+  }
+});
+afterAll(() => auth?.stop());
 
 const credsFile = join(configDir, "chatgpt.json");
 const creds = () => JSON.parse(readFileSync(credsFile, "utf8"));
 
-test("login chatgpt: PKCE + dynamic registration + loopback callback", async () => {
-  const proc = Bun.spawn(["bun", "run", CLI, "login", "chatgpt", "--no-browser", "--port", "18455"], {
+loginTest("login chatgpt: PKCE + dynamic registration + loopback callback", async () => {
+  const proc = Bun.spawn(["bun", "run", CLI, "login", "chatgpt", "--no-browser", "--port", "0"], {
     env: { ...process.env, ...env },
     stdout: "pipe",
     stderr: "pipe",
@@ -36,7 +44,7 @@ test("login chatgpt: PKCE + dynamic registration + loopback callback", async () 
   expect(p.get("client_id")).toBe("dynamic_agent_client");
   expect(p.get("agent_name_hint")).toBe("minimal-harness");
   expect(p.get("ext_agent_host_id")).toMatch(/^urn:uuid:[0-9a-f-]{36}$/);
-  expect(p.get("redirect_uri")).toBe("http://127.0.0.1:18455/auth/callback");
+  expect(p.get("redirect_uri")).toMatch(/^http:\/\/127\.0\.0\.1:[1-9]\d*\/auth\/callback$/);
   expect(p.get("scope")).toContain("chatgpt.tokens.use.direct");
   expect(p.get("code_challenge_method")).toBe("S256");
 
@@ -47,7 +55,7 @@ test("login chatgpt: PKCE + dynamic registration + loopback callback", async () 
   expect(statSync(credsFile).mode & 0o777).toBe(0o600);
 }, 30_000);
 
-test("chatgpt-sub: expired token refreshes; revoked token triggers refresh after 401", async () => {
+loginTest("chatgpt-sub: expired token refreshes; revoked token triggers refresh after 401", async () => {
   const ws = tmpWorkspace("mh-e2e-sub-");
   const api = responsesServer({
     token: auth.validToken,
@@ -81,7 +89,7 @@ test("chatgpt-sub: expired token refreshes; revoked token triggers refresh after
   }
 }, 60_000);
 
-test("parallel processes sharing one sign-in refresh only once", async () => {
+loginTest("parallel processes sharing one sign-in refresh only once", async () => {
   writeFileSync(credsFile, JSON.stringify({ ...creds(), expires_at: Date.now() - 1000 }));
   const before = auth.st.refreshCount;
   const script = `

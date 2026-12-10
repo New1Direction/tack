@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "../src/sandbox.ts";
 import { ToolRuntime } from "../src/tools.ts";
+import { hasLoopback, hasSandbox } from "./host.ts";
 import { PNG_1X1, tmpWorkspace } from "./helpers.ts";
 
 function setup(mode: SandboxMode = "none", network = true) {
@@ -16,7 +18,22 @@ function setup(mode: SandboxMode = "none", network = true) {
   return { ws, log, rt, call, spec };
 }
 
-const hasSandbox = detectSandboxKind() !== null;
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+async function expectChildGone(ws: string) {
+  const pid = Number(readFileSync(join(ws, "child.pid"), "utf8"));
+  expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+  for (let i = 0; i < 50 && isRunning(pid); i++) await Bun.sleep(20);
+  expect(isRunning(pid)).toBe(false);
+}
 
 test("read: numbered lines, paging, directories, binary refusal, image hint", async () => {
   const { ws, call } = setup();
@@ -79,27 +96,30 @@ test("bash: exit code, stderr, secrets removed from env", async () => {
 });
 
 test("bash: timeout kills the whole process group, including children holding the pipe", async () => {
-  const { call } = setup();
+  const { call, ws } = setup();
   const t0 = performance.now();
-  const r = await call("bash", { command: "sleep 30 & sleep 31; echo never", timeout_ms: 1500 });
+  const r = await call("bash", { command: "sleep 30 & echo $! > child.pid; wait; echo never", timeout_ms: 1500 });
   expect(performance.now() - t0).toBeLessThan(6000);
   expect(r.is_error).toBe(true);
   expect(r.content).toContain("TIMEOUT");
-  const ps = Bun.spawnSync(["pgrep", "-f", "sleep 3[01]"]).stdout.toString().trim();
-  expect(ps).toBe("");
+  await expectChildGone(ws);
 });
 
 test("bash: a background child holding stdout does not hang the call; cleanup kills it", async () => {
-  const { call, rt } = setup();
-  const t0 = performance.now();
-  const r = await call("bash", { command: "(sleep 42; echo late) & echo started" });
-  expect(performance.now() - t0).toBeLessThan(3000);
-  expect(r.content).toContain("started");
-  expect(r.content).toContain("background process");
-  expect(Bun.spawnSync(["pgrep", "-f", "sleep 42"]).stdout.toString().trim()).not.toBe("");
-  rt.cleanup();
-  await Bun.sleep(200);
-  expect(Bun.spawnSync(["pgrep", "-f", "sleep 42"]).stdout.toString().trim()).toBe("");
+  const { call, rt, ws } = setup();
+  try {
+    const t0 = performance.now();
+    const r = await call("bash", { command: "sleep 42 & echo $! > child.pid; echo started" });
+    expect(performance.now() - t0).toBeLessThan(3000);
+    expect(r.content).toContain("started");
+    expect(r.content).toContain("background process");
+    const pid = Number(readFileSync(join(ws, "child.pid"), "utf8"));
+    expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+    expect(isRunning(pid)).toBe(true);
+  } finally {
+    rt.cleanup();
+  }
+  await expectChildGone(ws);
 });
 
 test("long output is cut in the transcript but kept in the log", async () => {
@@ -127,18 +147,32 @@ test.skipIf(!hasSandbox)("sandbox log mode: bash cannot write the log", async ()
 test.skipIf(!hasSandbox)("sandbox workspace mode: writes outside the workspace fail, inside succeed", async () => {
   const { call, ws, spec } = setup("workspace");
   expect(probeSandbox(spec, spec.workspace)).toBeNull();
-  const outside = `/root/.mh-test-outside-${process.pid}`;
-  const r = await call("bash", { command: `touch inside.txt && echo in-ok; touch ${outside} && echo out-ok` });
-  expect(r.content).toContain("in-ok");
-  expect(r.content).not.toContain("out-ok");
-  expect(existsSync(join(ws, "inside.txt"))).toBe(true);
-  expect(existsSync(outside)).toBe(false);
-  const e = await call("edit", { path: outside, new_text: "x" });
-  expect(e.content).toContain("outside the workspace");
+  const outsideDir = mkdtempSync(join(homedir(), ".tack-test-"));
+  try {
+    const outside = join(outsideDir, "outside.txt");
+    const quoted = "'" + outside.replaceAll("'", "'\\''") + "'";
+    const r = await call("bash", { command: `touch inside.txt && echo in-ok; touch ${quoted} && echo out-ok` });
+    expect(r.content).toContain("in-ok");
+    expect(r.content).not.toContain("out-ok");
+    expect(existsSync(join(ws, "inside.txt"))).toBe(true);
+    expect(existsSync(outside)).toBe(false);
+    const e = await call("edit", { path: outside, new_text: "x" });
+    expect(e.content).toContain("outside the workspace");
+  } finally {
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
 });
 
-test.skipIf(!hasSandbox)("sandbox --no-network blocks network", async () => {
-  const { call } = setup("log", false);
-  const r = await call("bash", { command: "ip -o link 2>/dev/null | grep -v ' lo:' | wc -l; (exec 3<>/dev/tcp/1.1.1.1/80) 2>&1 | head -1" });
-  expect(r.content).toMatch(/unreachable|Network|connect/i);
+test.skipIf(!hasSandbox || !hasLoopback)("sandbox --no-network blocks a reachable loopback server", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+  try {
+    const command = `exec 3<>/dev/tcp/127.0.0.1/${server.port}`;
+    const allowed = await setup("log", true).call("bash", { command });
+    expect(allowed.content).toStartWith("exit_code: 0");
+    const blocked = await setup("log", false).call("bash", { command });
+    expect(blocked.content).toMatch(/^exit_code: [1-9]\d*/);
+    expect(blocked.content).toMatch(/not permitted|permission denied|unreachable|refused/i);
+  } finally {
+    server.stop(true);
+  }
 });
