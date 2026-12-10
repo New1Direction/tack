@@ -72,6 +72,20 @@ function shorten(b: Block, body: string): string {
   return changed ? JSON.stringify(args) + (nl === -1 ? "" : body.slice(nl)) : body;
 }
 
+export interface BlockSize { id: string; tool: string; chars: number }
+
+/** The n largest tool blocks that can still be cut, biggest first, optionally only those whose log seq passes `include`. */
+export function largestBlocks(path: string, n: number, include: (seq: number) => boolean = () => true): BlockSize[] {
+  const text = readTranscript(path);
+  return blocks(text, path)
+    .filter(b => include(Number(b.seq)))
+    .map(b => ({ b, body: text.slice(b.start, b.end) }))
+    .filter(({ b, body }) => shorten(b, body) !== body)
+    .map(({ b, body }) => ({ id: blockId(b), tool: b.tool, chars: body.length }))
+    .sort((x, y) => y.chars - x.chars)
+    .slice(0, n);
+}
+
 const HELP = `tack cut [--transcript FILE] --list | ID...
 List completed tool blocks or shorten their bodies. cN selects arguments, rN selects output.
 after_tokens_est estimates transcript text after the block at four UTF-8 bytes per token.

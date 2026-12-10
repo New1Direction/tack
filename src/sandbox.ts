@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, mkdirSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { canonical, homePaths, privateDirs, within } from "./paths.ts";
 
 export type SandboxMode = "none" | "log" | "workspace";
@@ -22,6 +22,17 @@ export function detectSandboxKind(): SandboxKind {
 }
 
 export const scratchDir = (s: SandboxSpec) => join(dirname(s.logDir), "tmp");
+
+/**
+ * For a run laid out as <workspace>/.harness/runs/<id>/log, the runs directory and the
+ * current run. Every other run in there is history: read-only to the agent, so search
+ * over old logs can trust them. Other layouts (tests, eval probes) have no history to lock.
+ */
+export function runHistory(s: SandboxSpec): { runs: string; current: string } | null {
+  const log = canonical(s.logDir), current = dirname(log), runs = dirname(current);
+  if (basename(log) !== "log" || runs !== join(canonical(s.workspace), ".harness", "runs")) return null;
+  return { runs, current };
+}
 
 function gitPaths(workspace: string): string[] {
   const paths = new Set<string>();
@@ -63,6 +74,10 @@ export function checkPath(spec: SandboxSpec, path: string, write = false): strin
   if (privateDirs().some(dir => within(dir, p))) throw new Error("Permission denied: private Tack state");
   if (!write) return p;
   if (within(canonical(spec.logDir), p)) throw new Error("Permission denied: read-only execution log");
+  const history = runHistory(spec);
+  if (history && within(history.runs, p) && !within(history.current, p)) {
+    throw new Error("Permission denied: earlier runs are read-only");
+  }
   if (spec.mode === "none") return p;
   if (p.split("/").some(part => part.toLowerCase() === ".git") ||
       [...homeDirs(), ...gitPaths(canonical(spec.workspace))].some(dir => within(dir, p))) {
@@ -84,11 +99,14 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   if (!existsSync(scratch)) mkdirSync(scratch, { mode: 0o700 });
   if (canonical(scratch) !== join(run, "tmp")) throw new Error("Unsafe sandbox scratch directory");
   const privatePaths = privateDirs();
+  const history = runHistory(spec);
   const locked = [...new Set([log, ...gitPaths(ws), ...homeDirs()])];
   if (spec.kind === "sandbox-exec") {
     const rules = ["(version 1)", "(allow default)", "(deny file-write*)",
       `(allow file-write* (subpath ${quote(ws)}) (subpath ${quote(canonical(scratch))}) (literal "/dev/null") (literal "/dev/zero") (regex #"^/dev/fd/"))`,
       '(deny file-write* (regex #"(^|/)[.][gG][iI][tT](/|$)"))',
+      // Earlier runs are read-only; only the current run (transcript, scratch) stays writable.
+      ...(history ? [`(deny file-write* (subpath ${quote(history.runs)}))`, `(allow file-write* (subpath ${quote(history.current)}))`] : []),
       ...locked.map(p => `(deny file-write* (subpath ${quote(p)}))`),
       ...privatePaths.map(p => `(deny file-read* file-write* (subpath ${quote(p)}))`)];
     // Keep the trusted names of the run, its log, and other protected directories stable.
@@ -109,7 +127,8 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   // Pin ancestors as mount points so their names cannot be replaced during the run.
   const parents = [];
   for (let p = run; p !== ws && within(ws, p); p = dirname(p)) parents.unshift(p);
-  for (const p of parents) args.push("--bind", p, p);
+  // The runs directory is mounted read-only and the current run is mounted writable over it.
+  for (const p of parents) args.push(p === history?.runs ? "--ro-bind" : "--bind", p, p);
   if (!spec.network) args.push("--unshare-net");
   // Linux mount policy is path based. Include existing nested repositories and
   // linked worktrees below writable roots before granting control to the shell.
