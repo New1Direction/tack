@@ -111,7 +111,10 @@ export class ResponsesProvider implements Provider {
     readonly name: ProviderName,
     readonly model: string,
     private readonly auth: ResponsesAuth,
-    private readonly retry: Pick<RetryOptions, "onRetry">,
+    private readonly opts: Pick<RetryOptions, "onRetry"> & {
+      /** Sent as prompt_cache_key on every request so turns of one run share a cache shard. */
+      cacheKey: string;
+    },
     private readonly baseUrl = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
   ) {}
 
@@ -124,6 +127,7 @@ export class ResponsesProvider implements Provider {
       tools: tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.input_schema })),
       store: false,
       stream: true,
+      prompt_cache_key: this.opts.cacheKey,
     });
 
     let refreshed = false;
@@ -137,7 +141,7 @@ export class ResponsesProvider implements Provider {
             headers: { "content-type": "application/json", authorization: `Bearer ${await this.auth.token()}` },
             body,
           }),
-          { label: this.name, ...this.retry },
+          { label: this.name, onRetry: this.opts.onRetry },
         );
       } catch (e) {
         if (e instanceof HttpError && e.status === 401 && !refreshed && this.auth.onUnauthorized) {
@@ -175,7 +179,7 @@ export class ResponsesProvider implements Provider {
       }
       if (final) return parseResponse(final);
       if (streamAttempt >= 2) throw new Error(`${this.name}: stream ended without response.completed (3 attempts)`);
-      this.retry.onRetry?.({ attempt: streamAttempt + 1, waitMs: 1000, reason: "stream ended early" });
+      this.opts.onRetry?.({ attempt: streamAttempt + 1, waitMs: 1000, reason: "stream ended early" });
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
