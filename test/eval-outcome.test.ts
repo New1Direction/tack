@@ -41,12 +41,17 @@ test("--max-cost defaults to 3 and must be a positive number", () => {
   }
 });
 
-test("defaults are the budget-safe pilot: one incidents trial per arm on chatgpt-sub", () => {
-  expect(parseEvalArgs([])).toEqual({ provider: "chatgpt-sub", model: "gpt-6.2-sol", maxCost: 3, trials: 1, tasks: ["incidents"], resume: undefined });
+test("defaults are the budget-safe pilot: one postmortem trial per arm on chatgpt-sub", () => {
+  expect(parseEvalArgs([])).toEqual({ provider: "chatgpt-sub", model: "gpt-6.2-sol", maxCost: 3, trials: 1, tasks: ["postmortem"], arms: ["off", "nudge", "summary"], resume: undefined });
 });
 
 test("--trials and --tasks are validated", () => {
   expect(parseEvalArgs(["--trials", "3", "--tasks", "incidents,migration"])).toMatchObject({ trials: 3, tasks: ["incidents", "migration"] });
   for (const bad of ["0", "1.5", "11", "x"]) expect(() => parseEvalArgs([`--trials=${bad}`])).toThrow(/--trials must be/);
   expect(() => parseEvalArgs(["--tasks", "incidents,other"])).toThrow(/--tasks must be/);
+});
+
+test("--arms runs a subset, in the canonical order", () => {
+  expect(parseEvalArgs(["--arms", "summary,off"]).arms).toEqual(["off", "summary"]);
+  expect(() => parseEvalArgs(["--arms", "off,on"])).toThrow(/--arms must be/);
 });

@@ -31,11 +31,12 @@ export function shouldNudge({ contextNow, turn, firedAt, blockTurns }: NudgeStat
 
 const kTokens = (n: number) => `${Math.round(n / 1000)}k`;
 
-export function cutNudge(contextNow: number, biggest: readonly BlockSize[]): string {
+export function cutNudge(contextNow: number, biggest: readonly BlockSize[], shell = true): string {
   const list = biggest.map(b => `${b.id} (${b.tool}, ${b.chars.toLocaleString("en-US")} chars)`).join(", ");
   const ids = biggest.map(b => b.id).join(" ");
   return `Context is ${kTokens(contextNow)} tokens. Largest blocks you have already seen: ${list}. ` +
     "Nothing is lost by cutting: a cut block becomes a one-line pointer and its full output stays in the execution log " +
-    '(jq on "$TACK_LOG" gets it back). ' +
-    `To cut ${biggest.length === 1 ? "it" : `these ${biggest.length}`}: "$TACK_BIN" cut ${ids}`;
+    (shell ? '(jq on "$TACK_LOG" gets it back). ' : "(the read tool can read it back). ") +
+    `To cut ${biggest.length === 1 ? "it" : `these ${biggest.length}`}: ` +
+    (shell ? `"$TACK_BIN" cut ${ids}` : `call cut with {"blocks": ${JSON.stringify(biggest.map(b => b.id))}}`);
 }

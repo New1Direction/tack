@@ -27,3 +27,10 @@ test("the nudge says nothing is lost and gives the exact command", () => {
     '(jq on "$TACK_LOG" gets it back). To cut these 2: "$TACK_BIN" cut r12 r9');
   expect(text).not.toContain("free");
 });
+
+test("without a shell, the nudge names the cut tool instead of a command", () => {
+  const text = cutNudge(52_000, [{ id: "r12", tool: "read", chars: 48_210 }], false);
+  expect(text).toContain('call cut with {"blocks": ["r12"]}');
+  expect(text).toContain("read tool");
+  expect(text).not.toContain("$TACK_BIN");
+});
