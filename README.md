@@ -70,7 +70,7 @@ jq 'select(.seq == 12) | {arguments, output}' "$TACK_LOG"
 
 `c12` shortens long string arguments, including both sides of a whole-file edit. `r12` replaces the result body with a log pointer. The command validates every ID and atomically replaces the transcript. From another terminal, supply `--transcript FILE`. Use `--no-cut` for a run without the command or its prompt guidance.
 
-`--cut-nudge` reminds the model once context reaches 40,000 tokens, listing the three largest blocks it has already seen and the exact command to cut them. It repeats after each further 30,000 tokens, at most three times. `--compact-at <tokens>` takes the other approach: past that size, Tack has the model summarize older turns and keeps the last ~20,000 tokens as they were.
+`--cut-nudge` reminds the model once context reaches 40,000 tokens, listing the three largest blocks it has already seen and the exact command to cut them. It repeats after each further 30,000 tokens, at most three times. `--compact-at <tokens>` takes the other approach: past that size, Tack has the model summarize older turns and keeps the most recent quarter of that size (at most 20,000 tokens) as it was.
 
 Cut for context space or focus. A deep edit invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25. Removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Batch recent blocks while the suffix is short.
 
@@ -127,11 +127,29 @@ On restricted hosts, the suite reports skips for tests that require loopback lis
 
 ### Context evaluation
 
-`bun eval/cut.ts` compares three ways of handling a growing context on a sandbox-capable host: no cutting (`off`), cutting with the nudge (`nudge`), and automatic summarizing at 40,000 tokens (`summary`). Each trial gets the same seeded workspace in every arm. The evidence is staged as files, so context grows from what the model chooses to read. One task releases 16 incident investigations in sequence; the other repairs a migration program.
+`bun eval/cut.ts` compares three ways of handling a growing context on a sandbox-capable host: no cutting (`off`), cutting with the nudge (`nudge`), and automatic summarizing at 40,000 tokens (`summary`). Each trial gets the same seeded workspace in every arm, with the evidence staged as files.
 
-The defaults are a small pilot: one `incidents` trial per arm on `chatgpt-sub`, with `--max-cost 3` per trial. Use `--trials`, `--tasks`, `--provider`, `--model` and `--max-cost` to change them. The `--max-cost` limit is enforced for API-key providers only. Each result records outcome, peak context, cut blocks, nudge turns, summaries, cache-hit turns and API-equivalent cost; the summary reports pass rate per task and arm. Trials stopped by a turn, time or cost limit are counted as `limit`, and interrupted trials as `aborted`. Neither counts toward the pass rate.
+The default task, `postmortem`, is a controlled harness for the context mechanisms themselves. Twelve incidents arrive one at a time. Each answer depends on reading a prose incident chat (who was commander when, what they claimed, services named by nickname or owner), on-call notes, a team roster and a deploy log, about 65,000 tokens in all. The task runs with `--no-shell`: the model has only `read`, `edit` and, in the nudge arm, a `cut` tool. Without bash or search it has to read the evidence, so context reaches about 80,000 tokens and the arms differ. This is deliberately unlike everyday use: a model with a shell filters templated logs and keeps its context small (see Findings). The older `incidents` and `migration` tasks keep the shell.
+
+The defaults are a small pilot: one `postmortem` trial per arm on `chatgpt-sub`, with `--max-cost 3` per trial. Use `--trials`, `--tasks`, `--arms`, `--provider`, `--model` and `--max-cost` to change them. The `--max-cost` limit is enforced for API-key providers only. Each result records outcome, peak context, cut blocks, nudge turns, summaries, cache-hit turns and API-equivalent cost; the summary reports pass rate per task and arm. Trials stopped by a turn, time or cost limit are counted as `limit`, and interrupted trials as `aborted`. Neither counts toward the pass rate.
 
 Rerun with `--resume DIR` to reuse finished trials, for example to add trials with `--trials 3`. Resume refuses a directory started with a different provider, model, cost limit or eval protocol. Responses journals preserve an omitted cache counter as `null` in `model_turn.reported_cache`. An explicit zero means the endpoint reported zero for that request.
+
+### Findings so far
+
+**Scriptable tasks compress themselves.** In the December 2026 pilot (protocol 3, `incidents`, one trial per arm on `claude-sonnet-5-5`), the model never read the 133 KB of evidence into its context. It sampled 1.5 KB of one shard, wrote a Python script and answered all 16 batches with it. Tool output across the run was about 27,000 characters. Context peaked at 37,577–40,924 tokens in all three arms, so neither the nudge nor summarizing fired and no block was cut. All three trials passed 16 of 16 stages for $0.28–0.34 each, with prompt-cache reads on 34 of 35 or 35 of 36 turns. On work that code execution can do, context does not build up and cutting is not needed. Measuring cutting needs a task whose evidence has to be read and reasoned over.
+
+**A shell filters templated prose too.** The first `postmortem` version kept the shell. Its chats were prose, but the filler lines came from about 25 templates. In the `off` trial the model read every file of the first incident, built a `grep -v` that removed all the filler, and read only what was left for the other eleven. It passed 12 of 12 with context peaking at 34,836 tokens, for $0.28. A capable model with a shell learns a generator's patterns from one example. That is why the `postmortem` task now runs without one; realistic, non-templated logs would be needed to test cutting with a shell.
+
+**Under real pressure, cutting and summarizing worked but cost more.** With `--no-shell` (protocol 5, one trial per arm on `claude-sonnet-5-5`), every arm passed 12 of 12 incidents:
+
+| Arm | Turns | Peak context | Blocks cut | Summaries | Cache-hit turns | Cost |
+| --- | --- | --- | --- | --- | --- | --- |
+| off | 37 | 129,102 | 0 | 0 | 36 of 37 | $0.66 |
+| nudge | 40 | 85,432 | 7 | 0 | 39 of 40 | $0.99 |
+| summary | 40 | 48,005 | 0 | 3 | 39 of 40 | $0.98 |
+
+The model followed both nudges and cut once more on its own. Summarizing kept context under 48,000 tokens without losing an answer. Both cost about half as much again as doing nothing, because every cut or summary rewrites the cached context after it. On Sonnet a cache write costs 25 times a cache read ($2.50 against $0.10 per million tokens), so removing X tokens with S tokens after the cut only pays off after about 25 × S ÷ X more turns. With accuracy at 12 of 12 in every arm, this task cannot show whether cutting helps accuracy; that needs a task the `off` arm starts to fail as context grows. One trial per arm is a pilot, not a result.
 
 ## License
 

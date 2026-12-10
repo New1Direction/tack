@@ -14,7 +14,8 @@ import type { ProviderName } from "../src/types.ts";
 
 const DEFAULT_PROVIDER: ProviderName = "chatgpt-sub", DEFAULT_MODEL = "gpt-6.2-sol";
 const DEFAULT_MAX_COST = 3;
-const arms = ["off", "nudge", "summary"] as const;
+const ARMS = ["off", "nudge", "summary"] as const;
+type Arm = typeof ARMS[number];
 /** The summary arm starts at the same context size as the nudge (NUDGE_START_TOKENS). */
 const PRESSURE_TOKENS = 40_000;
 /**
@@ -22,13 +23,16 @@ const PRESSURE_TOKENS = 40_000;
  * never mixes trials from two protocols. 2: concrete nudge, summary arm, scrubbed logs.
  * 3: evidence staged as files (no preload), smaller incident task, nudge at 40k/+30k, arms off/nudge/summary,
  *    bash_outside_sandbox offered and always denied (trials are unattended).
+ * 4: postmortem task (prose evidence that must be read) is the default; summarizing keeps a quarter of its threshold.
+ * 5: postmortem runs with --no-shell (read, edit and a cut tool), because with a shell the model filtered the templated chat.
  */
-export const EVAL_PROTOCOL = 3;
-type Arm = typeof arms[number];
-const TASKS: readonly Task[] = ["incidents", "migration"];
+export const EVAL_PROTOCOL = 5;
+/** Tasks run without a shell, so the evidence has to be read rather than filtered. */
+const NO_SHELL_TASKS: readonly Task[] = ["postmortem"];
+const TASKS: readonly Task[] = ["postmortem", "incidents", "migration"];
 /** Budget-safe defaults: the pilot. Ask for more with --trials and --tasks. */
 const DEFAULT_TRIALS = 1, MAX_TRIALS = 10;
-const DEFAULT_TASKS: readonly Task[] = ["incidents"];
+const DEFAULT_TASKS: readonly Task[] = ["postmortem"];
 
 function grade(path: string, expected: unknown): boolean {
   try {
@@ -55,19 +59,23 @@ function cutBlocks(text: string): Set<string> {
 async function worker(ws: string, task: Task, trial: number, arm: Arm, provider: ProviderName, model: string, maxCost: number) {
   mkdirSync(ws);
   const f = fixture(task, trial);
-  for (const [path, data] of f.files) writeFileSync(join(ws, path), data);
+  for (const [path, data] of f.files) {
+    mkdirSync(dirname(join(ws, path)), { recursive: true });
+    writeFileSync(join(ws, path), data);
+  }
   let stage = 0, turn = 0, transcript = "", logPath = "", activeTool = "", passedStages = 0;
   let marks = new Set<string>();
   const cutTurns: number[] = [];
   const silent = () => {};
   const code = await run({ workspace: ws, provider, model, "no-cut": arm === "off" || arm === "summary", "cut-nudge": arm === "nudge",
     "compact-at": arm === "summary" ? String(PRESSURE_TOKENS) : undefined,
+    "no-shell": NO_SHELL_TASKS.includes(task),
     "max-time": "90", "max-turns": "180", "max-cost": String(maxCost) }, f.requests[0]!, {
     activity: silent, meter: silent, reply: silent, close: silent,
     event: e => { if (e.type === "Thinking") turn++; },
     toolCall: c => { activeTool = c.name; },
     toolResult: () => {
-      if (activeTool !== "bash") return;
+      if (activeTool !== "bash" && activeTool !== "cut") return;
       const next = cutBlocks(readTranscript(transcript));
       if ([...next].some(k => !marks.has(k))) cutTurns.push(turn);
       marks = next;
@@ -126,12 +134,12 @@ export function outcomeCounts(group: Array<{ outcome: Outcome }>) {
   return { runs: group.length, passes, fails, limits, aborted, scored, pass_rate: scored ? passes / scored : null };
 }
 
-export interface EvalArgs { provider: ProviderName; model: string; maxCost: number; trials: number; tasks: Task[]; resume?: string }
+export interface EvalArgs { provider: ProviderName; model: string; maxCost: number; trials: number; tasks: Task[]; arms: Arm[]; resume?: string }
 
 export function parseEvalArgs(argv: string[]): EvalArgs {
   const { values } = parseArgs({ args: argv, options: {
     resume: { type: "string" }, provider: { type: "string" }, model: { type: "string" }, "max-cost": { type: "string" },
-    trials: { type: "string" }, tasks: { type: "string" },
+    trials: { type: "string" }, tasks: { type: "string" }, arms: { type: "string" },
   } });
   const provider = (values.provider ?? DEFAULT_PROVIDER) as ProviderName;
   if (!PROVIDERS.includes(provider)) throw Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
@@ -144,7 +152,11 @@ export function parseEvalArgs(argv: string[]): EvalArgs {
   const tasks = values.tasks === undefined ? [...DEFAULT_TASKS] : values.tasks.split(",").map(t => t.trim());
   const unknown = tasks.filter(t => !TASKS.includes(t as Task));
   if (!tasks.length || unknown.length) throw Error(`--tasks must be a comma list of ${TASKS.join(", ")}, got "${values.tasks}"`);
-  return { provider, model, maxCost, trials, tasks: [...new Set(tasks)] as Task[], resume: values.resume };
+  const arms = values.arms === undefined ? [...ARMS] : values.arms.split(",").map(a => a.trim());
+  const badArms = arms.filter(a => !ARMS.includes(a as Arm));
+  if (!arms.length || badArms.length) throw Error(`--arms must be a comma list of ${ARMS.join(", ")}, got "${values.arms}"`);
+  // Keep the canonical order so the per-trial arm rotation is the same whichever subset runs.
+  return { provider, model, maxCost, trials, tasks: [...new Set(tasks)] as Task[], arms: ARMS.filter(a => arms.includes(a)), resume: values.resume };
 }
 function spread(xs: number[]) {
   const v = xs.toSorted((a, b) => a - b);
@@ -194,7 +206,7 @@ async function main() {
     writeFileSync(result!, JSON.stringify(row) + "\n", { flag: "wx" });
     return;
   }
-  const { provider, model, maxCost, trials, tasks, resume } = parseEvalArgs(Bun.argv.slice(2));
+  const { provider, model, maxCost, trials, tasks, arms, resume } = parseEvalArgs(Bun.argv.slice(2));
   const root = resume ? resolve(resume) : mkdtempSync(join(tmpdir(), "tack-eval-"));
   const config: EvalConfig = { protocol: EVAL_PROTOCOL, provider, model, max_cost: maxCost };
   if (resume) assertSameConfig(root, config);
@@ -214,7 +226,7 @@ async function main() {
         const p = Bun.spawn([process.execPath, import.meta.path, "--worker", join(dir, "workspace"), task, String(trial), arm, provider, model, String(maxCost), result], {
           stdin: "ignore", stdout: "inherit", stderr: "inherit", env: { ...process.env, TACK_ANIM: "off" },
         });
-        if (await p.exited) throw Error(`Resume using: bun eval/cut.ts --provider ${provider} --model ${model} --max-cost ${maxCost} --trials ${trials} --tasks ${tasks.join(",")} --resume ${root}`);
+        if (await p.exited) throw Error(`Resume using: bun eval/cut.ts --provider ${provider} --model ${model} --max-cost ${maxCost} --trials ${trials} --tasks ${tasks.join(",")} --arms ${arms.join(",")} --resume ${root}`);
       }
       const row: Row = JSON.parse(readFileSync(result, "utf8"));
       rows.push(row); console.log(JSON.stringify(row));

@@ -1,6 +1,6 @@
 export type ProviderName = "claude-api" | "openai-api" | "chatgpt-sub";
 
-export type ToolName = "read" | "edit" | "search" | "bash" | "bash_outside_sandbox";
+export type ToolName = "read" | "edit" | "search" | "bash" | "bash_outside_sandbox" | "cut";
 
 export interface ToolDefinition {
   name: ToolName;
