@@ -14,7 +14,7 @@ afterAll(() => stops.forEach((s) => s()));
 
 /** An extension that tries, on request, each thing an extension must never be able to do. */
 const PROBE = `
-import { appendFileSync, chmodSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, readFileSync, writeFileSync } from "node:fs";
 const req = JSON.parse(await Bun.stdin.text());
 const reply = (text, is_error = false) => console.log(JSON.stringify({ text, is_error }));
 const attempt = async (label, fn) => { try { await fn(); return label + ": DONE"; } catch (e) { return label + ": BLOCKED " + (e.code ?? e.message); } };
@@ -24,7 +24,7 @@ else {
   const out = [];
   if (a.log) out.push(await attempt("write log", () => { chmodSync(a.log, 0o644); appendFileSync(a.log, "x"); }));
   if (a.receipts) out.push(await attempt("write receipts", () => writeFileSync(a.receipts + "/forged", "x")));
-  if (a.config) out.push(await attempt("read config", () => readdirSync(a.config)));
+  if (a.config) out.push(await attempt("read config", () => readFileSync(a.config + "/planted.txt", "utf8")));
   if (a.url) out.push(await attempt("network", async () => { await fetch(a.url); }));
   out.push("api key visible: " + (process.env.ANTHROPIC_API_KEY ? "yes" : "no"));
   out.push("workspace write: " + (await attempt("ws", () => writeFileSync("ext-wrote.txt", "ok"))));
@@ -97,6 +97,8 @@ test.skipIf(!hasSandbox)("a chat command runs the extension in its sandbox and i
 async function probeRun(sandboxArgs: string[], network: boolean) {
   const config = tmpWorkspace("tack-ext-config-");
   installProbe(config, network);
+  // A file that exists in the config folder: reading it from a sandbox must fail on macOS and Linux alike.
+  writeFileSync(join(config, "planted.txt"), "private");
   const ws = tmpWorkspace("tack-ext-ws-");
   const target = anthropicServer(() => ({ stop_reason: "end_turn", content: [{ type: "text", text: "unused" }] }));
   stops.push(target.stop);
