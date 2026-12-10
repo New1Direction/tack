@@ -30,13 +30,13 @@ const TABLE: Array<[string, PriceEntry]> = [
   [
     "gpt-6.2-sol",
     {
-      in: 2, out: 10, cacheRead: 0.1, cacheWrite: 0,
+      in: 2, out: 10, cacheRead: 0.1, cacheWrite: 2.5,
       longAbove: 272_000,
-      long: { in: 4, out: 15, cacheRead: 0.2, cacheWrite: 0 },
+      long: { in: 4, out: 15, cacheRead: 0.2, cacheWrite: 5 },
     },
   ],
-  ["gpt-6.2-astra", { in: 8, out: 40, cacheRead: 0.4, cacheWrite: 0 }],
-  ["gpt-6-sol", { in: 2, out: 10, cacheRead: 0.2, cacheWrite: 0 }],
+  ["gpt-6.2-astra", { in: 8, out: 40, cacheRead: 0.4, cacheWrite: 10 }],
+  ["gpt-6-sol", { in: 2, out: 10, cacheRead: 0.2, cacheWrite: 2.5 }],
 ];
 
 export function lookupRates(model: string, override?: Rates): PriceEntry | null {

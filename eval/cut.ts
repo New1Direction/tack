@@ -1,41 +1,19 @@
-// Matched, live-model evaluation. Each arm gets a fresh copy of the same files.
-// Prompts describe only the deliverable. The grader never executes model-written code.
-import { mkdtempSync, mkdirSync, openSync, closeSync, constants, fstatSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
-import { detectSandboxKind, probeSandbox } from "../src/sandbox.ts";
+import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { run } from "../src/index.ts";
 import { ExecutionLog } from "../src/log.ts";
+import { runProcess } from "../src/proc.ts";
+import { detectSandboxKind, probeSandbox, scratchDir, wrapCommand, type SandboxSpec } from "../src/sandbox.ts";
+import { fixture, type Task } from "./fixtures.ts";
+import { readTranscript } from "../src/transcript-file.ts";
+import { HEADER_RE } from "../src/transcript.ts";
 
-const root = mkdtempSync(join(tmpdir(), "tack-eval-"));
-const cli = join(import.meta.dir, "../src/index.ts");
-const provider = "chatgpt-sub", model = "gpt-6.2-sol";
-const cases = [
-  { name: "config", prompt: "Migrate settings.json to an answer.json object with an integer timeout_ms and a boolean retry. Use the values from the old configuration.", files: { "settings.json": '{"timeout_s":3,"retry":"off"}' }, expected: { timeout_ms: 3000, retry: false } },
-  { name: "failures", prompt: "Triage the CI shards. Write answer.json mapping each failing test to its error code. Ignore retries that ultimately pass.", ...shards() },
-  { name: "migration", prompt: "Generate answer.json as the new enabled-route manifest. Use routes.json as the base and apply overrides.json in order. Produce a JSON array of enabled route names, sorted alphabetically.", ...routes() },
-];
-
-function shards() {
-  const files: Record<string, string> = {};
-  for (let shard = 0; shard < 3; shard++) {
-    const lines = Array.from({ length: 380 }, (_, n) => `test=case_${shard}_${n} attempt=1 status=pass duration_ms=${n + 9}`);
-    lines.splice(73 + shard, 0, "test=transient attempt=1 status=fail code=ETEMP");
-    lines.push("test=transient attempt=2 status=pass");
-    if (shard !== 1) lines.splice(142 + shard, 0, `test=case_${shard}_final attempt=1 status=fail code=E${shard + 10}`);
-    files[`shard-${shard}.log`] = lines.join("\n");
-  }
-  return { files, expected: { case_0_final: "E10", case_2_final: "E12" } };
-}
-
-function routes() {
-  const base = Array.from({ length: 670 }, (_, i) => ({ name: `route-${i}`, enabled: i % 4 === 0 }));
-  const changes = Array.from({ length: 270 }, (_, i) => ({ name: `route-${i % 170}`, enabled: i % 9 === 0 }));
-  const enabled = new Map(base.map(r => [r.name, r.enabled]));
-  for (const r of changes) enabled.set(r.name, r.enabled);
-  return { files: { "routes.json": JSON.stringify(base, null, 2), "overrides.json": JSON.stringify(changes, null, 2) },
-    expected: [...enabled].filter(([, on]) => on).map(([name]) => name).sort() };
-}
+const model = "gpt-6.2-sol", arms = ["off", "on", "nudge"] as const;
+type Arm = typeof arms[number];
+const tasks: Task[] = ["incidents", "migration"];
+const trials = 5;
 
 function grade(path: string, expected: unknown): boolean {
   try {
@@ -47,44 +25,123 @@ function grade(path: string, expected: unknown): boolean {
   } catch { return false; }
 }
 
+function cutBlocks(text: string): Set<string> {
+  const found = new Set<string>();
+  const headers = [...text.matchAll(new RegExp(HEADER_RE.source, "gm"))];
+  for (const [i, h] of headers.entries()) {
+    if (h[1] !== "TOOL_CALL" && h[1] !== "TOOL_RESULT") continue;
+    const body = text.slice(h.index + h[0].length + 1, headers[i + 1]?.index).trimEnd();
+    if (/^\[cut: \d+ chars; full output at log seq=\d+\]$/.test(body) ||
+        (h[1] === "TOOL_CALL" && /:"\[cut: \d+ chars; full output at log seq=\d+\]"/.test(body))) found.add(h[0]);
+  }
+  return found;
+}
+
+async function worker(ws: string, task: Task, trial: number, arm: Arm) {
+  mkdirSync(ws);
+  const f = fixture(task, trial);
+  for (const [path, data] of f.files) writeFileSync(join(ws, path), data);
+  let stage = 0, turn = 0, transcript = "", logPath = "", activeTool = "", passedStages = 0;
+  let marks = new Set<string>();
+  const cutTurns: number[] = [];
+  const silent = () => {};
+  const code = await run({ workspace: ws, provider: "chatgpt-sub", model, "no-cut": arm === "off", "cut-nudge": arm === "nudge",
+    "max-time": "90", "max-turns": "180" }, f.requests[0]!, {
+    activity: silent, meter: silent, reply: silent, close: silent,
+    event: e => { if (e.type === "Thinking") turn++; },
+    toolCall: c => { activeTool = c.name; },
+    toolResult: () => {
+      if (activeTool !== "bash") return;
+      const next = cutBlocks(readTranscript(transcript));
+      if ([...next].some(k => !marks.has(k))) cutTurns.push(turn);
+      marks = next;
+    },
+    read: async () => {
+      const answer = f.answers[stage]!;
+      if (grade(join(ws, answer.path), answer.expected)) passedStages++;
+      return f.requests[++stage] ?? null;
+    },
+  }, async (history, runtime, log) => {
+    transcript = history.path; logPath = log.path;
+    const calls = f.evidencePaths.map((path, i) => ({ id: "handoff_" + i, name: "read", arguments: { path } }));
+    const edit = { id: "handoff_index", name: "edit", arguments: { path: "trace-index.txt", new_text: f.index } };
+    const all = [...calls, edit];
+    history.appendAssistant("Collected the diagnostic shards and indexed their trace IDs for the investigation.", all);
+    const results = [];
+    for (const c of all) {
+      const r = await runtime.execute(c);
+      if (r.is_error) throw Error("Unable to seed evidence: " + r.content);
+      results.push(r);
+    }
+    history.appendResults(results, "Evidence collection complete.");
+    log.append({ event: "eval_handoff", blocks: all.length, task, trial, arm });
+  });
+  if (!ExecutionLog.verifyFile(logPath).ok) throw Error("Unverified eval journal");
+  const events = readFileSync(logPath, "utf8").trimEnd().split("\n").map(s => JSON.parse(s));
+  const turns = events.filter(e => e.event === "model_turn"), end = events.at(-1);
+  if (!turns.length || end.reason === "provider_error") throw Error("Live provider failed; resume this trial later. Journal: " + logPath);
+  const spec: SandboxSpec = { workspace: ws, logDir: dirname(logPath), network: false, kind: detectSandboxKind(), mode: "workspace" };
+  let passedChecks = 0;
+  for (const check of f.checks) {
+    const proc = await runProcess(wrapCommand(spec, [process.execPath, join(ws, "reconcile.ts")]), {
+      cwd: ws, env: { PATH: "/usr/bin:/bin", TMPDIR: scratchDir(spec) }, input: check.input, timeoutMs: 3000, maxCaptureBytes: 100_000,
+    });
+    try { if (proc.exitCode === 0 && isDeepStrictEqual(JSON.parse(proc.stdout), check.expected)) passedChecks++; } catch {}
+  }
+  return { task, trial, arm, pass: code === 0 && passedStages === f.answers.length && passedChecks === f.checks.length,
+    passedStages, stages: f.answers.length, passedChecks, checks: f.checks.length, turns: turns.length,
+    peak_context: Math.max(...turns.map(e => e.context_tokens)), cut_turns: cutTurns, nudge_turn: events.find(e => e.event === "cut_nudge")?.turn ?? null,
+    reported_cache_turns: turns.filter(e => e.reported_cache?.cached_tokens != null).length,
+    cache_read_tokens: end.totals.cacheReadTokens, cache_write_tokens: end.totals.cacheWriteTokens, cost_usd: end.cost_usd as number, journal: logPath };
+}
+
+type Row = Awaited<ReturnType<typeof worker>>;
+function spread(xs: number[]) {
+  const v = xs.toSorted((a, b) => a - b);
+  const quantile = (p: number) => {
+    const i = (v.length - 1) * p, lo = Math.floor(i);
+    return v[lo]! + (i - lo) * (v[Math.ceil(i)]! - v[lo]!);
+  };
+  return { median: quantile(.5), q1: quantile(.25), q3: quantile(.75), min: v[0], max: v.at(-1) };
+}
+
 async function main() {
-  console.log(JSON.stringify({ provider, model, root, tasks: cases.length, arms: ["on", "off"] }));
-  const probeDir = join(root, "probe"), logDir = join(probeDir, "log");
+  if (Bun.argv[2] === "--worker") {
+    const [, , , ws, task, trial, arm, result] = Bun.argv;
+    const row = await worker(ws!, task as Task, Number(trial), arm as Arm);
+    writeFileSync(result!, JSON.stringify(row) + "\n", { flag: "wx" });
+    return;
+  }
+  const { values } = parseArgs({ args: Bun.argv.slice(2), options: { resume: { type: "string" } } });
+  const root = values.resume ? resolve(values.resume) : mkdtempSync(join(tmpdir(), "tack-eval-"));
+  console.log(JSON.stringify({ model, root, tasks, trials, arms, runs: tasks.length * trials * arms.length }));
+  const probe = join(root, "probe"), logDir = join(probe, "log");
   mkdirSync(logDir, { recursive: true });
-  const problem = probeSandbox({ workspace: root, mode: "workspace", kind: detectSandboxKind(), network: false, logDir }, probeDir);
-  if (problem) throw new Error("No runs started: " + problem);
-  const rows = [];
-  for (const [i, task] of cases.entries()) {
-    for (const cut of (i % 2 ? ["off", "on"] : ["on", "off"])) {
-      const ws = join(root, task.name + "-" + cut);
-      mkdirSync(ws);
-      for (const [file, data] of Object.entries(task.files)) writeFileSync(join(ws, file), data);
-      const proc = Bun.spawn([process.execPath, cli, "-w", ws, "--provider", provider, "--model", model,
-        "--max-time", "6", "--max-turns", "16", ...(cut === "off" ? ["--no-cut"] : []), task.prompt], {
-        cwd: ws, env: { ...process.env, TACK_ANIM: "off" }, stdin: "ignore", stdout: "ignore", stderr: "inherit",
-      });
-      const exit = await proc.exited;
-      const runs = join(ws, ".harness/runs");
-      const dir = join(runs, readdirSync(runs)[0]!);
-      const log = join(dir, "log/execution.log.jsonl");
-      if (!ExecutionLog.verifyFile(log).ok) throw new Error("Run did not produce a verified log: " + ws);
-      const entries = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
-      const end = entries.at(-1);
-      if (end.reason === "provider_error") throw new Error("Live provider unavailable; partial results only");
-      const cuts = entries.filter(e => e.event === "tool_exec" && e.name === "bash" &&
-        /\bcut\b/.test(e.arguments.command) && /^cut [1-9]\d* block\(s\)$/m.test(e.output)).length;
-      const row = { task: task.name, cut, pass: exit === 0 && grade(join(ws, "answer.json"), task.expected),
-        cuts, api_equivalent_usd: end.cost_usd, tokens: end.totals };
-      rows.push(row);
-      console.log(JSON.stringify(row));
+  const problem = probeSandbox({ workspace: root, mode: "workspace", kind: detectSandboxKind(), network: false, logDir }, probe);
+  if (problem) throw Error("No runs started: " + problem);
+  const rows: Row[] = [];
+  for (let trial = 1; trial <= trials; trial++) for (const [j, task] of tasks.entries()) {
+    for (let k = 0; k < arms.length; k++) {
+      const arm = arms[(k + trial + j) % arms.length]!, name = [task, trial, arm].join("-");
+      const result = join(root, name + ".json");
+      if (!existsSync(result)) {
+        const dir = mkdtempSync(join(root, name + "-"));
+        const p = Bun.spawn([process.execPath, import.meta.path, "--worker", join(dir, "workspace"), task, String(trial), arm, result], {
+          stdin: "ignore", stdout: "inherit", stderr: "inherit", env: { ...process.env, TACK_ANIM: "off" },
+        });
+        if (await p.exited) throw Error("Resume using: bun eval/cut.ts --resume " + root);
+      }
+      const row: Row = JSON.parse(readFileSync(result, "utf8"));
+      rows.push(row); console.log(JSON.stringify(row));
     }
   }
-  for (const cut of ["on", "off"]) {
-    const arm = rows.filter(r => r.cut === cut);
-    console.log(JSON.stringify({ cut, runs: arm.length, passed: arm.filter(r => r.pass).length,
-      pass_rate: arm.filter(r => r.pass).length / arm.length, runs_with_cuts: arm.filter(r => r.cuts > 0).length,
-      cut_batches: arm.reduce((n, r) => n + r.cuts, 0), total_api_equivalent_usd: arm.reduce((n, r) => n + r.api_equivalent_usd, 0) }));
+  for (const task of tasks) for (const arm of arms) {
+    const group = rows.filter(r => r.task === task && r.arm === arm);
+    console.log(JSON.stringify({ task, arm, runs: group.length, pass_rate: group.filter(r => r.pass).length / group.length,
+      runs_with_cuts: group.filter(r => r.cut_turns.length).length, runs_over_60k: group.filter(r => r.peak_context >= 60000).length,
+      runs_over_30_turns: group.filter(r => r.turns >= 30).length, api_equivalent_usd: spread(group.map(r => r.cost_usd)),
+      peak_context: spread(group.map(r => r.peak_context)), turns: spread(group.map(r => r.turns)) }));
   }
 }
 
-await main().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (import.meta.main) await main().catch(e => { console.error(e.message); process.exitCode = 1; });

@@ -123,7 +123,7 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
     }
   }
   scan(ws);
-  for (const p of nested) if (existsSync(p)) args.push("--ro-bind", p, p);
+  for (const p of nested) if (within(ws, p) && existsSync(p)) args.push("--ro-bind", p, p);
   for (const p of privatePaths) if (existsSync(p)) args.push("--tmpfs", p, "--remount-ro", p);
   return [...args, "--", ...command];
 }

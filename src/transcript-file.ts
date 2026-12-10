@@ -29,7 +29,7 @@ function withRegularFile<T>(path: string, flags: number, op: (fd: number, size: 
   const fd = openSync(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.nlink !== 1) throw new Error("Expected a regular, unlinked-to transcript file");
+    if (!st.isFile() || st.nlink !== 1) throw new Error("Transcript must be a regular file with one hard link");
     return op(fd, st.size);
   } finally { closeSync(fd); }
 }

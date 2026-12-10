@@ -164,3 +164,26 @@ httpTest("max-turns stops the run with exit code 2", async () => {
   const events = readLog(join(ws, ".harness", "runs", runs[0]!, "log", "execution.log.jsonl"));
   expect(events.at(-1)!.reason).toBe("max_turns");
 }, 60_000);
+
+httpTest("cut nudge reaches the model once after reported context reaches 60k", async () => {
+  const ws = tmpWorkspace();
+  let turn = 0;
+  const api = responsesServer({ token: () => true, usage: { input_tokens: 60_001, output_tokens: 30 },
+    script: body => {
+      turn++;
+      if (turn < 3) return [{ type: "function_call", call_id: "call_" + turn, name: "read", arguments: '{"path":"."}' }];
+      const notes = JSON.stringify(body.input).match(/Large blocks:/g);
+      expect(notes).toHaveLength(1);
+      return [{ type: "message", content: [{ type: "output_text", text: "done" }] }];
+    },
+  });
+  try {
+    const r = await runCli(["--cut-nudge", "--provider", "openai-api", "-w", ws, "Inspect files."],
+      { OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: api.url }, ws);
+    expect(r.code).toBe(0);
+    const runs = join(ws, ".harness/runs");
+    const entries = readLog(join(runs, readdirSync(runs)[0]!, "log/execution.log.jsonl"));
+    expect(entries.filter(e => e.event === "cut_nudge").map(e => e.turn)).toEqual([1]);
+    expect(entries.find(e => e.event === "model_turn")!.reported_cache.cached_tokens).toBeNull();
+  } finally { api.stop(); }
+}, 60_000);

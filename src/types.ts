@@ -65,6 +65,7 @@ export interface ModelResponse {
   toolCalls: ToolCall[];
   providerOutput?: ProviderOutput;
   usage: Usage;
+  reportedCache?: { cached_tokens: number | null; cache_write_tokens: number | null };
   /** "end": the model finished on its own. "max_tokens": output was cut off. */
   stopReason: "end" | "max_tokens" | "other";
   rawStopReason: string;
