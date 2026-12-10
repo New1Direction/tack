@@ -2,13 +2,13 @@
 
 **A minimal terminal coding harness for frontier models.**
 
-The model works with four tools (`read`, `edit`, `search`, and `bash`). It can trim its own working transcript while the original task stays pinned. A separate, hash-chained log keeps the tool calls and their results for review.
+Tack gives a model four tools for working in your repository (`read`, `edit`, `search`, and `bash`). Use it for an interactive coding session or give it a single task from the command line. The model can trim its working transcript as it goes. Your original task stays pinned, and a separate hash-chained log records tool calls and their results.
 
-![Example Tack session showing a bun test command, its result, and the follow-up prompt](docs/assets/terminal.png)
+![Tack running bun test and showing the result above the next prompt](docs/assets/terminal.png)
 
-## Quickstart
+## Install
 
-You need [Bun](https://bun.com/) on macOS or Linux. On Linux, install [bubblewrap](https://github.com/containers/bubblewrap) for shell sandboxing. Tack has no runtime package dependencies.
+Tack runs on macOS and Linux with Bun and has no runtime package dependencies. On Linux, install bubblewrap to enable shell sandboxing. [Install Bun](https://bun.com/) · [Get bubblewrap](https://github.com/containers/bubblewrap)
 
 ```sh
 git clone https://github.com/New1Direction/tack.git
@@ -18,75 +18,82 @@ ln -s "$PWD/src/index.ts" "$HOME/.local/bin/tack"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Keep `~/.local/bin` on your shell path. Then sign in and start Tack **from the project you want it to work on**. The current directory becomes the workspace.
+The `tack` command points to this checkout. To use it in new terminals, include `~/.local/bin` in your shell’s `PATH`.
 
-```sh
-tack login chatgpt
-cd /path/to/your/project
-tack --provider chatgpt-sub
-```
+## Start a session
 
-Try **“Run the tests and tell me what they cover.”** Ask a follow-up at the next prompt. Press **Ctrl+O** to inspect tool output or type `/exit` to leave.
+Choose a provider, then run its chat command from the repository you want Tack to work in. The current directory is the workspace.
 
-## Loading animations
-
-`tack --demo` previews the spinning pin, tool activity, failure colors, and landing. Run `tack --demo fire` for token fire or `tack --demo status` to preview the compact line. Press **q** or **Esc** to exit. The demo runs locally without credentials.
-
-![Tack demo showing the cyan pixel pin spinning, turning red on failure, and landing with sparks](docs/assets/loading.gif)
-
-The pin greets you on first launch. During chat, the status line counts tool calls and seconds and shows estimated tokens per second while a provider streams. Replies taking over 30 seconds get a landing animation beneath them.
-
-Set `TACK_ANIM=minimal` for the status line or `TACK_ANIM=off` for static status. The default is `full`. To select a working scene or request reduced motion, create `~/.config/tack/config.json` (or `$XDG_CONFIG_HOME/tack/config.json`).
-
-```json
-{"anim": {"mode": "full", "scene": "fire", "reducedMotion": false}}
-```
-
-Omit `scene` for the default chat layout. `TACK_ANIM` overrides `anim.mode`. Scenes need a color terminal of at least 60 columns by 20 rows. `NO_COLOR` and redirected output use plain status.
-
-## Models and effort
-
-| To use | Set up | Start a chat |
+| Provider | Setup | Chat command |
 | --- | --- | --- |
-| ChatGPT subscription | `tack login chatgpt` | `tack --provider chatgpt-sub` |
-| Anthropic API | Set `ANTHROPIC_API_KEY` | `tack` |
+| ChatGPT subscription | Run `tack login chatgpt` | `tack --provider chatgpt-sub` |
+| Anthropic API (default) | Set `ANTHROPIC_API_KEY` | `tack` |
 | OpenAI API | Set `OPENAI_API_KEY` | `tack --provider openai-api` |
 
-For a single task, pass the prompt on the command line. Use `-w` to choose the workspace explicitly.
+A useful first prompt is “Run the tests and tell me what they cover.” Press **Ctrl+O** to inspect tool output, enter a follow-up to continue the session, or type `/exit` to return to your shell.
+
+For a single task, pass the prompt as an argument. Use `-w` to target a workspace explicitly.
 
 ```sh
-tack --provider chatgpt-sub --effort max -w ./my-project "Fix the failing tests and verify the change."
+tack --provider chatgpt-sub -w ./my-project "Fix the failing tests and verify the change."
 ```
 
-Tack recommends `max` for demanding tasks when quality matters more than time or token cost. Choose `xhigh` on models that support it, or omit `--effort` for the provider default. Select a model with `--model`. Subscription cost estimates use equivalent API pricing.
+Use `--model` to select a model and `--effort` to set its reasoning effort. Tack recommends `--effort max` for demanding tasks when the model supports it. Use `xhigh` if the model offers that level, or omit the flag for the provider default.
 
 ## Inspect a run
 
-Each run writes two files under `.harness/runs/<id>/` in the workspace.
+Tack writes each run to `.harness/runs/<id>/` inside the workspace.
 
-| File | What it contains |
+| File | Contents |
 | --- | --- |
-| `transcript.md` | The model's editable conversation, including the pinned task, tool results, and per-turn meter. |
+| `transcript.md` | The pinned task, editable conversation, tool results, and per-turn usage. |
 | `log/execution.log.jsonl` | The execution record, including model turns, tool calls, captured output, and final status. |
 
-The transcript can include `<image path="screenshot.png" />` to show the model a local image. When the model trims a long result, the log still holds the captured output. To check the log's hash chain, pass its path to `tack verify`.
+The transcript supports local images through references such as `<image path="screenshot.png" />`. If the model shortens a tool result in the transcript, you can still inspect the captured output in the log. To verify the log’s hash chain, substitute the run ID in this command.
 
 ```sh
 tack verify ".harness/runs/<id>/log/execution.log.jsonl"
 ```
 
-## Sandbox and limits
+## Sandbox and run limits
 
-By default, Tack requests a workspace sandbox for shell commands. It permits writes in the workspace, temporary directories, and configured tool caches. Tack probes the sandbox at startup. If the probe fails, it warns and tries a weaker mode, which can include an unsandboxed shell. `--no-network` applies to shell commands and requires a working sandbox. [Sandbox implementation](src/sandbox.ts)
+By default, Tack requests a workspace sandbox for shell commands. It allows writes to the workspace, temporary directories, and configured tool caches. Tack probes the sandbox at startup and warns if it falls back to a weaker mode. If no sandbox works, shell commands run unsandboxed and retain network access even if you requested `--no-network`. [Sandbox implementation](src/sandbox.ts)
 
-Use `--max-turns`, `--max-time`, and `--bash-timeout` to bound a run. `--max-cost` applies to API-key runs with known pricing. Use `--price` to supply rates for a new model. Run `tack --help` for all options.
+Use `--max-turns` and `--max-time` (minutes) to bound a run, and `--bash-timeout` (milliseconds) to limit a shell command. For API-key runs with known rates, `--max-cost` sets a limit on estimated spend. Use `--price` to supply custom rates. ChatGPT subscription runs display an API-equivalent cost estimate. Run `tack --help` for all options.
+
+## Terminal display
+
+Tack shows a spinning pin on first launch. During a normal run, a compact status line shows tool calls, elapsed time, and estimated tokens per second while the provider streams. Runs longer than 30 seconds finish with a pin landing beneath the reply.
+
+<details>
+<summary>Preview the animations and configure motion</summary>
+
+![The Tack pin spinning, turning red on failure, and landing with sparks](docs/assets/loading.gif)
+
+Run `tack --demo` for the pin, `tack --demo fire` for token fire, or `tack --demo status` for the status line. Demos run locally without provider credentials. Press **q** or **Esc** to exit.
+
+Set `TACK_ANIM=minimal` for the compact status line or `TACK_ANIM=off` for static status. The default is `full`. For persistent preferences, create `~/.config/tack/config.json` (or `$XDG_CONFIG_HOME/tack/config.json` if set).
+
+```json
+{
+  "anim": {
+    "mode": "full",
+    "scene": "fire",
+    "reducedMotion": true
+  }
+}
+```
+
+This example selects a static fire scene during chat. Omit `scene` for the default layout. `TACK_ANIM` overrides `anim.mode`. Scenes require a color terminal of at least 60 columns by 20 rows. Setting `NO_COLOR` or redirecting output selects plain status.
+
+</details>
 
 ## Development
+
+The test suite uses local mock providers. From the Tack checkout, install the development dependencies, run the tests, and check the TypeScript types.
 
 ```sh
 bun install
 bun test
 bun run typecheck
 ```
-
-The test suite uses local mock providers. The ChatGPT subscription path has also been exercised live on macOS. Tack fixed a failing test in a one-shot run and carried context through a separate two-message terminal session.
