@@ -67,7 +67,7 @@ test("chatgpt-sub: expired token refreshes; revoked token triggers refresh after
     expect(r.stdout).toContain("DONE sub");
     expect(auth.st.refreshCount).toBe(1);
     expect(creds().access_token).toBe("at-2");
-    expect(r.stderr).toContain("ChatGPT plan");
+    expect(r.stderr.trimEnd().split("\n").at(-1)).toMatch(/\| cost ~\$[\d.]+ API-equivalent \(billed to ChatGPT plan\) \| elapsed /);
 
     // 2) still "valid" locally but revoked server-side -> 401 -> refresh -> retry
     auth.st.revoked.add("at-2");

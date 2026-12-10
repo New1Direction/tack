@@ -313,6 +313,8 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     total.cacheWriteTokens += resp.usage.cacheWriteTokens;
     total.outputTokens += resp.usage.outputTokens;
     cost += estimateCostUsd(model, resp.usage, priceOverride) ?? 0;
+    const amount = `$${cost.toFixed(4)}`;
+    const costLabel = isSub ? `~${amount} API-equivalent (billed to ChatGPT plan)` : amount;
 
     log.append({
       event: "model_turn",
@@ -338,7 +340,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
         chat.reply(resp.text.trim());
         chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
       } else {
-        err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? `$${cost.toFixed(4)}` : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
+        err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? costLabel : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
         process.stdout.write(`${resp.text.trim()}\n`);
       }
       if (chat) {
@@ -361,18 +363,18 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     const results = [];
     if (chat && calls.length && resp.text.trim()) chat.reply(resp.text.trim());
     for (const c of calls) {
-      if (chat) chat.activity(`${c.name}  ${String(c.arguments.command ?? c.arguments.pattern ?? c.arguments.path ?? "").slice(0, 140)}`);
+      if (chat) chat.toolCall(c);
       else err(`[turn ${turn}] ${c.name} ${JSON.stringify(c.arguments).slice(0, 160)}`);
       const result = await runtime.execute(c);
       results.push(result);
-      if (chat && result.is_error) chat.activity(`${c.name} failed · ${result.content.slice(0, 180)}`);
+      chat?.toolResult(result);
     }
 
     const now = performance.now() - started;
     const costStr = knownPrice
       ? isSub
-        ? `~$${cost.toFixed(4)} API-equivalent (billed to ChatGPT plan)`
-        : `$${cost.toFixed(4)} of $${maxCost}`
+        ? costLabel
+        : `${amount} of $${maxCost}`
       : "unknown (no price for this model)";
     // Transcript size including the results about to be appended (~80 bytes of header each).
     const transcriptKb = (transcript.bytes() + results.reduce((n, r) => n + Buffer.byteLength(r.content) + 80, 0)) / 1024;
