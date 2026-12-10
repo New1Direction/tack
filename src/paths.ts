@@ -21,6 +21,10 @@ export function within(parent: string, path: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(".." + sep) && !rel.startsWith(sep));
 }
 
+export function homePaths(): string[] {
+  return [...new Set([homedir(), process.env.HOME || homedir()].map(p => canonical(p)))];
+}
+
 export function privateDirs(): string[] {
-  return [...new Set([configDir(), join(homedir(), ".config/minimal-harness")].map(p => canonical(p)))];
+  return [...new Set([configDir(), ...homePaths().map(home => join(home, ".config/minimal-harness"))].map(p => canonical(p)))];
 }

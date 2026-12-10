@@ -19,6 +19,7 @@ export function writePng(dir: string, name = "dot.png"): string {
 }
 
 export const ROOT = join(import.meta.dir, "..");
+export const TEST_CONFIG = tmpWorkspace("tack-test-config-");
 export const CLI = join(ROOT, "src", "index.ts");
 
 export async function runCli(
@@ -28,7 +29,7 @@ export async function runCli(
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(["bun", "run", CLI, ...args], {
     cwd,
-    env: { ...process.env, ...env },
+    env: { ...process.env, MH_CONFIG_DIR: TEST_CONFIG, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });

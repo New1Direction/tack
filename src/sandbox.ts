@@ -1,8 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { canonical, privateDirs, within } from "./paths.ts";
+import { canonical, homePaths, privateDirs, within } from "./paths.ts";
 
 export type SandboxMode = "none" | "log" | "workspace";
 export type SandboxKind = "bwrap" | "sandbox-exec" | null;
@@ -48,11 +47,11 @@ function gitPaths(workspace: string): string[] {
   return [...paths];
 }
 
-const homeDirs = () => [".local", ".cargo", ".bun", ".rustup"].map(name => canonical(join(homedir(), name)));
+const homeDirs = () => homePaths().flatMap(home => [".local/bin", ".cargo", ".bun", ".rustup"].map(name => canonical(join(home, name))));
 
 export function assertWorkspace(path: string): void {
   const ws = canonical(path);
-  if (ws === "/" || within(ws, canonical(homedir()))) throw new Error("Choose a project directory below or outside your home directory.");
+  if (ws === "/" || homePaths().some(home => within(ws, home))) throw new Error("Choose a project directory below or outside your home directory.");
   if (ws.split("/").some(part => part.toLowerCase() === ".git") ||
       [...privateDirs(), ...homeDirs()].some(p => within(p, ws))) {
     throw new Error("Workspace is inside protected configuration or tool installation directories.");

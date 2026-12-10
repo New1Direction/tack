@@ -116,3 +116,5 @@ bun run typecheck
 ```
 
 On restricted hosts, the suite reports skips for tests that require loopback listeners or an OS sandbox. Use `TACK_REQUIRE_INTEGRATION=1 bun test` for a release check. This makes missing host capabilities fail the run.
+
+To measure voluntary cut usage with a signed-in ChatGPT account, run `bun eval/cut.ts` on a host with a working sandbox. It runs three identical fixture tasks with cut enabled and disabled, grades the resulting files, and reports pass rate, API-equivalent cost, and successful cut batches. The task prompts never request trimming. This small eval can show adoption on these tasks, but it cannot establish general cost savings.

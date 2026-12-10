@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { anthropicServer, responsesServer } from "./mock-apis.ts";
-import { runCli, tmpWorkspace, writePng } from "./helpers.ts";
+import { runCli, TEST_CONFIG, tmpWorkspace, writePng } from "./helpers.ts";
 
 const httpTest = test.skipIf(!hasLoopback);
 const stops: Array<() => void> = [];
@@ -85,8 +85,9 @@ httpTest("claude-api: full loop with log protection, transcript edits, images an
   expect(existsSync(join(ws, "bad.txt"))).toBe(false);
 
   const logPath = paths!.log;
-  expect(ExecutionLog.verifyFile(logPath).ok).toBe(true);
+  expect(ExecutionLog.verifyFile(logPath, { store: join(TEST_CONFIG, "receipts") }).ok).toBe(true);
   const events = readLog(logPath);
+  expect(events[0]!.sandbox).toMatchObject({ mode: "workspace", network: false });
   expect(events.map((e) => e.event)).toContain("tool_call_dropped");
   const end = events.find((e) => e.event === "run_end")!;
   expect(end.reason).toBe("completed");
@@ -142,7 +143,7 @@ httpTest("no sandbox: a bash write to the log is detected, undone and recorded",
   expect(r.code).toBe(0);
   const text = readFileSync(logPath, "utf8");
   expect(text).not.toContain('{"forged":1}');
-  expect(ExecutionLog.verifyFile(logPath).ok).toBe(true);
+  expect(ExecutionLog.verifyFile(logPath, { store: join(TEST_CONFIG, "receipts") }).ok).toBe(true);
   const events = readLog(logPath);
   expect(events.some((e) => e.event === "log_tamper")).toBe(true);
   expect(events.at(-1)!.log_tamper_events).toBe(1);

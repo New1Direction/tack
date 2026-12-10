@@ -198,7 +198,7 @@ test.skipIf(!hasSandbox)("workspace policy protects install directories, Git met
     const runtime = new ToolRuntime({ workspace: ws, sandbox, log, bashTimeoutMs: 5000, maxResultChars: 4096, maxCaptureBytes: 16384 });
     const call = (name: string, args: Record<string, unknown>) => runtime.execute({ id: "fixture", name, arguments: args });
     for (const path of paths) {
-      expect((await call("edit", { path, new_text: "changed" })).is_error).toBe(true);
+      expect((await call("edit", { path, new_text: "changed" })).is_error, path).toBe(true);
       expect((await call("bash", { command: `printf changed > '${path}'` })).content).toMatch(/^exit_code: [1-9]/);
       expect(readFileSync(path, "utf8")).toBe("private-fixture");
     }
