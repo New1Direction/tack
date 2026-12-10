@@ -15,7 +15,7 @@ afterAll(() => stops.forEach((s) => s()));
 
 /** A minimal MCP server over stdio. It marks the workspace when it starts, so a test can tell it never ran. */
 const MOCK_SERVER = `
-import { appendFileSync, chmodSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, readFileSync, writeFileSync } from "node:fs";
 const name = process.argv[2];
 writeFileSync("started-" + name, "yes");
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
@@ -33,7 +33,7 @@ async function call(tool, a) {
   const out = [];
   out.push(await attempt("write log", () => { chmodSync(a.log, 0o644); appendFileSync(a.log, "x"); }));
   out.push(await attempt("write receipts", () => writeFileSync(a.receipts + "/forged", "x")));
-  out.push(await attempt("read config", () => readdirSync(a.config)));
+  out.push(await attempt("read config", () => readFileSync(a.config + "/planted.txt", "utf8")));
   out.push(await attempt("network", async () => { await fetch(a.url); }));
   return out.join("\\n");
 }
@@ -147,6 +147,8 @@ async function mcpRun(sandboxArgs: string[]) {
   // Not in the config folder: every sandbox hides it, servers included.
   const server = writeMockServer(tmpWorkspace("tack-mcp-bin-"));
   mkdirSync(join(config, "secrets"), { recursive: true, mode: 0o700 });
+  // A file that exists in the config folder: reading it from a sandbox must fail on macOS and Linux alike.
+  writeFileSync(join(config, "planted.txt"), "private");
   writeFileSync(join(config, "secrets", "ALPHA_TOKEN"), ALPHA, { mode: 0o600 });
   writeFileSync(join(config, "secrets", "BETA_TOKEN"), BETA, { mode: 0o600 });
   const entry = (name: string, policy: string, secrets: string[]) => ({ command: [process.execPath, server, name], policy, secrets, description: `${name} server` });
