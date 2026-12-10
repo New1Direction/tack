@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import type { ExecutionLog } from "./log.ts";
+import { canonical } from "./paths.ts";
 import { killGroup, runProcess } from "./proc.ts";
 import { checkPath, scratchDir, wrapBash, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolCall, ToolDefinition, ToolResult } from "./types.ts";
@@ -25,17 +26,44 @@ export interface ToolRuntimeOptions {
   maxResultChars: number;
   /** Max bytes per output stream kept in the log. */
   maxCaptureBytes: number;
+  /**
+   * Decides a request to run one command outside the sandbox. Without one, nobody is
+   * there to say yes, so every request is denied.
+   */
+  approveEscape?: (request: EscapeRequest) => Promise<EscapeDecision>;
 }
+
+export interface EscapeRequest { command: string; reason: string; cwd: string }
+/** Who decided: the person at the terminal, the --approve-unsandboxed start flag, or nobody (unattended). */
+export interface EscapeDecision { approved: boolean; by: "user" | "flag" | "unattended" }
 
 const cli = import.meta.dir.startsWith("/$bunfs/") ? [process.execPath] : [process.execPath, join(import.meta.dir, "index.ts")];
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+const ESCAPE_TOOL: ToolDefinition = {
+  name: "bash_outside_sandbox",
+  description:
+    "Run ONE command outside the OS sandbox, with full file system and network access. Use it only for something necessary that the sandbox blocks, such as writing outside the workspace or reaching the network. " +
+    "Each call asks the person to approve this exact command and reason; in an unattended run the answer is no unless the run was started with --approve-unsandboxed. " +
+    "A denial returns an error and the sandbox stays on. Approval covers this one command only; nothing can turn the sandbox off. Otherwise it behaves like bash.",
+  input_schema: {
+    type: "object",
+    properties: {
+      command: { type: "string", description: "Shell command, shown to the person exactly as given." },
+      reason: { type: "string", description: "Why this must run outside the sandbox, in one or two sentences for the person deciding." },
+      cwd: { type: "string", description: "Working directory. Default: workspace root." },
+      timeout_ms: { type: "integer", description: "Timeout in ms. Default as for bash, max 1800000." },
+    },
+    required: ["command", "reason"],
+  },
+};
 
 export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[] {
   const { sandbox } = opts;
   const writeScope = sandbox.mode === "none" ? "OS sandbox disabled." : "Writes are limited to workspace files and run scratch.";
   const bashSandbox = sandbox.mode === "none" ? writeScope : `${writeScope} Git metadata, tool installations and the log are read-only. Private Tack state is hidden. Network is ${sandbox.network ? "enabled" : "disabled"}.`;
 
-  return [
+  const tools: ToolDefinition[] = [
     {
       name: "read",
       description:
@@ -98,6 +126,7 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
       },
     },
   ];
+  return opts.sandbox.mode === "none" ? tools : [...tools, ESCAPE_TOOL];
 }
 
 export class FileTools {
@@ -305,15 +334,16 @@ export class ToolRuntime extends FileTools {
           }
           break;
         }
-        case "bash": {
-          const r = await this.bash(call.arguments);
+        case "bash":
+        case "bash_outside_sandbox": {
+          const r = call.name === "bash" ? await this.bash(call.arguments, this.opts.sandbox) : await this.escape(call);
           output = r.text;
           isError = r.isError;
           extra = r.meta;
           break;
         }
         default:
-          throw new Error(`Unknown tool "${call.name}". Tools: read, edit, search, bash.`);
+          throw new Error(`Unknown tool "${call.name}". Tools: ${this.definitions.map(d => d.name).join(", ")}.`);
       }
     } catch (err) {
       isError = true;
@@ -354,15 +384,39 @@ export class ToolRuntime extends FileTools {
     return n;
   }
 
-  private async bash(args: Record<string, unknown>): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
+  /**
+   * One command outside the sandbox, only after a decision. The request and the decision
+   * are logged before anything runs; the sandbox spec itself never changes.
+   */
+  private async escape(call: ToolCall): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
+    if (this.opts.sandbox.mode === "none") throw new Error("the sandbox is already off; use bash");
+    const command = this.str(call.arguments, "command", true)!;
+    if (!command.trim()) throw new Error("command is empty");
+    const reason = this.str(call.arguments, "reason", false)?.trim();
+    if (!reason) throw new Error("reason is required: say why this command must run outside the sandbox");
+    const cwd = canonical(this.resolvePath(this.str(call.arguments, "cwd", false) ?? "."));
+    const decision: EscapeDecision = this.opts.approveEscape
+      ? await this.opts.approveEscape({ command, reason, cwd })
+      : { approved: false, by: "unattended" };
+    this.opts.log.append({ event: "sandbox_escape", id: call.id, command, reason, cwd,
+      decision: decision.approved ? "approved" : "denied", decided_by: decision.by });
+    if (!decision.approved) {
+      throw new Error(decision.by === "unattended"
+        ? "denied: this run is unattended and was not started with --approve-unsandboxed, so no one can approve. The sandbox stays on."
+        : "denied by the person. The sandbox stays on; work inside it or explain what you need and why.");
+    }
+    return this.bash(call.arguments, { ...this.opts.sandbox, mode: "none" });
+  }
+
+  private async bash(args: Record<string, unknown>, sandbox: SandboxSpec): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
     const command = this.str(args, "command", true)!;
     if (!command.trim()) throw new Error("command is empty");
     const cwd = this.resolvePath(this.str(args, "cwd", false) ?? ".");
-    checkPath(this.opts.sandbox, cwd);
+    checkPath(sandbox, cwd);
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) throw new Error(`cwd is not a directory: ${cwd}`);
     const timeoutMs = this.int(args, "timeout_ms", this.opts.bashTimeoutMs, 1000, 1_800_000);
 
-    const argv = wrapBash(this.opts.sandbox, command);
+    const argv = wrapBash(sandbox, command);
     const r = await runProcess(argv, {
       cwd,
       env: this.env,
@@ -387,7 +441,7 @@ export class ToolRuntime extends FileTools {
       text: parts.join("\n"),
       // A non-zero exit is a normal result (the code is in the text); only a timeout is a tool error.
       isError: r.timedOut,
-      meta: { exit_code: r.exitCode, signal: r.signal, timed_out: r.timedOut, cwd, sandbox: this.opts.sandbox.mode },
+      meta: { exit_code: r.exitCode, signal: r.signal, timed_out: r.timedOut, cwd, sandbox: sandbox.mode },
     };
   }
 }
