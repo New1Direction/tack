@@ -77,7 +77,17 @@ export interface ModelResponse {
 export interface Provider {
   readonly name: string;
   readonly model: string;
-  call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, onTokens?: (delta: number) => void): Promise<ModelResponse>;
+  call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse>;
+}
+
+/** What a provider reports while a reply streams in. */
+export interface StreamHandlers {
+  /** Roughly how many output tokens just arrived (text, tool input or reasoning). */
+  onTokens?(delta: number): void;
+  /** Reply text as it arrives. Unsanitized: whoever shows it must sanitize it. */
+  onText?(delta: string): void;
+  /** The stream broke and is being retried from the start; drop text received so far. */
+  onRestart?(): void;
 }
 
 export function emptyUsage(): Usage {

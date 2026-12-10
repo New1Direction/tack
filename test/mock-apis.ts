@@ -82,7 +82,11 @@ export function anthropicServer(script: (turn: number, body: Json) => Json): { u
       }
       try {
         const out = script(rec.bodies.length, body);
-        return Response.json({ id: "msg", type: "message", role: "assistant", model: body.model, usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 }, ...out });
+        const message = { id: "msg", type: "message", role: "assistant", model: body.model, usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 }, ...out };
+        // A script can give its own event list (stream_events) to test errors and dropped streams.
+        // no_stream answers with the whole message, as a proxy that ignores `stream` would.
+        if (body.stream && !out.no_stream) return anthropicStream(out.stream_events ?? anthropicEvents(message), out.drop_after);
+        return Response.json(message);
       } catch (e) {
         rec.errors.push(`script: ${(e as Error).message}`);
         return Response.json({ type: "error", error: { message: (e as Error).message } }, { status: 400 });
@@ -90,6 +94,39 @@ export function anthropicServer(script: (turn: number, body: Json) => Json): { u
     },
   });
   return { url: `http://127.0.0.1:${server.port}`, rec, stop: () => server.stop(true) };
+}
+
+/** The event sequence the Messages API streams for a whole message: text and tool input arrive in small pieces. */
+export function anthropicEvents(message: Json): Json[] {
+  const { content = [], usage = {}, stop_reason, ...rest } = message;
+  const pieces = (s: string, n = 5) => s.match(new RegExp(`[\\s\\S]{1,${n}}`, "g")) ?? [];
+  const events: Json[] = [{ type: "message_start", message: { ...rest, content: [], stop_reason: null, usage: { ...usage, output_tokens: 1 } } }];
+  content.forEach((block: Json, index: number) => {
+    if (block.type === "text") {
+      events.push({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+      for (const p of pieces(block.text)) events.push({ type: "content_block_delta", index, delta: { type: "text_delta", text: p } });
+    } else if (block.type === "tool_use") {
+      events.push({ type: "content_block_start", index, content_block: { type: "tool_use", id: block.id, name: block.name, input: {} } });
+      for (const p of pieces(JSON.stringify(block.input ?? {}), 7)) events.push({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: p } });
+    } else if (block.type === "thinking") {
+      events.push({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "", signature: "" } });
+      for (const p of pieces(block.thinking)) events.push({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: p } });
+      events.push({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature ?? "sig" } });
+    } else {
+      events.push({ type: "content_block_start", index, content_block: block });
+    }
+    events.push({ type: "content_block_stop", index });
+    if (index === 0) events.push({ type: "ping" });
+  });
+  events.push({ type: "message_delta", delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: usage.output_tokens ?? 0 } });
+  events.push({ type: "message_stop" });
+  return events;
+}
+
+/** Streams events as text/event-stream; drop_after cuts the stream after that many events, as a dropped connection does. */
+function anthropicStream(events: Json[], dropAfter?: number): Response {
+  const lines = events.slice(0, dropAfter ?? events.length).map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+  return new Response(lines.join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
 function sse(events: Json[], dropAfterFirst = false): Response {

@@ -30,9 +30,9 @@ Choose a provider, then run its chat command from the repository you want Tack t
 
 Tack also speaks OpenAI Chat Completions, which most other providers use. `tack providers` lists them (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others) with the variable each one reads its key from; `tack providers <name>` lists that provider's models, context windows and prices. For example, `tack --provider deepseek` with `DEEPSEEK_API_KEY` set. Any other Chat Completions endpoint, such as a local model server, works with `--provider openai-compatible --base-url <url> --model <id>` (key, if needed, in `OPENAI_COMPATIBLE_API_KEY`).
 
-The provider list, prices and per-model request quirks come from [pi](https://github.com/earendil-works/pi)'s catalog (MIT); see [THIRD_PARTY.md](THIRD_PARTY.md). Tack still has no runtime dependencies.
+The provider list, prices and per-model request quirks come from [pi](https://github.com/earendil-works/pi)'s catalog (MIT); see [THIRD_PARTY.md](THIRD_PARTY.md).
 
-A useful first prompt is “Run the tests and tell me what they cover.” Press **Ctrl+O** to inspect tool output, enter a follow-up to continue the session, or type `/exit` to return to your shell.
+A useful first prompt is “Run the tests and tell me what they cover.” Replies stream in and render as Markdown. Press **Ctrl+O** to inspect tool output, **Shift+Enter** (or Alt+Enter) for a new line, **↑** for earlier messages, enter a follow-up to continue the session, or type `/exit` to return to your shell. The conversation stays in your terminal's scrollback after you leave.
 
 For a single task, pass the prompt as an argument. Use `-w` to target a workspace explicitly.
 
@@ -144,7 +144,7 @@ How a call works and what a server can reach:
 
 ## Resume or branch a run
 
-`tack runs` lists the runs in a workspace with their parent, how each ended, turns, cost and task.
+`tack runs` opens a list of the runs in a workspace, newest first, with how each ended, turns, cost and task (and the parent of a branch). ↑/↓ choose a run and **Enter** continues it in a chat, with that run's provider and model unless you pass others. `tack runs --plain`, or any output that isn't a terminal, prints a tab-separated table instead.
 
 ```sh
 tack --resume last "Now add a test for it."
@@ -191,6 +191,15 @@ Use `--network` to allow tool networking for a run. The legacy `--sandbox log` s
 Use `--max-turns` and `--max-time` (minutes) to bound a run, and `--bash-timeout` (milliseconds) to limit a shell command. For API-key runs with known rates, `--max-cost` sets a limit on estimated spend. Use `--price` to supply custom rates. ChatGPT subscription runs display an API-equivalent cost estimate. Run `tack --help` for all options.
 
 ## Terminal display
+
+The chat is built on [pi-tui](https://github.com/earendil-works/pi) (MIT), pinned to one version and loaded only for the chat and the run browser. Headless runs, `--json`, the GitHub Action and `tack verify` never load it; they work with no packages installed.
+
+Text from the model and from tools can't drive your terminal:
+
+- Before anything is shown, escape sequences and control characters are removed, keeping only newlines and tabs. A reply can't move the cursor, paint a fake approval prompt, write your clipboard (OSC 52), set a hyperlink or the window title, or overwrite a line with carriage returns. Characters that reverse text direction are removed too.
+- Markdown links show their address in full rather than becoming clickable links with hidden targets, and replies can't display inline images.
+- An approval needs `yes` and Enter typed as separate keystrokes. Pasted text, with or without bracketed paste, is ignored and clears what you had typed, so pasting `yes` and a newline never approves.
+
 
 Tack shows a spinning pin on first launch. During a normal run, a compact status line shows tool calls, elapsed time, and estimated tokens per second while the provider streams. Runs longer than 30 seconds finish with a pin landing beneath the reply.
 

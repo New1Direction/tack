@@ -1,12 +1,13 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { configDir } from "../paths.ts";
 import type { Scene } from "./state.ts";
 
 export type Mode = "off" | "minimal" | "full";
 export interface Config { mode: Mode; scene?: Scene; reducedMotion: boolean; dir: string }
 export function config(env = process.env): Config {
-  const dir = join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "tack");
+  // The same folder as every other setting, so TACK_CONFIG_DIR applies here too.
+  const dir = configDir();
   let anim: Record<string, unknown> = {};
   try { anim = JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).anim || {}; }
   catch (e) {

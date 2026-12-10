@@ -6,7 +6,7 @@
  * whether reasoning must be echoed back) come from the catalog, copied from pi's
  * @earendil-works/pi-ai (MIT, Copyright (c) 2026 Earendil Inc.).
  */
-import type { Message, ModelResponse, Provider, ToolCall, ToolDefinition } from "../types.ts";
+import type { Message, ModelResponse, Provider, ToolCall, ToolDefinition, StreamHandlers } from "../types.ts";
 import { fetchWithRetry, readSse, type RetryOptions } from "./http.ts";
 
 type Json = Record<string, unknown>;
@@ -132,7 +132,7 @@ export class ChatCompletionsProvider implements Provider {
     } & Pick<RetryOptions, "onRetry">,
   ) {}
 
-  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, onTokens?: (delta: number) => void): Promise<ModelResponse> {
+  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse> {
     const compat = this.opts.compat ?? {};
     const body: Json = {
       model: this.model,
@@ -159,10 +159,12 @@ export class ChatCompletionsProvider implements Provider {
           let chunk: Json;
           try { chunk = JSON.parse(ev.data); } catch { continue; }
           if (chunk.error) throw new Error(`${this.name}: stream error: ${JSON.stringify(chunk.error).slice(0, 500)}`);
-          const before = state.text.length + [...state.calls.values()].reduce((n, c) => n + c.args.length, 0);
+          const textBefore = state.text.length;
+          const before = textBefore + [...state.calls.values()].reduce((n, c) => n + c.args.length, 0);
           applyChunk(state, chunk);
           const after = state.text.length + [...state.calls.values()].reduce((n, c) => n + c.args.length, 0);
-          if (onTokens && after > before) onTokens((after - before) / 4);
+          if (after > before) stream?.onTokens?.((after - before) / 4);
+          if (state.text.length > textBefore) stream?.onText?.(state.text.slice(textBefore));
         }
       } catch (e) {
         if (e instanceof Error && e.message.includes("stream error")) throw e;
@@ -171,6 +173,7 @@ export class ChatCompletionsProvider implements Provider {
       if (done || state.finish) return finishResponse(state);
       if (attempt >= 2) throw new Error(`${this.name}: stream ended without a finish reason (3 attempts)`);
       this.opts.onRetry?.({ attempt: attempt + 1, waitMs: 1000, reason: "stream ended early" });
+      stream?.onRestart?.();
       await new Promise((r) => setTimeout(r, 1000));
     }
   }

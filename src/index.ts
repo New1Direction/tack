@@ -13,7 +13,7 @@ import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } 
 import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
-import { TerminalChat } from "./terminal.ts";
+import { openChatView, type ChatView } from "./chat-view.ts";
 import { parseArgs } from "node:util";
 import { canonical, configDir, legacyConfigDir, within, privateDirs } from "./paths.ts";
 import { ExecutionLog, receiptStore } from "./log.ts";
@@ -61,7 +61,7 @@ const USAGE = `Tack
   tack logout chatgpt
   tack verify [--chain-only] <path/to/execution.log.jsonl>
   tack providers [name]          List providers, or one provider's models and prices
-  tack runs                      List runs in the workspace, with parents, outcome and cost
+  tack runs [--plain]            Browse runs in the workspace (Enter resumes one in a chat); --plain prints a table
   tack --resume <run> [message]  Continue a past run in a new run (run: last, an ID, or the end of one)
   tack --branch <run> --at <id> [message]  New run from a past run, up to the turn of block c<id>/r<id>
   tack cut [--transcript FILE] --list | ID...
@@ -188,6 +188,7 @@ async function main(): Promise<number> {
       "no-skills": { type: "boolean" },
       "no-extensions": { type: "boolean" },
       "no-mcp": { type: "boolean" },
+      plain: { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
       "no-shell": { type: "boolean" },
@@ -227,8 +228,20 @@ async function main(): Promise<number> {
     return 0;
   }
   if (cmd === "runs" && positionals.length === 1) {
-    process.stdout.write(formatRuns(listRuns(canonical(resolve((values.workspace as string | undefined) ?? ".")))));
-    return 0;
+    const rows = listRuns(canonical(resolve((values.workspace as string | undefined) ?? ".")));
+    if (values.plain || !process.stdin.isTTY || !process.stdout.isTTY || !rows.length) {
+      process.stdout.write(formatRuns(rows));
+      return 0;
+    }
+    const { browseRuns } = await import("./tui/runs.ts");
+    const chosen = await browseRuns(rows);
+    if (chosen === null) return 0;
+    // Resume the chosen run in a chat, with its own provider and model unless flags say otherwise.
+    const row = rows.find((r) => r.runId === chosen)!;
+    values.resume = chosen;
+    values.provider ??= row.provider || undefined;
+    values.model ??= row.model || undefined;
+    positionals.splice(0);
   }
   if (cmd === "providers" && positionals.length <= 2) {
     process.stdout.write(providersListing(arg));
@@ -258,7 +271,7 @@ async function main(): Promise<number> {
   if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
     const name = (values.provider ?? "claude-api") as ProviderName;
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
-    const chat = new TerminalChat(resolve(values.workspace ?? "."), values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
+    const chat = await openChatView(resolve(values.workspace ?? "."), values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
     try {
       const task = await readChatMessage(chat, () =>
         "Start a task first; the sandbox applies once a run starts. To start without it, run tack with --sandbox none --network.");
@@ -281,8 +294,7 @@ async function main(): Promise<number> {
 
 type Values = Record<string, string | boolean | undefined>;
 
-type Chat = Pick<TerminalChat, "activity" | "event" | "close" | "reply" | "meter" | "read" | "toolCall" | "toolResult"> &
-  Partial<Pick<TerminalChat, "approve">>;
+type Chat = Omit<ChatView, "approve" | "replyDelta" | "replyReset"> & Partial<Pick<ChatView, "approve" | "replyDelta" | "replyReset">>;
 
 /**
  * Reads the next chat message, handling /sandbox and extension commands without sending them to the model.
@@ -617,8 +629,11 @@ export async function run(values: Values, task: string, chat?: Chat,
       emit({type:"Thinking"});
       lastCallAt = Date.now();
       taskStart = false;
-      resp = await provider.call(systemPrompt, messages, runtime.definitions, effort,
-        tokens_delta => emit({type:"Streaming",tokens_delta}));
+      resp = await provider.call(systemPrompt, messages, runtime.definitions, effort, {
+        onTokens: (tokens_delta) => emit({ type: "Streaming", tokens_delta }),
+        onText: (delta) => chat?.replyDelta?.(delta),
+        onRestart: () => chat?.replyReset?.(),
+      });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       emit({type:"Failed",msg});

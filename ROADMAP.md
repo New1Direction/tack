@@ -97,6 +97,8 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 
 ## 6. Terminal interface
 
+**Status:** done, on pi-tui 1.9.1 (pinned). Chosen after building the three screens with it: it adds a multi-line editor, Markdown and overlays for 0.4 MB of binary, and keeps headless runs dependency-free because it loads only for the chat and the run browser. Model and tool text is sanitized before display; approvals take typed keys only.
+
 After steps 1 to 5, decide between growing Tack's own chat view and depending on `pi-tui` (4 packages, 3.5 MB). Pick by building the same three screens with each: chat with streaming, a run browser for sessions, and the approval prompt.
 
 ## Not planned
