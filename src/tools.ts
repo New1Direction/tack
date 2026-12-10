@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, extname, join, resolve } from "node:path";
 import type { ExecutionLog } from "./log.ts";
 import { canonical } from "./paths.ts";
-import { cutCommand } from "./cut.ts";
+import { cutCommand, cutQueuePath } from "./cut.ts";
 import { killGroup, runProcess } from "./proc.ts";
 import { checkPath, scratchDir, wrapBash, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolCall, ToolDefinition, ToolResult } from "./types.ts";
@@ -88,7 +88,7 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
     {
       name: "read",
       description:
-        "Read a text file. Returns numbered lines (`N| text`) and a header with the total line count; page with offset and limit. Lines longer than 2000 characters are cut. A directory path returns its entries. Binary files are refused; to look at an image, add <image path=\"...\" /> to the transcript.",
+        "Read a text file. Returns numbered lines (`N| text`) and a header with the total line count; page with offset and limit. Lines longer than 2000 characters are cut. A directory path returns its entries. Binary files are refused; to look at an image, write <image path=\"...\" /> in your reply.",
       input_schema: {
         type: "object",
         properties: {
@@ -206,7 +206,7 @@ export class FileTools {
     const buf = readFileSync(p);
     if (buf.subarray(0, 8192).includes(0)) {
       if (IMAGE_EXTS.has(extname(p).toLowerCase())) {
-        return `${p} is an image (${st.size} bytes). To view it, add <image path="${p}" /> to the transcript.`;
+        return `${p} is an image (${st.size} bytes). To view it, write <image path="${p}" /> in your reply.`;
       }
       throw new Error(`${p} looks binary (${st.size} bytes). Use bash (xxd, file, strings) to inspect it.`);
     }
@@ -331,6 +331,8 @@ export class ToolRuntime extends FileTools {
     env.TACK_BIN = executable;
     env.TACK_LOG = opts.log.path;
     env.TACK_CUT = opts.cutEnabled === false ? "off" : "on";
+    // Cut requests go to a queue the harness reads between turns; the harness decides when each applies.
+    env.TACK_CUT_QUEUE = cutQueuePath(opts.log.dir);
     env.TACK_TRANSCRIPT = join(dirname(opts.log.dir), "transcript.md");
     env.PATH = bin + ":" + (env.PATH ?? "/usr/bin:/bin");
     env.TMPDIR = scratchDir(opts.sandbox);

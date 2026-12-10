@@ -22,6 +22,8 @@ export function detectSandboxKind(): SandboxKind {
 }
 
 export const scratchDir = (s: SandboxSpec) => join(dirname(s.logDir), "tmp");
+/** Where the model leaves requests (such as cuts) for the harness. The rest of the run directory is the harness's. */
+export const requestsDir = (logDir: string) => join(dirname(logDir), "requests");
 
 /**
  * For a run laid out as <workspace>/.harness/runs/<id>/log, the runs directory and the
@@ -78,6 +80,11 @@ export function checkPath(spec: SandboxSpec, path: string, write = false): strin
   if (history && within(history.runs, p) && !within(history.current, p)) {
     throw new Error("Permission denied: earlier runs are read-only");
   }
+  // The transcript and other run files are written only by Tack; the model asks through requests/.
+  const run = dirname(canonical(spec.logDir));
+  if (within(run, p) && !within(join(run, "tmp"), p) && !within(join(run, "requests"), p)) {
+    throw new Error("Permission denied: the transcript is written only by Tack; use tack cut to change it");
+  }
   if (spec.mode === "none") return p;
   if (p.split("/").some(part => part.toLowerCase() === ".git") ||
       [...homeDirs(), ...gitPaths(canonical(spec.workspace))].some(dir => within(dir, p))) {
@@ -98,6 +105,9 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   const scratch = scratchDir(spec);
   if (!existsSync(scratch)) mkdirSync(scratch, { mode: 0o700 });
   if (canonical(scratch) !== join(run, "tmp")) throw new Error("Unsafe sandbox scratch directory");
+  const requests = requestsDir(log);
+  if (!existsSync(requests)) mkdirSync(requests, { mode: 0o700 });
+  if (canonical(requests) !== join(run, "requests")) throw new Error("Unsafe sandbox requests directory");
   const privatePaths = privateDirs();
   const history = runHistory(spec);
   const locked = [...new Set([log, ...gitPaths(ws), ...homeDirs()])];
@@ -105,13 +115,15 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
     const rules = ["(version 1)", "(allow default)", "(deny file-write*)",
       `(allow file-write* (subpath ${quote(ws)}) (subpath ${quote(canonical(scratch))}) (literal "/dev/null") (literal "/dev/zero") (regex #"^/dev/fd/"))`,
       '(deny file-write* (regex #"(^|/)[.][gG][iI][tT](/|$)"))',
-      // Earlier runs are read-only; only the current run (transcript, scratch) stays writable.
-      ...(history ? [`(deny file-write* (subpath ${quote(history.runs)}))`, `(allow file-write* (subpath ${quote(history.current)}))`] : []),
+      // Earlier runs and the current run's transcript are read-only; only scratch and requests stay writable.
+      ...(history ? [`(deny file-write* (subpath ${quote(history.runs)}))`] : []),
+      `(deny file-write* (subpath ${quote(run)}))`,
+      `(allow file-write* (subpath ${quote(canonical(scratch))}) (subpath ${quote(requests)}))`,
       ...locked.map(p => `(deny file-write* (subpath ${quote(p)}))`),
       ...privatePaths.map(p => `(deny file-read* file-write* (subpath ${quote(p)}))`)];
     // Keep the trusted names of the run, its log, and other protected directories stable.
     const ancestors = new Set<string>();
-    for (const protectedPath of [...locked, ...privatePaths, run, canonical(scratch)]) {
+    for (const protectedPath of [...locked, ...privatePaths, run, canonical(scratch), requests]) {
       for (let dir = protectedPath; within(ws, dir); dir = dirname(dir)) {
         ancestors.add(dir);
         if (dir === ws) break;
@@ -128,7 +140,9 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   const parents = [];
   for (let p = run; p !== ws && within(ws, p); p = dirname(p)) parents.unshift(p);
   // The runs directory is mounted read-only and the current run is mounted writable over it.
-  for (const p of parents) args.push(p === history?.runs ? "--ro-bind" : "--bind", p, p);
+  for (const p of parents) args.push(p === history?.runs || p === run ? "--ro-bind" : "--bind", p, p);
+  // Only scratch and requests are writable inside the run; the transcript and log are not.
+  args.push("--bind", canonical(scratch), canonical(scratch), "--bind", requests, requests);
   if (!spec.network) args.push("--unshare-net");
   // Linux mount policy is path based. Include existing nested repositories and
   // linked worktrees below writable roots before granting control to the shell.
@@ -150,11 +164,12 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
 export const wrapBash = (spec: SandboxSpec, command: string) =>
   wrapCommand(spec, ["bash", "--noprofile", "--norc", "-c", command]);
 
-export function probeSandbox(spec: SandboxSpec, probeDir: string): string | null {
+export function probeSandbox(spec: SandboxSpec): string | null {
   if (spec.mode === "none") return null;
-  const script = 'set -e; touch "$1"; rm "$1"; if touch "$2" 2>/dev/null; then rm "$2"; exit 4; fi';
+  // Scratch must be writable; the log and the run directory (where the transcript lives) must not be.
+  const script = 'set -e; touch "$1"; rm "$1"; for f in "$2" "$3"; do if touch "$f" 2>/dev/null; then rm "$f"; exit 4; fi; done';
   const argv = wrapCommand(spec, ["/bin/sh", "-c", script, "tack-probe",
-    join(probeDir, ".sandbox-probe"), join(spec.logDir, ".sandbox-probe")]);
+    join(scratchDir(spec), ".sandbox-probe"), join(spec.logDir, ".sandbox-probe"), join(dirname(spec.logDir), ".sandbox-probe")]);
   const r = spawnSync(argv[0]!, argv.slice(1), { cwd: spec.workspace, encoding: "utf8", timeout: 20_000 });
   return r.status === 0 ? null : (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim();
 }

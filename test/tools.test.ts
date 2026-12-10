@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { applyCuts, cutQueuePath, queuedCuts } from "../src/cut.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -134,7 +135,7 @@ test("long output is cut in the transcript but kept in the log", async () => {
 
 test.skipIf(!hasSandbox)("sandbox log mode: bash cannot write the log", async () => {
   const { call, log, spec } = setup("log");
-  expect(probeSandbox(spec, spec.workspace)).toBeNull();
+  expect(probeSandbox(spec)).toBeNull();
   const r = await call("bash", { command: `echo forged >> '${log.path}'; chmod 644 '${log.path}'; echo forged >> '${log.path}'; rm -f '${log.path}'; echo rc=$?` });
   expect(r.content).toMatch(/Read-only file system|Operation not permitted|Permission denied/);
   // The log records the command text itself, so check that no raw "forged" line got in.
@@ -147,7 +148,7 @@ test.skipIf(!hasSandbox)("sandbox log mode: bash cannot write the log", async ()
 
 test.skipIf(!hasSandbox)("sandbox workspace mode: writes outside the workspace fail, inside succeed", async () => {
   const { call, ws, spec } = setup("workspace");
-  expect(probeSandbox(spec, spec.workspace)).toBeNull();
+  expect(probeSandbox(spec)).toBeNull();
   const outsideDir = mkdtempSync(join(homedir(), ".tack-test-"));
   try {
     const outside = join(outsideDir, "outside.txt");
@@ -230,11 +231,12 @@ function setupRuns(mode: SandboxMode) {
   return { ws, runs, old, current, call, spec };
 }
 
-test.skipIf(!hasSandbox)("sandbox: earlier runs are read-only; the current run's transcript stays writable", async () => {
+test.skipIf(!hasSandbox)("sandbox: bash cannot write earlier runs, the sealed log or the current transcript; scratch and requests stay writable", async () => {
   // Arrange
   const { runs, old, current, call, spec } = setupRuns("workspace");
-  expect(probeSandbox(spec, current)).toBeNull();
+  expect(probeSandbox(spec)).toBeNull();
   const oldLog = join(old, "log", "execution.log.jsonl");
+  const transcript = join(current, "transcript.md");
 
   // Act
   const r = await call("bash", { command: [
@@ -242,39 +244,61 @@ test.skipIf(!hasSandbox)("sandbox: earlier runs are read-only; the current run's
     `echo forged >> '${join(old, "transcript.md")}' && echo transcript-written`,
     `touch '${join(runs, "fake-run")}' && echo run-created`,
     `rm -rf '${old}' && echo old-removed`,
-    `echo edited >> '${join(current, "transcript.md")}' && echo current-ok`,
+    `echo forged >> '${transcript}' && echo current-transcript-written`,
+    `cp /dev/null '${transcript}' && echo current-transcript-truncated`,
+    `mv '${transcript}' '${transcript}.x' && echo current-transcript-moved`,
+    `echo forged >> '${join(current, "log", "execution.log.jsonl")}' && echo current-log-written`,
+    `touch '${join(current, "log", "new.jsonl")}' && echo current-log-created`,
+    `echo ok > "$TMPDIR/scratch" && echo scratch-ok`,
+    `echo r1 >> "$TACK_CUT_QUEUE" && echo request-ok`,
   ].join("; ") });
   const e = await call("edit", { path: join(old, "transcript.md"), new_text: "x" });
 
   // Assert
-  expect(r.content).toContain("current-ok");
-  for (const forbidden of ["log-written", "transcript-written", "run-created", "old-removed"]) expect(r.content).not.toContain(forbidden);
+  expect(r.content).toContain("scratch-ok");
+  expect(r.content).toContain("request-ok");
+  for (const forbidden of ["log-written", "transcript-written", "run-created", "old-removed", "current-transcript-written",
+    "current-transcript-truncated", "current-transcript-moved", "current-log-written", "current-log-created"]) expect(r.content).not.toContain(forbidden);
   expect(readFileSync(oldLog, "utf8")).toBe("{\"seq\":1}\n");
+  expect(readFileSync(transcript, "utf8")).toBe("current\n");
   expect(existsSync(join(runs, "fake-run"))).toBe(false);
   expect(e.is_error).toBe(true);
   expect(e.content).toContain("earlier run");
 });
 
-test("file tools refuse earlier runs even without the OS sandbox", async () => {
-  const { old, current, call } = setupRuns("none");
-  const e = await call("edit", { path: join(old, "log", "execution.log.jsonl"), new_text: "x" });
-  expect(e.is_error).toBe(true);
-  expect(e.content).toContain("earlier run");
-  const ok = await call("edit", { path: join(current, "notes.md"), new_text: "x" });
-  expect(ok.is_error).toBe(false);
-});
+for (const mode of ["none", "workspace"] as const) {
+  test(`file tools cannot write the transcript or the sealed log, even without the OS sandbox (${mode})`, async () => {
+    const { old, current, call } = setupRuns(mode);
+    const oldEdit = await call("edit", { path: join(old, "log", "execution.log.jsonl"), new_text: "x" });
+    expect(oldEdit.is_error).toBe(true);
+    expect(oldEdit.content).toContain("earlier run");
+    const t = await call("edit", { path: join(current, "transcript.md"), new_text: "x" });
+    expect(t.is_error).toBe(true);
+    expect(t.content).toContain("written only by Tack");
+    const l = await call("edit", { path: join(current, "log", "execution.log.jsonl"), new_text: "x" });
+    expect(l.is_error).toBe(true);
+    expect(l.content).toContain("read-only execution log");
+    expect(readFileSync(join(current, "transcript.md"), "utf8")).toBe("current\n");
+    const ok = await call("edit", { path: join(current, "tmp", "notes.md"), new_text: "x" });
+    expect(ok.is_error).toBe(false);
+  });
+}
 
-test("bwrap policy mounts earlier runs read-only, then the current run writable, then its log read-only", () => {
+test("bwrap policy mounts earlier runs and the current run read-only, then scratch and requests writable, then the log read-only", () => {
   const { spec, ...paths } = setupRuns("workspace");
   const runs = realpathSync(paths.runs), current = realpathSync(paths.current);
   const argv = wrapCommand({ ...spec, kind: "bwrap" }, ["true"]);
   const mount = (flag: string, path: string) => argv.findIndex((a, i) => a === flag && argv[i + 1] === path && argv[i + 2] === path);
-  const runsRo = mount("--ro-bind", runs), currentRw = mount("--bind", current), logRo = mount("--ro-bind", join(current, "log"));
+  const runsRo = mount("--ro-bind", runs), currentRo = mount("--ro-bind", current);
+  const scratchRw = mount("--bind", join(current, "tmp")), requestsRw = mount("--bind", join(current, "requests"));
+  const logRo = mount("--ro-bind", join(current, "log"));
   expect(runsRo).toBeGreaterThan(-1);
-  expect(currentRw).toBeGreaterThan(runsRo);
-  expect(logRo).toBeGreaterThan(currentRw);
+  expect(currentRo).toBeGreaterThan(runsRo);
+  expect(mount("--bind", current)).toBe(-1);
+  expect(scratchRw).toBeGreaterThan(currentRo);
+  expect(requestsRw).toBeGreaterThan(currentRo);
+  expect(logRo).toBeGreaterThan(Math.max(scratchRw, requestsRw));
 });
-
 
 const entriesOf = (log: ExecutionLog) => readFileSync(log.path, "utf8").trim().split("\n").map(l => JSON.parse(l));
 
@@ -417,7 +441,8 @@ test("the cut tool lists and cuts blocks of the run's transcript", async () => {
 
   // Assert
   expect(listed.content).toContain(`r${read.log_seq}`);
-  expect(cut.content).toBe("cut 1 block(s)\n");
+  expect(cut.content).toContain("requested 1 cut(s)");
+  expect(applyCuts(transcript.path, queuedCuts(cutQueuePath(log.dir), transcript.path).map(c => c.id))).toEqual([`r${read.log_seq}`]);
   expect(readFileSync(transcript.path, "utf8").length).toBeLessThan(before - 8000);
   expect(readFileSync(transcript.path, "utf8")).toContain(`log seq=${read.log_seq}`);
 });

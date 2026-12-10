@@ -1,4 +1,5 @@
 import type { Message, ModelResponse, Provider, ProviderName, ToolCall, ToolDefinition } from "../types.ts";
+import type { CacheTtl } from "../cache-policy.ts";
 import { fetchWithRetry, HttpError, readSse, type RetryOptions } from "./http.ts";
 
 type Item = Record<string, unknown>;
@@ -114,6 +115,8 @@ export class ResponsesProvider implements Provider {
     private readonly opts: Pick<RetryOptions, "onRetry"> & {
       /** Sent as prompt_cache_key and the session headers on every request so turns of one run share a cache. */
       cacheKey: string;
+      /** "12h" asks for the 12-hour cache (2.5x write price); the default "30m" sends nothing extra. */
+      cacheTtl?: CacheTtl;
     },
     private readonly baseUrl = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
   ) {}
@@ -128,6 +131,8 @@ export class ResponsesProvider implements Provider {
       store: false,
       stream: true,
       prompt_cache_key: this.opts.cacheKey,
+      // https://developers.openai.com/api/docs/guides/prompt-caching: prompt_cache_options.ttl "30m" (default) or "12h".
+      prompt_cache_options: this.opts.cacheTtl === "12h" ? { ttl: "12h" } : undefined,
     });
 
     let refreshed = false;
