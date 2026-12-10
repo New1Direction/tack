@@ -5,6 +5,11 @@ on: push
 permissions:
   contents: read
 
+# One run per branch or tag: a newer push cancels the older run, so the 5 macOS slots don't pile up.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:

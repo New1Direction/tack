@@ -106,6 +106,8 @@ An extension adds tools the model can call and commands you can type in chat (`/
 
 Each call starts `command` with one JSON request on stdin, `{"kind": "tool", "name", "arguments"}` or `{"kind": "command", "name", "args"}`, and reads one JSON line from stdout: `{"text": "...", "is_error": false}`. Arguments starting with `./` are files in the extension's folder; the working directory is the workspace.
 
+Every call starts a new sandboxed process, so an extension keeps no state between calls: nothing in memory, no open connections. To remember something, write it to a file in the workspace, or put it in the reply so the model has it.
+
 What an extension can and can't do:
 
 - Extensions load only from `~/.config/tack/extensions`, never from a repository. At the start of a run each is copied into the run folder and runs from that read-only copy; its name, version and content hash go in the log.
