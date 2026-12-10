@@ -53,6 +53,8 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 
 ## 3. Skills
 
+**Status:** done. See "Skills" in the README.
+
 - A skill is a folder with a `SKILL.md` whose front matter has a `name` and a one-line `description`, the same format pi and Claude Code use.
 - Skills are read from `~/.config/tack/skills` and from the workspace's `.tack/skills`.
 - The system prompt lists only each skill's name and description. The model loads the body with `read` when it needs it.
