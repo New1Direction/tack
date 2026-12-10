@@ -17,6 +17,7 @@ import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, PROVIDERS } from "./providers/index.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
+import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
 
@@ -163,7 +164,8 @@ async function main(): Promise<number> {
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
     const chat = new TerminalChat(resolve(values.workspace ?? "."), values.model ?? DEFAULT_MODELS[name], values.effort);
     try {
-      const task = await chat.read();
+      const task = await readChatMessage(chat, () =>
+        "Start a task first; the sandbox applies once a run starts. To start without it, run tack with --sandbox none --network.");
       return task === null ? 0 : await run(values, task, chat);
     } finally {
       chat.close();
@@ -185,6 +187,20 @@ type Values = Record<string, string | boolean | undefined>;
 
 type Chat = Pick<TerminalChat, "activity" | "event" | "close" | "reply" | "meter" | "read" | "toolCall" | "toolResult"> &
   Partial<Pick<TerminalChat, "approve">>;
+
+/** Reads the next chat message, handling /sandbox commands without sending them to the model. */
+async function readChatMessage(chat: Chat, onSandbox: (command: SandboxCommand) => string): Promise<string | null> {
+  for (;;) {
+    const text = await chat.read();
+    const command = text === null ? null : parseSandboxCommand(text);
+    if (command === null) return text;
+    try {
+      chat.activity(onSandbox(command));
+    } catch (e) {
+      chat.activity(e instanceof Error ? e.message : String(e));
+    }
+  }
+}
 export async function run(values: Values, task: string, chat?: Chat,
   prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>): Promise<number> {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
@@ -433,7 +449,14 @@ export async function run(values: Values, task: string, chat?: Chat,
       if (chat) {
         if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
         if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached`);
-        const next = await chat.read();
+        const next = await readChatMessage(chat, (command) => {
+          if (command === "status") return `Sandbox is ${runtime.sandboxOn ? "on" : "off"}.`;
+          const on = command === "on";
+          if (!runtime.setSandbox(on)) return `Sandbox is already ${command}.`;
+          log.append({ event: "sandbox_change", mode: on ? spec.mode : "none", by: "user", turn });
+          transcript.appendNotes([sandboxNote(on)]);
+          return on ? "Sandbox on again." : "Sandbox off: commands now run with your full file and network access. Type /sandbox on to restore it.";
+        });
         if (next !== null) {
           transcript.appendUser(next);
           log.append({ event: "user_message", text: next });

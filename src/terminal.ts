@@ -129,11 +129,12 @@ export class TerminalChat {
     });
   }
 
-  /** Asks the person to approve one command outside the sandbox. Only "y" approves. */
+  /** Asks the person to approve one command outside the sandbox. Only typing "yes" and Enter approves. */
   approve(request: EscapeRequest): Promise<boolean> {
     if (this.closed) return Promise.resolve(false);
     this.entries.push({ label: "⚠ ", text: plain(`Run outside the sandbox: ${request.command}\nReason: ${request.reason}\nIn: ${request.cwd}`), style: accent + bold });
-    this.status = "Run this outside the sandbox?  y approve   any other key deny";
+    this.status = "Run this outside the sandbox?  Type yes and press Enter to approve   Enter or Esc denies";
+    this.setInput("");
     return new Promise(resolve => {
       this.approval = (approved) => {
         this.approval = undefined;
@@ -212,9 +213,18 @@ export class TerminalChat {
     if (key.name === "paste-start") { this.pasting = true; return; }
     if (key.name === "paste-end") { this.pasting = false; return; }
     if (key.ctrl && key.name === "c" && !this.pasting) { this.endInput(); return; }
-    // While an approval waits, one key decides it; pasted text never approves.
+    // While an approval waits, only typing "yes" then Enter approves. Pasted text is ignored.
     if (this.approval) {
-      if (!this.pasting) this.approval(!key.ctrl && !key.meta && (value === "y" || value === "Y"));
+      if (this.pasting) return;
+      if (key.name === "return" || key.name === "enter" || key.name === "escape") {
+        const approved = key.name !== "escape" && this.input.join("").trim().toLowerCase() === "yes";
+        this.setInput("");
+        this.approval(approved);
+        return;
+      }
+      if (key.name === "backspace" && this.cursor) this.input.splice(--this.cursor, 1);
+      else if (value && !key.ctrl && !key.meta && plain(value)) this.input.splice(this.cursor++, 0, plain(value));
+      this.refresh();
       return;
     }
     if (key.ctrl && key.name === "o" && !this.pasting) {

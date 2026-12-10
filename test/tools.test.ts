@@ -343,3 +343,33 @@ test.skipIf(!hasSandbox)("an approved command really runs outside the sandbox, l
     rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+test.skipIf(!hasSandbox)("the person can switch the sandbox off and back on; the tool list never changes", async () => {
+  // Arrange
+  const { call, rt } = setup("workspace", false);
+  const tools = rt.definitions.map(d => d.name);
+  const outsideDir = mkdtempSync(join(homedir(), ".tack-test-"));
+  const outside = join(outsideDir, "outside.txt");
+  const write = () => call("bash", { command: `touch '${outside}' && echo wrote` });
+  try {
+    // Act + Assert
+    expect((await write()).content).not.toContain("wrote");
+    expect(rt.setSandbox(false)).toBe(true);
+    expect(rt.setSandbox(false)).toBe(false);
+    expect(rt.sandboxOn).toBe(false);
+    expect((await write()).content).toContain("wrote");
+    expect((await call("bash_outside_sandbox", { command: "true", reason: "x" })).content).toContain("sandbox is off");
+    rmSync(outside);
+    expect(rt.setSandbox(true)).toBe(true);
+    expect((await write()).content).not.toContain("wrote");
+    expect(rt.definitions.map(d => d.name)).toEqual(tools);
+  } finally {
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("a run started without a sandbox cannot switch one on", () => {
+  const { rt } = setup("none");
+  expect(rt.sandboxOn).toBe(false);
+  expect(() => rt.setSandbox(true)).toThrow(/started without a sandbox/);
+});
