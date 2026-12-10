@@ -28,6 +28,10 @@ Choose a provider, then run its chat command from the repository you want Tack t
 | Anthropic API (default) | Set `ANTHROPIC_API_KEY` | `tack` |
 | OpenAI API | Set `OPENAI_API_KEY` | `tack --provider openai-api` |
 
+Tack also speaks OpenAI Chat Completions, which most other providers use. `tack providers` lists them (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others) with the variable each one reads its key from; `tack providers <name>` lists that provider's models, context windows and prices. For example, `tack --provider deepseek` with `DEEPSEEK_API_KEY` set. Any other Chat Completions endpoint, such as a local model server, works with `--provider openai-compatible --base-url <url> --model <id>` (key, if needed, in `OPENAI_COMPATIBLE_API_KEY`).
+
+The provider list, prices and per-model request quirks come from [pi](https://github.com/earendil-works/pi)'s catalog (MIT); see [THIRD_PARTY.md](THIRD_PARTY.md). Tack still has no runtime dependencies.
+
 A useful first prompt is “Run the tests and tell me what they cover.” Press **Ctrl+O** to inspect tool output, enter a follow-up to continue the session, or type `/exit` to return to your shell.
 
 For a single task, pass the prompt as an argument. Use `-w` to target a workspace explicitly.

@@ -1,0 +1,2899 @@
+{
+ "source": "@earendil-works/pi-ai (MIT, Copyright (c) 2026 Earendil Inc.)",
+ "providers": {
+  "kimi-coding": {
+   "name": "Kimi For Coding",
+   "baseUrl": "https://api.kimi.com/coding/v1",
+   "keyEnv": "KIMI_API_KEY",
+   "models": {
+    "k3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 3,
+      "out": 15,
+      "cacheRead": 0.3,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "k3-256k": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 3,
+      "out": 15,
+      "cacheRead": 0.3,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "k3.1-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 2,
+      "out": 10,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "k3.1-pro-highspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 4,
+      "out": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "kimi-for-coding": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.95,
+      "out": 4,
+      "cacheRead": 0.19,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "kimi-for-coding-highspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 1.9,
+      "out": 8,
+      "cacheRead": 0.38,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    }
+   }
+  },
+  "ant-ling": {
+   "name": "Ant Ling",
+   "baseUrl": "https://api.ant-ling.com/v1",
+   "keyEnv": "ANT_LING_API_KEY",
+   "models": {
+    "Ling-3.0-flash": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.075,
+      "out": 0.224,
+      "cacheRead": 0.015,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Ling-3.0-flash-VL": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.075,
+      "out": 0.224,
+      "cacheRead": 0.015,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Ling-3.0-tiny": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Ling-3.1-flash": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.3,
+      "out": 0.9,
+      "cacheRead": 0.06,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Ling-3.2-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    }
+   }
+  },
+  "zai": {
+   "name": "Z.AI",
+   "baseUrl": "https://api.z.ai/api/coding/paas/v4",
+   "keyEnv": "ZAI_API_KEY",
+   "models": {
+    "glm-4.7": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 202752,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.6,
+      "out": 2.2,
+      "cacheRead": 0.11,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "glm-5-turbo": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 202752,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.2,
+      "out": 4,
+      "cacheRead": 0.24,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "glm-5.2": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.26,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "glm-5.2-highspeed": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "glm-5.3": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.26,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "glm-5.3-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.15,
+      "out": 0.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "glm-5.3-highspeed": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "glm-5.4": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.26,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    }
+   }
+  },
+  "moonshotai-cn": {
+   "name": "Moonshot AI CN",
+   "baseUrl": "https://api.moonshot.cn/v1",
+   "keyEnv": "MOONSHOT_API_KEY",
+   "models": {
+    "kimi-k2.6": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.9711,
+      "out": 4.0337,
+      "cacheRead": 0.1643,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "kimi-k2.7-code": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.9711,
+      "out": 4.0337,
+      "cacheRead": 0.1942,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "kimi-k2.7-code-highspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.9421,
+      "out": 8.0673,
+      "cacheRead": 0.3884,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "kimi-k3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 3,
+      "out": 15,
+      "cacheRead": 0.3,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "kimi-k3.1-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 1.9437,
+      "out": 10.1671,
+      "cacheRead": 0.1944,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "kimi-k3.1-pro-highspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 3.8874,
+      "out": 20.3342,
+      "cacheRead": 0.1944,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    }
+   }
+  },
+  "xiaomi-token-plan-sgp": {
+   "name": "Xiaomi Token Plan SGP",
+   "baseUrl": "https://token-plan-sgp.xiaomimimo.com/v1",
+   "keyEnv": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+   "models": {
+    "mimo-v2.6-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    }
+   }
+  },
+  "cerebras": {
+   "name": "Cerebras",
+   "baseUrl": "https://api.cerebras.ai/v1",
+   "keyEnv": "CEREBRAS_API_KEY",
+   "models": {
+    "gpt-oss-120b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 40960,
+     "cost": {
+      "in": 0.35,
+      "out": 0.75,
+      "cacheRead": 0.35,
+      "cacheWrite": 0
+     }
+    },
+    "qwen-3.8-27b": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 40960,
+     "cost": {
+      "in": 0.99,
+      "out": 1.49,
+      "cacheRead": 0.99,
+      "cacheWrite": 0
+     }
+    }
+   }
+  },
+  "nvidia": {
+   "name": "NVIDIA",
+   "baseUrl": "https://integrate.api.nvidia.com/v1",
+   "keyEnv": "NVIDIA_API_KEY",
+   "models": {
+    "minimaxai/minimax-m3.1-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "mistralai/mistral-large-4-1t-a52b": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "moonshotai/kimi-k3.1-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 256000,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "nvidia/nemotron-3-ultra-550b-a55b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "nvidia/nemotron-3.5-bolt-e4b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 65536,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "nvidia/nemotron-3.5-lightning-30b-a3b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "poolside/laguna-xs-2.1": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "stepfun-ai/step-5-preview": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "thinkingmachines/inkling-2-small": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "z-ai/glm-5.3-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    }
+   }
+  },
+  "xiaomi-token-plan-ams": {
+   "name": "Xiaomi Token Plan AMS",
+   "baseUrl": "https://token-plan-ams.xiaomimimo.com/v1",
+   "keyEnv": "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+   "models": {
+    "mimo-v2.6-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    }
+   }
+  },
+  "moonshotai": {
+   "name": "Moonshot AI",
+   "baseUrl": "https://api.moonshot.ai/v1",
+   "keyEnv": "MOONSHOT_API_KEY",
+   "models": {
+    "kimi-k2.6": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.95,
+      "out": 4,
+      "cacheRead": 0.16,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "kimi-k2.7-code": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.95,
+      "out": 4,
+      "cacheRead": 0.19,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "kimi-k2.7-code-highspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.9,
+      "out": 8,
+      "cacheRead": 0.38,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "kimi-k3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 3,
+      "out": 15,
+      "cacheRead": 0.3,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "kimi-k3.1-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 2,
+      "out": 10,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "kimi-k3.1-pro-highspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 4,
+      "out": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    }
+   }
+  },
+  "together": {
+   "name": "Together",
+   "baseUrl": "https://api.together.ai/v1",
+   "keyEnv": "TOGETHER_API_KEY",
+   "models": {
+    "deepseek-ai/DeepSeek-V4.1-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.3,
+      "out": 1.2,
+      "cacheRead": 0.006,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.3,
+      "out": 1.2,
+      "cacheRead": 0.006,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.6,
+      "out": 2.4,
+      "cacheRead": 0.012,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "elorian-labs/glimpse-1.0": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 256000,
+     "cost": {
+      "in": 0.6,
+      "out": 3,
+      "cacheRead": 0.06,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "meta-models/Muse-Glimmer-30B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.35,
+      "out": 1.5,
+      "cacheRead": 0.04,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "meta-models/Muse-Spark-Open-816B-A42B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.25,
+      "out": 4.25,
+      "cacheRead": 0.15,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "MiniMaxAI/MiniMax-M3.1-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 524288,
+     "cost": {
+      "in": 0.15,
+      "out": 0.6,
+      "cacheRead": 0.015,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "moonshotai/Kimi-K3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 3,
+      "out": 15,
+      "cacheRead": 0.3,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "moonshotai/Kimi-K3.1-Pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 2,
+      "out": 10,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.15,
+      "out": 0.5,
+      "cacheRead": 0.02,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Qwen/Qwen3.5-9B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.17,
+      "out": 0.25,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Qwen/Qwen3.6-Plus": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.5,
+      "out": 3,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Qwen/Qwen3.7-Max": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 2.5,
+      "out": 7.5,
+      "cacheRead": 0.5,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Qwen/Qwen3.7-Plus": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.32,
+      "out": 1.28,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Qwen/Qwen3.8-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.15,
+      "out": 0.47,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "Qwen/Qwen4-Max": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.5,
+      "out": 4.5,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "ricursive-ai/Ripple-65B-Preview": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.2,
+      "out": 0.6,
+      "cacheRead": 0.02,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "stepfun-ai/Step-5": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 1,
+      "out": 2.7,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "tencent/Hy4": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.834,
+      "out": 2.501,
+      "cacheRead": 0.042,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "thinkingmachines/Inkling-2-Small": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.3,
+      "out": 1,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "zai-org/GLM-5.2": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048575,
+     "maxTokens": 164000,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.26,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "zai-org/GLM-5.3": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048575,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.26,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "zai-org/GLM-5.3-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048575,
+     "maxTokens": 400000,
+     "cost": {
+      "in": 0.15,
+      "out": 0.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    }
+   }
+  },
+  "xiaomi-token-plan-cn": {
+   "name": "Xiaomi Token Plan CN",
+   "baseUrl": "https://token-plan-cn.xiaomimimo.com/v1",
+   "keyEnv": "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+   "models": {
+    "mimo-v2.6-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0,
+      "out": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    }
+   }
+  },
+  "zai-coding-cn": {
+   "name": "Z.AI Coding CN",
+   "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+   "keyEnv": "ZAI_CODING_CN_API_KEY",
+   "models": {
+    "glm-5.3": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.26,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "glm-5.3-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.15,
+      "out": 0.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "glm-5.4": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.26,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    }
+   }
+  },
+  "xiaomi": {
+   "name": "Xiaomi",
+   "baseUrl": "https://api.xiaomimimo.com/v1",
+   "keyEnv": "XIAOMI_API_KEY",
+   "models": {
+    "mimo-v2.6-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.14,
+      "out": 0.28,
+      "cacheRead": 0.0028,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.435,
+      "out": 0.87,
+      "cacheRead": 0.0036,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "mimo-v2.6-pro-ultraspeed": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 4.35,
+      "out": 8.7,
+      "cacheRead": 0.036,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "supportsReasoningEffort": false,
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    }
+   }
+  },
+  "groq": {
+   "name": "Groq",
+   "baseUrl": "https://api.groq.com/openai/v1",
+   "keyEnv": "GROQ_API_KEY",
+   "models": {
+    "openai/gpt-oss-120b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.33,
+      "out": 0.71,
+      "cacheRead": 0.17,
+      "cacheWrite": 0
+     }
+    },
+    "openai/gpt-oss-20b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.17,
+      "out": 0.36,
+      "cacheRead": 0.09,
+      "cacheWrite": 0
+     }
+    },
+    "openai/gpt-oss-safeguard-20b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.17,
+      "out": 0.36,
+      "cacheRead": 0.09,
+      "cacheWrite": 0
+     }
+    },
+    "qwen/qwen3.8-27b": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0.8,
+      "out": 4,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    }
+   }
+  },
+  "huggingface": {
+   "name": "Hugging Face",
+   "baseUrl": "https://router.huggingface.co/v1",
+   "keyEnv": "HF_TOKEN",
+   "models": {
+    "Amazon-FMR/Ergo": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.8,
+      "out": 2.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     }
+    },
+    "CohereLabs/command-a-plus-05-2026-bf16": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 192000,
+     "maxTokens": 64000,
+     "cost": {
+      "in": 0.3,
+      "out": 1.5,
+      "cacheRead": 0.15,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-R1-0528": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 163840,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.5,
+      "out": 2.15,
+      "cacheRead": 0.35,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V3": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 163840,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0.32,
+      "out": 0.89,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V3-0324": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1,
+      "out": 2.625,
+      "cacheRead": 0.02,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V3.1": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 163840,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0.25,
+      "out": 0.95,
+      "cacheRead": 0.13,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V3.2": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 163840,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.26,
+      "out": 0.38,
+      "cacheRead": 0.13,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V4-Flash": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.09,
+      "out": 0.18,
+      "cacheRead": 0.018,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V4-Flash-0731": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.06,
+      "out": 0.18,
+      "cacheRead": 0.015,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.2156,
+      "out": 0.6468,
+      "cacheRead": 0.00686,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V4-Pro": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 393216,
+     "cost": {
+      "in": 0.75726,
+      "out": 1.5781,
+      "cacheRead": 0.21,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V4-Pro-0813": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 1.3,
+      "out": 2.6,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.0019,
+      "out": 0.5,
+      "cacheRead": 0.0019,
+      "cacheWrite": 0
+     }
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.02,
+      "out": 0.2,
+      "cacheRead": 0.001,
+      "cacheWrite": 0
+     }
+    },
+    "google/gemma-3-12b-it": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.05,
+      "out": 0.15,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "google/gemma-3-27b-it": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.08,
+      "out": 0.16,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "google/gemma-3-4b-it": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.04,
+      "out": 0.05,
+      "cacheRead": 0.02,
+      "cacheWrite": 0
+     }
+    },
+    "google/gemma-4-26B-A4B-it": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.09,
+      "out": 0.27,
+      "cacheRead": 0.049,
+      "cacheWrite": 0
+     }
+    },
+    "google/gemma-4-31B-it": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.34,
+      "out": 0.1,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     }
+    },
+    "ibm-granite/granite-4.2-8b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 117964,
+     "cost": {
+      "in": 0.06,
+      "out": 0.15,
+      "cacheRead": 0.015,
+      "cacheWrite": 0
+     }
+    },
+    "inclusionAI/Ling-3.0-flash": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.06,
+      "out": 0.18,
+      "cacheRead": 0.012,
+      "cacheWrite": 0
+     }
+    },
+    "inclusionAI/Ling-3.0-flash-VL": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.06,
+      "out": 0.18,
+      "cacheRead": 0.012,
+      "cacheWrite": 0
+     }
+    },
+    "inclusionAI/LingSante-3.1-air-VL": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.12,
+      "out": 0.36,
+      "cacheRead": 0.024,
+      "cacheWrite": 0
+     }
+    },
+    "LiquidAI/LFM2.5-24B-A2B": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 128000,
+     "maxTokens": 128000,
+     "cost": {
+      "in": 0.05,
+      "out": 0.7,
+      "cacheRead": 0.025,
+      "cacheWrite": 0
+     }
+    },
+    "LiquidAI/LFM3-1.7B": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0.08,
+      "out": 0.2,
+      "cacheRead": 0.02,
+      "cacheWrite": 0
+     }
+    },
+    "meta-llama/Llama-3.1-70B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 4096,
+     "cost": {
+      "in": 0.72,
+      "out": 0.72,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "meta-llama/Llama-3.1-8B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 4096,
+     "cost": {
+      "in": 0.02,
+      "out": 0.04,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "meta-llama/Llama-3.2-3B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.05,
+      "out": 0.33,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "meta-llama/Llama-3.3-70B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 128000,
+     "cost": {
+      "in": 0.1,
+      "out": 0.32,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "meta-llama/Llama-4-Maverick-17B-128E-Instruct": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 524288,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0.35,
+      "out": 1,
+      "cacheRead": 0.17,
+      "cacheWrite": 0
+     }
+    },
+    "meta-llama/Llama-4-Scout-17B-16E-Instruct": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 327680,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0.1,
+      "out": 0.3,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "meta-models/Muse-Glimmer-30B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.25,
+      "out": 1.1,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     }
+    },
+    "meta-models/Muse-Spark-Open-816B-A42B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1.25,
+      "out": 4.25,
+      "cacheRead": 0.15,
+      "cacheWrite": 0
+     }
+    },
+    "MiniMaxAI/MiniMax-M2.5": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 65536,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.3,
+      "out": 1.2,
+      "cacheRead": 0.06,
+      "cacheWrite": 0
+     }
+    },
+    "MiniMaxAI/MiniMax-M2.7": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 196608,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.6,
+      "out": 1.8,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "MiniMaxAI/MiniMax-M3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 524288,
+     "cost": {
+      "in": 0.23,
+      "out": 0.96,
+      "cacheRead": 0.05,
+      "cacheWrite": 0
+     }
+    },
+    "MiniMaxAI/MiniMax-M3.1-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 524288,
+     "cost": {
+      "in": 0.13125,
+      "out": 0.525,
+      "cacheRead": 0.013125,
+      "cacheWrite": 0
+     }
+    },
+    "mistralai/Mistral-Large-4-1T-A52B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.7,
+      "out": 2.1,
+      "cacheRead": 0.07,
+      "cacheWrite": 0
+     }
+    },
+    "moonshotai/Kimi-K2.5": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.6,
+      "out": 3,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "moonshotai/Kimi-K2.6": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.57,
+      "out": 2.4,
+      "cacheRead": 0.114,
+      "cacheWrite": 0
+     }
+    },
+    "moonshotai/Kimi-K2.7-Code": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.6,
+      "out": 3,
+      "cacheRead": 0.12,
+      "cacheWrite": 0
+     }
+    },
+    "moonshotai/Kimi-K3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 1.5,
+      "out": 7.5,
+      "cacheRead": 0.15,
+      "cacheWrite": 0
+     }
+    },
+    "moonshotai/Kimi-K3.1-Pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 0.253,
+      "out": 8.1,
+      "cacheRead": 0.18,
+      "cacheWrite": 0
+     }
+    },
+    "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.06,
+      "out": 0.24,
+      "cacheRead": 0.012,
+      "cacheWrite": 0
+     }
+    },
+    "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.075,
+      "out": 0.4,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 128000,
+     "cost": {
+      "in": 0.5,
+      "out": 2.2,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     }
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.05,
+      "out": 0.16,
+      "cacheRead": 0.01,
+      "cacheWrite": 0
+     }
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0.1,
+      "out": 0.4,
+      "cacheRead": 0.08,
+      "cacheWrite": 0
+     }
+    },
+    "openai/gpt-oss-120b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.03,
+      "out": 0.15,
+      "cacheRead": 0.015,
+      "cacheWrite": 0
+     }
+    },
+    "openai/gpt-oss-20b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.03,
+      "out": 0.13,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     }
+    },
+    "openai/gpt-oss-safeguard-20b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.07,
+      "out": 0.2,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen2.5-72B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 32768,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0.36,
+      "out": 0.4,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen2.5-Coder-32B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 32768,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0.66,
+      "out": 1,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen2.5-VL-72B-Instruct": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 128000,
+     "maxTokens": 8192,
+     "cost": {
+      "in": 0.8,
+      "out": 1,
+      "cacheRead": 0.4,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-14B": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 40960,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.12,
+      "out": 0.24,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-235B-A22B-Instruct-2507": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0.09,
+      "out": 0.55,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-30B-A3B": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 40960,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0.12,
+      "out": 0.5,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-30B-A3B-Instruct-2507": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0.1,
+      "out": 0.3,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-32B": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 40960,
+     "maxTokens": 16384,
+     "cost": {
+      "in": 0.08,
+      "out": 0.28,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-Coder-30B-A3B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.15,
+      "out": 0.6,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-Coder-480B-A35B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.3,
+      "out": 1,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-Coder-Next": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.12,
+      "out": 0.8,
+      "cacheRead": 0.07,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-Next-80B-A3B-Instruct": {
+     "reasoning": false,
+     "images": false,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.09,
+      "out": 1.1,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-VL-235B-A22B-Instruct": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.2,
+      "out": 0.88,
+      "cacheRead": 0.11,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-VL-30B-A3B-Instruct": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.15,
+      "out": 0.6,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3-VL-8B-Instruct": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.25,
+      "out": 0.75,
+      "cacheRead": 0.12,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.5-27B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.26,
+      "out": 2.6,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.5-35B-A3B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.14,
+      "out": 1,
+      "cacheRead": 0.05,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.5-397B-A17B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 32768,
+     "cost": {
+      "in": 0.45,
+      "out": 3,
+      "cacheRead": 0.22,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.5-9B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.083,
+      "out": 0.122,
+      "cacheRead": 0.075,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.6-27B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.32,
+      "out": 3.2,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.6-35B-A3B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.1,
+      "out": 0.89,
+      "cacheRead": 0.035,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.8-2.4T-A95B": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 2,
+      "out": 6,
+      "cacheRead": 0.25,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.8-27B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.04,
+      "out": 1.35,
+      "cacheRead": 0.018,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen3.8-Flash-Next": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.15,
+      "out": 0.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     }
+    },
+    "Qwen/Qwen4-35B-A3B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.04,
+      "out": 0.3,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "RadixArk/DaisyRose-27B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 262144,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.15,
+      "out": 1.875,
+      "cacheRead": 0.0375,
+      "cacheWrite": 0
+     }
+    },
+    "reflection/Beam-1.0-501B-A23B": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.25,
+      "out": 1,
+      "cacheRead": 0.05,
+      "cacheWrite": 0
+     }
+    },
+    "RekaAI/reka-edge-2603": {
+     "reasoning": false,
+     "images": true,
+     "contextWindow": 16384,
+     "maxTokens": 14745,
+     "cost": {
+      "in": 0.1,
+      "out": 0.1,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "tencent/Hy4": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.834,
+      "out": 2.501,
+      "cacheRead": 0.042,
+      "cacheWrite": 0
+     }
+    },
+    "tencent/Hy4-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.05,
+      "out": 0.2,
+      "cacheRead": 0.003,
+      "cacheWrite": 0
+     }
+    },
+    "thinkingmachines/Inkling": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 1,
+      "out": 4.05,
+      "cacheRead": 0.17,
+      "cacheWrite": 0
+     }
+    },
+    "thinkingmachines/Inkling-2-Mini": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 65536,
+     "cost": {
+      "in": 0.06,
+      "out": 0.24,
+      "cacheRead": 0.012,
+      "cacheWrite": 0
+     }
+    },
+    "thinkingmachines/Inkling-2-Small": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.15,
+      "out": 0.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     }
+    },
+    "thinkingmachines/Inkling-Small": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 524288,
+     "maxTokens": 524288,
+     "cost": {
+      "in": 0.45,
+      "out": 1.2,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     }
+    },
+    "XiaomiMiMo/MiMo-V2.6-Flash-MOPD": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.5,
+      "out": 1,
+      "cacheRead": 0.05,
+      "cacheWrite": 0
+     }
+    },
+    "XiaomiMiMo/MiMo-V2.6-Flash-RL": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.14,
+      "out": 0.27,
+      "cacheRead": 0.003,
+      "cacheWrite": 0
+     }
+    },
+    "XiaomiMiMo/MiMo-V2.6-Pro-RL": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.387,
+      "out": 0.783,
+      "cacheRead": 0.00324,
+      "cacheWrite": 0
+     }
+    },
+    "zai-org/GLM-4.6": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 202752,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.5,
+      "out": 2,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     }
+    },
+    "zai-org/GLM-4.7": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 202752,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.4,
+      "out": 1.75,
+      "cacheRead": 0.08,
+      "cacheWrite": 0
+     }
+    },
+    "zai-org/GLM-4.7-Flash": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 131072,
+     "maxTokens": 128000,
+     "cost": {
+      "in": 0.0605,
+      "out": 0.4,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "zai-org/GLM-5": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 202752,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 1,
+      "out": 3.2,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "zai-org/GLM-5.2": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.5625,
+      "out": 1.8,
+      "cacheRead": 0.105,
+      "cacheWrite": 0
+     }
+    },
+    "zai-org/GLM-5.3": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.0698,
+      "out": 1.32,
+      "cacheRead": 0,
+      "cacheWrite": 0
+     }
+    },
+    "zai-org/GLM-5.3-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.0399,
+      "out": 0.0784,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     }
+    }
+   }
+  },
+  "baseten": {
+   "name": "Baseten",
+   "baseUrl": "https://inference.baseten.co/v1",
+   "keyEnv": "BASETEN_API_KEY",
+   "models": {
+    "deepseek-ai/DeepSeek-V4-Pro-0813": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.32,
+      "out": 3.96,
+      "cacheRead": 0.132,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.3,
+      "out": 1.2,
+      "cacheRead": 0.007,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 0.6,
+      "out": 2.4,
+      "cacheRead": 0.014,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "meta-models/muse-spark-open": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 1.25,
+      "out": 4.25,
+      "cacheRead": 0.15,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "moonshotai/Kimi-K3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 3,
+      "out": 15,
+      "cacheRead": 0.3,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "moonshotai/Kimi-K3.1-Pro": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 2,
+      "out": 10,
+      "cacheRead": 0.2,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 1048576,
+     "cost": {
+      "in": 0.2,
+      "out": 0.5,
+      "cacheRead": 0.04,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": false
+     }
+    },
+    "openai/gpt-oss-120b": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 128072,
+     "maxTokens": 128072,
+     "cost": {
+      "in": 0.1,
+      "out": 0.5,
+      "cacheRead": 0.1,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "reflection/Beam-1.0": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.4,
+      "out": 1.2,
+      "cacheRead": 0.04,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "zai-org/GLM-5.2": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.14,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "zai-org/GLM-5.3": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.14,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "zai-org/GLM-5.3-Fast": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 2.1,
+      "out": 6.6,
+      "cacheRead": 0.21,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "zai-org/GLM-5.3-Flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 131072,
+     "cost": {
+      "in": 0.15,
+      "out": 0.5,
+      "cacheRead": 0.03,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    },
+    "zai-org/GLM-5.4": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1048576,
+     "maxTokens": 262144,
+     "cost": {
+      "in": 1.4,
+      "out": 4.4,
+      "cacheRead": 0.18,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "supportsReasoningEffort": true
+     }
+    }
+   }
+  },
+  "deepseek": {
+   "name": "DeepSeek",
+   "baseUrl": "https://api.deepseek.com",
+   "keyEnv": "DEEPSEEK_API_KEY",
+   "models": {
+    "deepseek-flash": {
+     "reasoning": true,
+     "images": true,
+     "contextWindow": 1000000,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 0.3,
+      "out": 1.2,
+      "cacheRead": 0.006,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    },
+    "deepseek-v4-pro": {
+     "reasoning": true,
+     "images": false,
+     "contextWindow": 1000000,
+     "maxTokens": 384000,
+     "cost": {
+      "in": 1.32,
+      "out": 3.96,
+      "cacheRead": 0.044,
+      "cacheWrite": 0
+     },
+     "compat": {
+      "maxTokensField": "max_tokens",
+      "requiresReasoningContentOnAssistantMessages": true
+     }
+    }
+   }
+  }
+ }
+}

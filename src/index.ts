@@ -5,7 +5,7 @@ import { migrateConfig } from "./config-migrate.ts";
 import { decideDropThinking } from "./thinking.ts";
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CACHE_TTLS, cacheCosts, CUT_TIMINGS, cutPaysNow, decideCuts, extendedTtl, type CacheTtl, type CutTiming } from "./cache-policy.ts";
+import { cacheCosts, cacheTtlsFor, CUT_TIMINGS, cutPaysNow, decideCuts, extendedTtl, type CacheTtl, type CutTiming } from "./cache-policy.ts";
 import { estimateTurnsLeft, pastRunTurns } from "./turns-left.ts";
 import { applyCuts, cutCommand, cutQueuePath, largestBlocks, queuedCuts, setQueue, tokensOf } from "./cut.ts";
 import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
@@ -19,7 +19,8 @@ import { canonical, configDir, legacyConfigDir, within, privateDirs } from "./pa
 import { ExecutionLog, receiptStore } from "./log.ts";
 import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
 import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
-import { createProvider, DEFAULT_MODELS, PROVIDERS } from "./providers/index.ts";
+import { createProvider, DEFAULT_MODELS, defaultModel, PROVIDERS } from "./providers/index.ts";
+import { CATALOG, catalogRates } from "./providers/catalog.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
 import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
@@ -49,11 +50,14 @@ const USAGE = `Tack
   tack login chatgpt [--port 1455] [--no-browser]
   tack logout chatgpt
   tack verify [--chain-only] <path/to/execution.log.jsonl>
+  tack providers [name]          List providers, or one provider's models and prices
   tack cut [--transcript FILE] --list | ID...
 
 Options
   --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt). Default claude-api
-  --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}
+                         Also any provider from tack providers, or openai-compatible with --base-url
+  --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}; catalog providers: their first model
+  --base-url <url>       The provider's API address. Required for openai-compatible
   --effort <level>       Tack recommends max for demanding tasks. Use xhigh if max is unavailable.
                          Supported levels depend on the model. Omit for the provider default.
   -w, --workspace <dir>  Default: current directory
@@ -158,6 +162,7 @@ async function main(): Promise<number> {
       "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
       price: { type: "string" },
+      "base-url": { type: "string" },
       port: { type: "string" },
       "no-browser": { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -185,6 +190,10 @@ async function main(): Promise<number> {
     err(logoutChatGPT() ? "Signed out." : "Was not signed in.");
     return 0;
   }
+  if (cmd === "providers" && positionals.length <= 2) {
+    process.stdout.write(providersListing(arg));
+    return 0;
+  }
   if (positionals.length <= 2 && cmd === "verify") {
     // Never start a run from a verify with a missing or empty path.
     if (!arg) { err("Usage: tack verify [--chain-only] <path/to/execution.log.jsonl>"); return 2; }
@@ -197,7 +206,7 @@ async function main(): Promise<number> {
   if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
     const name = (values.provider ?? "claude-api") as ProviderName;
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
-    const chat = new TerminalChat(resolve(values.workspace ?? "."), values.model ?? DEFAULT_MODELS[name], values.effort);
+    const chat = new TerminalChat(resolve(values.workspace ?? "."), values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
     try {
       const task = await readChatMessage(chat, () =>
         "Start a task first; the sandbox applies once a run starts. To start without it, run tack with --sandbox none --network.");
@@ -240,7 +249,8 @@ export async function run(values: Values, task: string, chat?: Chat,
   prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>): Promise<number> {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
   if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
-  const model = (values.model as string | undefined) ?? DEFAULT_MODELS[providerName];
+  const model = (values.model as string | undefined) ?? defaultModel(providerName);
+  if (!model) throw new Error(`--provider ${providerName} needs --model`);
   const effort = values.effort as string | undefined;
   const workspace = canonical((values.workspace as string | undefined) ?? ".");
   if (!existsSync(workspace) || !statSync(workspace).isDirectory()) throw new Error(`workspace is not a directory: ${workspace}`);
@@ -251,7 +261,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const bashTimeoutMs = Math.floor(num(values["bash-timeout"] as string, "bash-timeout", 120_000));
   const maxTokens = Math.floor(num(values["max-tokens"] as string, "max-tokens", 32_000));
   const maxResultChars = Math.floor(num(values["max-result-chars"] as string, "max-result-chars", 20_000));
-  const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : undefined;
+  const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : catalogRates(providerName, model);
   const isSub = providerName === "chatgpt-sub";
 
   const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
@@ -293,7 +303,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const timing = (values["cut-timing"] as string | undefined) ?? "auto";
   if (!CUT_TIMINGS.includes(timing as CutTiming)) throw new Error(`--cut-timing must be ${CUT_TIMINGS.join(", ")}`);
   const fixedTurnsLeft = values["cut-turns-left"] === undefined ? undefined : Math.floor(num(values["cut-turns-left"] as string, "cut-turns-left", 1));
-  const ttls = CACHE_TTLS[providerName];
+  const ttls = cacheTtlsFor(providerName);
   const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
   if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
   const runtime = new ToolRuntime({
@@ -310,6 +320,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   let progress: CommandProgress | undefined;
   const provider = createProvider(providerName, model, {
     maxTokens,
+    baseUrl: values["base-url"] as string | undefined,
     cacheTtl,
     runId,
     onRetry: (info) => {
@@ -628,6 +639,22 @@ export async function run(values: Values, task: string, chat?: Chat,
     if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
   }
   return stop("max_turns", `turn limit of ${maxTurns} reached`);
+}
+
+/** `tack providers`: every provider with its key variable, or one catalog provider's models and prices. */
+export function providersListing(name?: string): string {
+  if (!name) {
+    const rows = PROVIDERS.map((p) => {
+      const c = CATALOG[p];
+      const key = c ? c.keyEnv : p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "openai-api" ? "OPENAI_API_KEY" : p === "chatgpt-sub" ? "tack login chatgpt" : "--base-url, OPENAI_COMPATIBLE_API_KEY";
+      return `${p}\t${c ? c.name : "built in"}\t${key}\t${c ? Object.keys(c.models).length + " models" : ""}`;
+    });
+    return `provider\tname\tkey\tmodels\n${rows.join("\n")}\n`;
+  }
+  const c = CATALOG[name];
+  if (!c) throw new Error(`${name} is not a catalog provider; tack providers lists them`);
+  const rows = Object.entries(c.models).map(([id, m]) => `${id}\t${m.contextWindow ?? "?"}\t${m.cost ? `${m.cost.in}/${m.cost.out}` : "?"}\t${m.images ? "images" : ""}`);
+  return `${c.name} (${c.baseUrl}, key in ${c.keyEnv})\nmodel\tcontext\tUSD per M in/out\tinput\n${rows.join("\n")}\n`;
 }
 
 /** The outcome of the last run, for --json. */
