@@ -53,13 +53,13 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
     {
       name: "edit",
       description:
-        `Create, overwrite or patch a file. Without old_text, new_text becomes the whole file (parent directories are created). With old_text, that exact text is replaced by new_text; it must occur exactly once unless replace_all is true. ${writeScope} ` +
+        `Create, overwrite or patch a file. With missing or empty old_text, new_text becomes the whole file (parent directories are created). With old_text, that exact text is replaced by new_text; it must occur exactly once unless replace_all is true. ${writeScope} ` +
         "Full tool arguments and results are available in the execution log.",
       input_schema: {
         type: "object",
         properties: {
           path: { type: "string", description: "Target file path, absolute or relative to the workspace." },
-          old_text: { type: "string", description: "Exact text to replace. Omit to write the whole file." },
+          old_text: { type: "string", description: "Exact text to replace. Omit or pass an empty string to write the whole file." },
           new_text: { type: "string", description: "Replacement text, or the full file contents when old_text is omitted." },
           replace_all: { type: "boolean", description: "Replace every occurrence of old_text. Default false." },
         },
@@ -179,13 +179,12 @@ export class FileTools {
     const newText = this.str(args, "new_text", true)!;
     const oldText = this.str(args, "old_text", false);
 
-    if (oldText === undefined) {
+    if (!oldText) {
       mkdirSync(dirname(p), { recursive: true });
       writeFileSync(p, newText, "utf8");
       const lines = newText.length === 0 ? 0 : newText.split("\n").length;
       return `Wrote ${Buffer.byteLength(newText, "utf8")} bytes (${lines} lines) to ${p}`;
     }
-    if (oldText.length === 0) throw new Error("old_text is empty; omit it to write the whole file");
     if (!existsSync(p)) throw new Error(`Cannot patch missing file: ${p}`);
     if (statSync(p).isDirectory()) throw new Error(`${p} is a directory`);
 

@@ -55,7 +55,7 @@ interface CompletedResponse {
     name?: string;
     arguments?: string;
   }>;
-  usage?: { input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number } };
+  usage?: { input_tokens?: number; output_tokens?: number; input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number } };
   incomplete_details?: { reason?: string } | null;
   error?: { message?: string } | null;
 }
@@ -82,12 +82,14 @@ export function parseResponse(r: CompletedResponse): ModelResponse {
   }
   const input = r.usage?.input_tokens ?? 0;
   const cached = r.usage?.input_tokens_details?.cached_tokens ?? 0;
+  const written = r.usage?.input_tokens_details?.cache_write_tokens ?? 0;
   const raw = r.status === "incomplete" ? `incomplete:${r.incomplete_details?.reason ?? "unknown"}` : (r.status ?? "completed");
   return {
     text: text.join("\n"),
     toolCalls,
     providerOutput: r.output?.some((item) => item.type === "reasoning") ? r.output : undefined,
-    usage: { inputTokens: input - cached, cacheReadTokens: cached, cacheWriteTokens: 0, outputTokens: r.usage?.output_tokens ?? 0 },
+    reportedCache: { cached_tokens: r.usage?.input_tokens_details?.cached_tokens ?? null, cache_write_tokens: r.usage?.input_tokens_details?.cache_write_tokens ?? null },
+    usage: { inputTokens: input - cached - written, cacheReadTokens: cached, cacheWriteTokens: written, outputTokens: r.usage?.output_tokens ?? 0 },
     stopReason: raw === "completed" ? "end" : raw === "incomplete:max_output_tokens" ? "max_tokens" : "other",
     rawStopReason: raw,
   };

@@ -52,7 +52,7 @@ test("read: numbered lines, paging, directories, binary refusal, image hint", as
 
 test("edit: create, unique patch, ambiguity error, literal $ patterns", async () => {
   const { ws, call } = setup();
-  let r = await call("edit", { path: "src/x.ts", new_text: "a = 1\nb = 1\n" });
+  let r = await call("edit", { path: "src/x.ts", old_text: "", new_text: "a = 1\nb = 1\n" });
   expect(r.is_error).toBe(false);
   r = await call("edit", { path: "src/x.ts", old_text: "= 1", new_text: "= 2" });
   expect(r.is_error).toBe(true);

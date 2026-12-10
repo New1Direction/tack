@@ -24,7 +24,7 @@ export function buildSystemPrompt(logPath: string, transcriptPath: string, tools
 Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enforces permissions and resource limits.
 The execution log at ${logPath} is read-only and records every tool call and its full result. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
 Your editable context lives at ${transcriptPath}. Your version is sent next turn. The task block at the top is pinned. The execution log remains independent of context edits. To view an image, add ${IMAGE_PART_SYNTAX} to the transcript.
-${cutEnabled ? 'For room or focus, use bash: "$TACK_BIN" cut --list shows chars and estimated tokens after each block. Batch IDs in one call, e.g. "$TACK_BIN" cut r8 c12. Cut large outputs or edit args just after using them: changing an old block invalidates the cached suffix and can cost more than it saves. Recover seq N with jq from $TACK_LOG.' : ''}
+${cutEnabled ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Recover originals with jq from "$TACK_LOG".' : ''}
 After each turn, a meter reports turn, context size, tokens, cost and elapsed time.
 ${interactive
     ? "You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
@@ -55,6 +55,7 @@ Options
   --max-tokens <n>       Output token cap per reply (claude-api). Default 32000
   --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
+  --cut-nudge            Once above 60k input tokens, suggest listing large blocks
   --no-cut               Disable the cut command and its prompt guidance
   --network              Enable tool network access (default off)
   --no-network           Explicitly disable tool network access
@@ -110,6 +111,7 @@ async function main(): Promise<number> {
       "max-tokens": { type: "string" },
       "max-result-chars": { type: "string" },
       sandbox: { type: "string" },
+      "cut-nudge": { type: "boolean" },
       "no-cut": { type: "boolean" },
       network: { type: "boolean" },
       "chain-only": { type: "boolean" },
@@ -173,7 +175,9 @@ async function main(): Promise<number> {
 
 type Values = Record<string, string | boolean | undefined>;
 
-async function run(values: Values, task: string, chat?: TerminalChat): Promise<number> {
+type Chat = Pick<TerminalChat, "activity" | "event" | "close" | "reply" | "meter" | "read" | "toolCall" | "toolResult">;
+export async function run(values: Values, task: string, chat?: Chat,
+  prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>): Promise<number> {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
   if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
   const model = (values.model as string | undefined) ?? DEFAULT_MODELS[providerName];
@@ -216,6 +220,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
   if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
   const transcript = new Transcript(join(runDir, "transcript.md"), task, workspace, spec);
   const warnings: string[] = [];
+  if (values["no-cut"] && values["cut-nudge"]) throw new Error("--cut-nudge requires cut to be enabled");
 
   const runtime = new ToolRuntime({
     workspace,
@@ -256,6 +261,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     system_prompt: systemPrompt,
     tools: runtime.definitions,
   });
+  if (prepare) await prepare(transcript, runtime, log);
   if (!chat) {
     err(`[harness] provider=${providerName} model=${model} sandbox=${spec.mode}${spec.kind && spec.mode !== "none" ? `(${spec.kind})` : ""}${spec.network ? "" : " no-network"}`);
     err(`[harness] transcript=${transcript.path}`);
@@ -271,6 +277,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
   const emit = (event: AnimEvent) => chat ? chat.event(event) : progress?.event(event);
   const total: Usage = emptyUsage();
   let cost = 0;
+  let missingCacheReads = 0;
   let stopping = false;
 
   const finish = (reason: string, extra: Record<string, unknown> = {}) => {
@@ -282,6 +289,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
       reason,
       killed_process_groups: killed,
       totals: total,
+      cache_read_unreported_turns: missingCacheReads,
       cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
       elapsed_ms: Math.round(performance.now() - started),
       log_tamper_events: log.tamperCount,
@@ -313,6 +321,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     return 2;
   };
 
+  let nudged = false;
   const reportedRepairs = new Set<string>();
   for (let turn = 1; turn <= maxTurns; turn++) {
     const elapsed = performance.now() - started;
@@ -343,6 +352,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
       return 1;
     }
 
+    if (resp.reportedCache?.cached_tokens === null) missingCacheReads++;
     total.inputTokens += resp.usage.inputTokens;
     total.cacheReadTokens += resp.usage.cacheReadTokens;
     total.cacheWriteTokens += resp.usage.cacheWriteTokens;
@@ -356,6 +366,8 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
       turn,
       stop_reason: resp.rawStopReason,
       usage: resp.usage,
+      reported_cache: resp.reportedCache,
+      context_tokens: contextTokens(resp.usage),
       text: resp.text,
       tool_calls: resp.toolCalls,
     });
@@ -421,10 +433,17 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
       : "unknown (no price for this model)";
     // Transcript size including the results about to be appended (~80 bytes of header each).
     const transcriptKb = (transcript.bytes() + results.reduce((n, r) => n + Buffer.byteLength(r.content) + 80, 0)) / 1024;
+    const cached = missingCacheReads === turn ? "unreported"
+      : fmtTok(total.cacheReadTokens) + (missingCacheReads ? " reported" : "");
     const meter =
       `turn ${turn}/${maxTurns} | context ${fmtTok(contextTokens(resp.usage))} tokens (transcript ${transcriptKb.toFixed(1)} KB)` +
-      ` | tokens in ${fmtTok(contextTokens(total))} (cached ${fmtTok(total.cacheReadTokens)}) out ${fmtTok(total.outputTokens)}` +
+      ` | tokens in ${fmtTok(contextTokens(total))} (cached ${cached}) out ${fmtTok(total.outputTokens)}` +
       ` | cost ${costStr} | elapsed ${fmtDur(now)} of ${fmtDur(maxTimeMs)}`;
+    if (values["cut-nudge"] && !nudged && contextTokens(resp.usage) >= 60_000) {
+      notes.push('Large blocks: "$TACK_BIN" cut --list');
+      log.append({ event: "cut_nudge", turn, context_tokens: contextTokens(resp.usage) });
+      nudged = true;
+    }
     transcript.appendResults(results, meter, notes);
     if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
     else progress!.message(`[meter] ${meter}`);
