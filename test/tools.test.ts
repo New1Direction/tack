@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "../src/sandbox.ts";
 import { ToolRuntime } from "../src/tools.ts";
@@ -138,7 +138,7 @@ test.skipIf(!hasSandbox)("sandbox log mode: bash cannot write the log", async ()
   expect(r.content).toMatch(/Read-only file system|Operation not permitted|Permission denied/);
   // The log records the command text itself, so check that no raw "forged" line got in.
   expect(readFileSync(log.path, "utf8").split("\n")).not.toContain("forged");
-  expect(ExecutionLog.verifyFile(log.path).ok).toBe(true);
+  expect(ExecutionLog.verifyFile(log.path, { chainOnly: true }).ok).toBe(true);
   log.append({ event: "after" });
   expect(log.tamperCount).toBe(0);
   expect(existsSync(log.path)).toBe(true);
@@ -174,5 +174,39 @@ test.skipIf(!hasSandbox || !hasLoopback)("sandbox --no-network blocks a reachabl
     expect(blocked.content).toMatch(/not permitted|permission denied|unreachable|refused/i);
   } finally {
     server.stop(true);
+  }
+});
+
+test.skipIf(!hasSandbox)("workspace policy protects install directories, Git metadata and private Tack state", async () => {
+  const ws = tmpWorkspace();
+  // Put the synthetic home *inside* the workspace so the explicit exceptions are exercised.
+  const home = join(ws, "fixture-home");
+  const config = join(home, ".config", "minimal-harness");
+  const paths = [".local/bin", ".cargo", ".bun"].map(p => join(home, p, "fixture"));
+  paths.push(join(ws, ".git", "hooks", "fixture"), join(ws, ".git", "config"));
+  const credential = join(config, "chatgpt.json");
+  for (const path of [...paths, credential]) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "private-fixture");
+  }
+  const oldHome = process.env.HOME, oldConfig = process.env.MH_CONFIG_DIR;
+  try {
+    process.env.HOME = home;
+    process.env.MH_CONFIG_DIR = config;
+    const log = new ExecutionLog(join(ws, "run", "log"));
+    const sandbox: SandboxSpec = { workspace: ws, logDir: log.dir, mode: "workspace", kind: detectSandboxKind(), network: false };
+    const runtime = new ToolRuntime({ workspace: ws, sandbox, log, bashTimeoutMs: 5000, maxResultChars: 4096, maxCaptureBytes: 16384 });
+    const call = (name: string, args: Record<string, unknown>) => runtime.execute({ id: "fixture", name, arguments: args });
+    for (const path of paths) {
+      expect((await call("edit", { path, new_text: "changed" })).is_error).toBe(true);
+      expect((await call("bash", { command: `printf changed > '${path}'` })).content).toMatch(/^exit_code: [1-9]/);
+      expect(readFileSync(path, "utf8")).toBe("private-fixture");
+    }
+    expect((await call("read", { path: credential })).is_error).toBe(true);
+    expect((await call("bash", { command: `cat '${credential}'` })).content).toMatch(/^exit_code: [1-9]/);
+    expect((await call("search", { path: home, pattern: "private-fixture", glob: "chatgpt.json" })).content).not.toContain("1:private-fixture");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldConfig === undefined) delete process.env.MH_CONFIG_DIR; else process.env.MH_CONFIG_DIR = oldConfig;
   }
 });

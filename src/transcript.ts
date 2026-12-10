@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { checkPath, wrapCommand, type SandboxSpec } from "./sandbox.ts";
+import { appendTranscript, readTranscript, replaceTranscript, withTranscriptLock } from "./transcript-file.ts";
 import { extname, resolve } from "node:path";
 import type { ContentPart, ImageMediaType, ImagePart, Message, ProviderOutput, ToolCall, ToolResult } from "./types.ts";
 
 export const IMAGE_PART_SYNTAX = `<image path="PATH_TO_IMAGE" />`;
 
 const PIN_START = "=== PINNED TASK ===";
-const PIN_END = "=== END PINNED TASK ===";
-const HEADER_RE = /^=== (ASSISTANT|USER|TOOL_CALL|TOOL_RESULT|METER)(?: \[([^\]\n]*)\])? ===$/;
+export const PIN_END = "=== END PINNED TASK ===";
+export const HEADER_RE = /^=== (ASSISTANT|USER|TOOL_CALL|TOOL_RESULT|METER)(?: \[([^\]\n]*)\])? ===$/;
 const IMAGE_TAG_RE = /<image\s+path="([^"]+)"\s*\/>/g;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
@@ -45,7 +48,7 @@ function headerLine(kind: Exclude<Kind, "PREAMBLE">, meta?: Record<string, strin
   return `=== ${kind} [${pairs.join(" ")}] ===`;
 }
 
-function parseMeta(raw: string | undefined): Record<string, string> {
+export function parseMeta(raw: string | undefined): Record<string, string> {
   const meta: Record<string, string> = {};
   if (!raw) return meta;
   for (const pair of raw.trim().split(/\s+/)) {
@@ -82,11 +85,11 @@ export class Transcript {
   private readonly providerOutputs = new Map<string, ProviderOutput>();
   private requestPrefix = "";
 
-  constructor(path: string, task: string, workspace: string) {
+  constructor(path: string, task: string, workspace: string, private readonly sandbox?: SandboxSpec) {
     this.path = path;
     this.task = task.trim();
     this.workspace = workspace;
-    writeFileSync(this.path, this.pinnedBlock(), "utf8");
+    writeFileSync(this.path, this.pinnedBlock(), { flag: "wx", mode: 0o600 });
   }
 
   private pinnedBlock(): string {
@@ -123,7 +126,7 @@ export class Transcript {
     let chunk = "";
     for (const r of results) {
       const body = r.content.length > 0 ? r.content : "(no output)";
-      chunk += `${headerLine("TOOL_RESULT", { id: r.tool_call_id, name: r.name, error: r.is_error })}\n${escapeBody(body)}\n\n`;
+      chunk += `${headerLine("TOOL_RESULT", { id: r.tool_call_id, name: r.name, error: r.is_error, ...(r.log_seq === undefined ? {} : { seq: String(r.log_seq) }) })}\n${escapeBody(body)}\n\n`;
     }
     const meter = [meterLine, ...notes.map((n) => `note: ${n}`)].join("\n");
     chunk += `${headerLine("METER")}\n${escapeBody(meter)}\n\n`;
@@ -136,36 +139,32 @@ export class Transcript {
   }
 
   private append(chunk: string): void {
-    if (!chunk) return;
-    if (!existsSync(this.path)) {
-      writeFileSync(this.path, this.pinnedBlock() + chunk, "utf8");
-      return;
-    }
-    const current = readFileSync(this.path, "utf8");
-    const sep = current.length === 0 || current.endsWith("\n\n") ? "" : current.endsWith("\n") ? "\n" : "\n\n";
-    appendFileSync(this.path, sep + chunk, "utf8");
+    if (chunk) appendTranscript(this.path, chunk, this.pinnedBlock());
   }
 
   /** Re-pins the task, parses the agent's version of the transcript and returns API-safe messages. */
   load(): LoadResult {
     const repairs: string[] = [];
-    const raw = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
-    const lines = raw.split("\n");
+    const body = withTranscriptLock(this.path, () => {
+      const raw = existsSync(this.path) ? readTranscript(this.path) : "";
+      const lines = raw.split("\n");
 
-    const endIdx = lines.indexOf(PIN_END);
-    let bodyLines: string[];
-    if (endIdx === -1) {
-      bodyLines = lines[0] === PIN_START ? lines.slice(1) : lines;
-      if (raw.trim().length > 0) repairs.push("pinned task block was removed; restored");
-    } else {
-      bodyLines = lines.slice(endIdx + 1);
-      const pinned = this.pinnedBlock();
-      const expectedHead = pinned.slice(0, pinned.indexOf(PIN_END) + PIN_END.length);
-      if (lines.slice(0, endIdx + 1).join("\n") !== expectedHead) repairs.push("pinned task was edited; restored");
-    }
-    const body = bodyLines.join("\n").replace(/^\s+/, "");
-    const normalized = this.pinnedBlock() + body;
-    if (normalized !== raw) writeFileSync(this.path, normalized, "utf8");
+      const endIdx = lines.indexOf(PIN_END);
+      let bodyLines: string[];
+      if (endIdx === -1) {
+        bodyLines = lines[0] === PIN_START ? lines.slice(1) : lines;
+        if (raw.trim().length > 0) repairs.push("pinned task block was removed; restored");
+      } else {
+        bodyLines = lines.slice(endIdx + 1);
+        const pinned = this.pinnedBlock();
+        const expectedHead = pinned.slice(0, pinned.indexOf(PIN_END) + PIN_END.length);
+        if (lines.slice(0, endIdx + 1).join("\n") !== expectedHead) repairs.push("pinned task was edited; restored");
+      }
+      const body = bodyLines.join("\n").replace(/^\s+/, "");
+      const normalized = this.pinnedBlock() + body;
+      if (normalized !== raw) replaceTranscript(this.path, normalized);
+      return body;
+    });
 
     // Split body into blocks.
     type Block = { kind: Kind; meta: Record<string, string>; text: string };
@@ -297,12 +296,19 @@ export class Transcript {
     if (!mediaType) return { type: "text", text: `[image not shown: ${rawPath} is not png/jpeg/webp/gif]` };
     let size: number;
     try {
+      if (this.sandbox) checkPath(this.sandbox, full);
       size = statSync(full).size;
     } catch {
       return { type: "text", text: `[image not shown: ${rawPath} not found]` };
     }
     if (size > MAX_IMAGE_BYTES) {
       return { type: "text", text: `[image not shown: ${rawPath} is ${size} bytes; limit is ${MAX_IMAGE_BYTES}. Downscale it first.]` };
+    }
+    if (this.sandbox && this.sandbox.mode !== "none") {
+      const [cmd, ...args] = wrapCommand(this.sandbox, ["/bin/cat", full]);
+      const proc = spawnSync(cmd!, args, { maxBuffer: MAX_IMAGE_BYTES, timeout: 3000 });
+      if (proc.status !== 0 || proc.error) return { type: "text", text: `[image not shown: ${rawPath} inaccessible]` };
+      return { type: "image", mediaType, base64: proc.stdout.toString("base64"), path: full };
     }
     return { type: "image", mediaType, base64: readFileSync(full).toString("base64"), path: full };
   }

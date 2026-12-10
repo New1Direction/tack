@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { canonical, configDir } from "./paths.ts";
+import { basename, dirname, join } from "node:path";
 
 const GENESIS = "0".repeat(64);
 
@@ -8,18 +9,16 @@ function chainHash(prev: string, bodyJson: string): string {
   return createHash("sha256").update(prev).update("\n").update(bodyJson).digest("hex");
 }
 
-/**
- * Append-only, hash-chained JSONL execution log.
- *
- * Layers of protection:
- *  1. The log lives in its own directory, which the bash sandbox mounts read-only
- *     (bubblewrap on Linux, sandbox-exec on macOS). That is the OS-level guarantee.
- *  2. The file is chmod 0444 between runtime writes, and the edit tool refuses it.
- *  3. The runtime keeps an in-memory copy. Before every append it checks the file;
- *     if it was changed by anything else, the runtime restores it and records a
- *     `log_tamper` event. Each line also carries prev/hash (SHA-256 chain), so
- *     `verify` can detect edits made to a copy after the run.
- */
+function digest(data: string | Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function receiptPath(path: string, store: string): string {
+  return join(store, digest(join(canonical(dirname(path)), basename(path))));
+}
+
+export const receiptStore = () => join(configDir(), "receipts");
+
 export class ExecutionLog {
   readonly path: string;
   readonly dir: string;
@@ -35,7 +34,7 @@ export class ExecutionLog {
     this.dir = dir;
     mkdirSync(dir, { recursive: true });
     this.path = join(dir, "execution.log.jsonl");
-    writeFileSync(this.path, "", "utf8");
+    writeFileSync(this.path, "", { flag: "wx", mode: 0o600 });
     chmodSync(this.path, 0o444);
     this.recordStat();
   }
@@ -133,9 +132,26 @@ export class ExecutionLog {
     this.head = hash;
   }
 
-  /** Checks the hash chain of a log file. */
-  static verifyFile(path: string): { ok: boolean; entries: number; error?: string } {
-    const text = readFileSync(path, "utf8");
+  seal(store = receiptStore()): void {
+    if (!this.verifyNow()) throw new Error("Cannot seal a changed execution log");
+    mkdirSync(store, { recursive: true, mode: 0o700 });
+    writeFileSync(receiptPath(this.path, store), digest(this.mirror), { flag: "wx", mode: 0o600 });
+  }
+
+  static verifyFile(path: string, options: { chainOnly?: boolean; store?: string } = {}) {
+    const bytes = readFileSync(path);
+    const result = ExecutionLog.checkChain(bytes.toString("utf8"));
+    if (!result.ok || options.chainOnly) return result;
+    let expected: string;
+    try {
+      expected = readFileSync(receiptPath(path, options.store ?? receiptStore()), "utf8");
+    } catch {
+      return { ok: false, entries: result.entries, error: "no readable completion receipt for this log location" };
+    }
+    return expected === digest(bytes) ? result : { ...result, ok: false, error: "log differs from its completion receipt" };
+  }
+
+  private static checkChain(text: string): { ok: boolean; entries: number; error?: string } {
     const lines = text.split("\n").filter((l) => l.length > 0);
     let prev = GENESIS;
     for (let i = 0; i < lines.length; i++) {
@@ -145,6 +161,7 @@ export class ExecutionLog {
       } catch {
         return { ok: false, entries: i, error: `line ${i + 1}: not valid JSON` };
       }
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return { ok: false, entries: i, error: "Invalid log entry" };
       const { prev: p, hash: h, ...body } = obj;
       if (p !== prev) return { ok: false, entries: i, error: `line ${i + 1}: prev hash does not match line ${i}` };
       if (chainHash(prev, JSON.stringify(body)) !== h) {

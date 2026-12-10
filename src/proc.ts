@@ -17,6 +17,7 @@ export interface ProcResult {
 export interface ProcOptions {
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  input?: string;
   timeoutMs: number;
   /** Bytes kept per stream; the rest is counted and dropped. */
   maxCaptureBytes: number;
@@ -63,7 +64,7 @@ export function runProcess(argv: string[], opts: ProcOptions): Promise<ProcResul
       child = spawn(argv[0]!, argv.slice(1), {
         cwd: opts.cwd,
         env: opts.env,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [opts.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         detached: true,
       });
     } catch (e) {
@@ -73,6 +74,10 @@ export function runProcess(argv: string[], opts: ProcOptions): Promise<ProcResul
         durationMs: Math.round(performance.now() - start),
       });
       return;
+    }
+    if (opts.input !== undefined) {
+      child.stdin?.on("error", () => {}); // A failed sandbox launch can close stdin early.
+      child.stdin?.end(opts.input);
     }
     if (child.pid) opts.onSpawn?.(child.pid);
 

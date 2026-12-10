@@ -1,27 +1,30 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { cutCommand } from "./cut.ts";
 import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
 import { TerminalChat } from "./terminal.ts";
 import { parseArgs } from "node:util";
-import { ExecutionLog } from "./log.ts";
+import { canonical, within, privateDirs } from "./paths.ts";
+import { ExecutionLog, receiptStore } from "./log.ts";
 import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
 import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, PROVIDERS } from "./providers/index.ts";
-import { detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
-import { ToolRuntime } from "./tools.ts";
+import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
+import { FileTools, ToolRuntime } from "./tools.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
 
-export function buildSystemPrompt(logPath: string, transcriptPath: string, tools: ToolDefinition[], interactive = false): string {
+export function buildSystemPrompt(logPath: string, transcriptPath: string, tools: ToolDefinition[], interactive = false, cutEnabled = true): string {
   const toolsList = tools.map((t) => t.name).join(", ");
   return `You are a coding agent in a minimal runtime. A loop sends you this context, executes your tool calls, and appends their results. You choose the approach.
 Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enforces permissions and resource limits.
 The execution log at ${logPath} is read-only and records every tool call and its full result. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
-Your editable context lives at ${transcriptPath}. Cut what no longer helps; your version is sent next turn. The task block at the top is pinned. The execution log remains independent of context edits. To view an image, add ${IMAGE_PART_SYNTAX} to the transcript.
+Your editable context lives at ${transcriptPath}. Your version is sent next turn. The task block at the top is pinned. The execution log remains independent of context edits. To view an image, add ${IMAGE_PART_SYNTAX} to the transcript.
+${cutEnabled ? 'For room or focus, use bash: "$TACK_BIN" cut --list shows chars and estimated tokens after each block. Batch IDs in one call, e.g. "$TACK_BIN" cut r8 c12. Cut large outputs or edit args just after using them: changing an old block invalidates the cached suffix and can cost more than it saves. Recover seq N with jq from $TACK_LOG.' : ''}
 After each turn, a meter reports turn, context size, tokens, cost and elapsed time.
 ${interactive
     ? "You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
@@ -35,7 +38,8 @@ const USAGE = `Tack
   tack --demo [tack|fire|status]  Preview animations (q or Esc exits)
   tack login chatgpt [--port 1455] [--no-browser]
   tack logout chatgpt
-  tack verify <path/to/execution.log.jsonl>
+  tack verify [--chain-only] <path/to/execution.log.jsonl>
+  tack cut [--transcript FILE] --list | ID...
 
 Options
   --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt). Default claude-api
@@ -50,8 +54,10 @@ Options
   --bash-timeout <ms>    Default bash timeout. Default 120000
   --max-tokens <n>       Output token cap per reply (claude-api). Default 32000
   --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
-  --sandbox <mode>       workspace | log | none. Default workspace (falls back if the probe fails)
-  --no-network           Run bash without network (needs a sandbox)
+  --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
+  --no-cut               Disable the cut command and its prompt guidance
+  --network              Enable tool network access (default off)
+  --no-network           Explicitly disable tool network access
   --price <in,out[,cacheRead[,cacheWrite]]>  USD per million tokens, overrides the built-in table
 `;
 
@@ -79,6 +85,15 @@ function num(v: string | undefined, name: string, def: number): number {
 const err = (s: string) => process.stderr.write(`${s}\n`);
 
 async function main(): Promise<number> {
+  if (Bun.argv[2] === "cut") {
+    process.stdout.write(cutCommand(Bun.argv.slice(3)));
+    return 0;
+  }
+  if (Bun.argv[2] === "__file-tool") {
+    const { name, arguments: args } = JSON.parse(await Bun.stdin.text());
+    process.stdout.write(await new FileTools(process.cwd()).fileCall(name, args));
+    return 0;
+  }
   const { values, positionals } = parseArgs({
     args: Bun.argv.slice(2),
     options: {
@@ -95,6 +110,9 @@ async function main(): Promise<number> {
       "max-tokens": { type: "string" },
       "max-result-chars": { type: "string" },
       sandbox: { type: "string" },
+      "no-cut": { type: "boolean" },
+      network: { type: "boolean" },
+      "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
       price: { type: "string" },
       port: { type: "string" },
@@ -124,8 +142,8 @@ async function main(): Promise<number> {
     return 0;
   }
   if (positionals.length === 2 && cmd === "verify" && arg) {
-    const r = ExecutionLog.verifyFile(arg);
-    if (r.ok) process.stdout.write(`OK: ${r.entries} entries, hash chain intact\n`);
+    const r = ExecutionLog.verifyFile(arg, { chainOnly: values["chain-only"] });
+    if (r.ok) process.stdout.write(`OK: ${r.entries} entries, ${values["chain-only"] ? "hash chain intact (receipt unchecked)" : "completion receipt verified"}\n`);
     else process.stdout.write(`FAIL after ${r.entries} good entries: ${r.error}\n`);
     return r.ok ? 0 : 1;
   }
@@ -160,7 +178,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
   if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
   const model = (values.model as string | undefined) ?? DEFAULT_MODELS[providerName];
   const effort = values.effort as string | undefined;
-  const workspace = resolve((values.workspace as string | undefined) ?? ".");
+  const workspace = canonical((values.workspace as string | undefined) ?? ".");
   if (!existsSync(workspace) || !statSync(workspace).isDirectory()) throw new Error(`workspace is not a directory: ${workspace}`);
 
   const maxTurns = Math.floor(num(values["max-turns"] as string, "max-turns", 100));
@@ -172,43 +190,38 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
   const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : undefined;
   const isSub = providerName === "chatgpt-sub";
 
-  // Run directory: <workspace>/.harness/runs/<id>/{transcript.md, log/execution.log.jsonl}
-  const harnessDir = join(workspace, ".harness");
-  mkdirSync(harnessDir, { recursive: true });
-  if (!existsSync(join(harnessDir, ".gitignore"))) writeFileSync(join(harnessDir, ".gitignore"), "*\n");
-  const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}`;
-  const runDir = join(harnessDir, "runs", runId);
-  mkdirSync(runDir, { recursive: true });
-  const log = new ExecutionLog(join(runDir, "log"));
-  const transcript = new Transcript(join(runDir, "transcript.md"), task, workspace);
-
-  // Sandbox: try the requested mode, prove it works, step down if it doesn't.
   const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
   if (!["workspace", "log", "none"].includes(requested)) throw new Error("--sandbox must be workspace, log or none");
-  const kind = detectSandboxKind();
-  const spec: SandboxSpec = { mode: requested, kind, workspace, logDir: log.dir, network: !values["no-network"] };
+  if (values.network && values["no-network"]) throw new Error("Conflicting network options");
+  if (requested === "none" && !values.network) throw new Error("--sandbox none requires --network");
+  if (requested !== "none") assertWorkspace(workspace);
+  if (privateDirs().some(p => within(p, workspace))) throw new Error("Choose a workspace outside Tack's private config");
+  // The Linux sandbox masks this directory before the first tool runs.
+  mkdirSync(receiptStore(), { recursive: true, mode: 0o700 });
+  const harnessDir = join(workspace, ".harness");
+  const runs = join(harnessDir, "runs");
+  for (const dir of [harnessDir, runs]) {
+    if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("Run directory cannot be a symbolic link");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  const ignore = join(harnessDir, ".gitignore");
+  try { writeFileSync(ignore, "*\n", { flag: "wx" }); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+  const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(8).toString("hex")}`;
+  const runDir = join(runs, runId);
+  mkdirSync(runDir, { mode: 0o700 });
+  const log = new ExecutionLog(join(runDir, "log"));
+  const spec: SandboxSpec = { mode: requested, kind: detectSandboxKind(), workspace, logDir: log.dir, network: !!values.network };
+  const problem = probeSandbox(spec, runDir);
+  if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
+  const transcript = new Transcript(join(runDir, "transcript.md"), task, workspace, spec);
   const warnings: string[] = [];
-  if (spec.mode !== "none" && !kind) {
-    warnings.push(`no OS sandbox found (${process.platform === "linux" ? "install bubblewrap" : "sandbox-exec missing"}); running bash unsandboxed`);
-    spec.mode = "none";
-  }
-  for (const mode of ["workspace", "log"] as const) {
-    if (spec.mode !== mode) continue;
-    const problem = probeSandbox(spec, runDir);
-    if (problem) {
-      warnings.push(`sandbox mode "${mode}" failed its probe (${problem}); stepping down`);
-      spec.mode = mode === "workspace" ? "log" : "none";
-    }
-  }
-  if (!spec.network && spec.mode === "none") {
-    warnings.push("--no-network needs a working sandbox; network stays on");
-    spec.network = true;
-  }
 
   const runtime = new ToolRuntime({
     workspace,
     log,
     sandbox: spec,
+    cutEnabled: !values["no-cut"],
     bashTimeoutMs,
     maxResultChars,
     maxCaptureBytes: 8 * 1024 * 1024,
@@ -225,7 +238,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
       }
     },
   });
-  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat);
+  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat, !values["no-cut"]);
   const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
@@ -275,6 +288,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
       log_intact: intact,
       ...extra,
     });
+    log.seal();
     if (log.tamperCount > 0) err(`[harness] warning: the execution log was modified ${log.tamperCount} time(s) during the run and restored`);
   };
 
