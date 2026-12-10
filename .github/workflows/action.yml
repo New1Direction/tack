@@ -5,12 +5,18 @@ on: push
 permissions:
   contents: read
 
+# One run per branch or tag: a newer push cancels the older run, so the 5 macOS slots don't pile up.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   self-check:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04]
+        # macOS only on main and release tags; branches get Linux (the test workflow still runs macOS on every push).
+        os: ${{ fromJSON((github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && '["macos-15", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
