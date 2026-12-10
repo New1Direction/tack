@@ -234,6 +234,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   let progress: CommandProgress | undefined;
   const provider = createProvider(providerName, model, {
     maxTokens,
+    runId,
     onRetry: (info) => {
       log.append({ event: "api_retry", ...info });
       if (chat) chat.activity(`Retrying in ${fmtDur(info.waitMs)} · ${info.reason}`);

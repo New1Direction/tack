@@ -9,8 +9,12 @@ import { detectSandboxKind, probeSandbox, scratchDir, wrapCommand, type SandboxS
 import { fixture, type Task } from "./fixtures.ts";
 import { readTranscript } from "../src/transcript-file.ts";
 import { HEADER_RE } from "../src/transcript.ts";
+import { PROVIDERS } from "../src/providers/index.ts";
+import type { ProviderName } from "../src/types.ts";
 
-const model = "gpt-6.2-sol", arms = ["off", "on", "nudge"] as const;
+const DEFAULT_PROVIDER: ProviderName = "chatgpt-sub", DEFAULT_MODEL = "gpt-6.2-sol";
+const DEFAULT_MAX_COST = 30;
+const arms = ["off", "on", "nudge"] as const;
 type Arm = typeof arms[number];
 const tasks: Task[] = ["incidents", "migration"];
 const trials = 5;
@@ -37,7 +41,7 @@ function cutBlocks(text: string): Set<string> {
   return found;
 }
 
-async function worker(ws: string, task: Task, trial: number, arm: Arm) {
+async function worker(ws: string, task: Task, trial: number, arm: Arm, provider: ProviderName, model: string, maxCost: number) {
   mkdirSync(ws);
   const f = fixture(task, trial);
   for (const [path, data] of f.files) writeFileSync(join(ws, path), data);
@@ -45,8 +49,8 @@ async function worker(ws: string, task: Task, trial: number, arm: Arm) {
   let marks = new Set<string>();
   const cutTurns: number[] = [];
   const silent = () => {};
-  const code = await run({ workspace: ws, provider: "chatgpt-sub", model, "no-cut": arm === "off", "cut-nudge": arm === "nudge",
-    "max-time": "90", "max-turns": "180" }, f.requests[0]!, {
+  const code = await run({ workspace: ws, provider, model, "no-cut": arm === "off", "cut-nudge": arm === "nudge",
+    "max-time": "90", "max-turns": "180", "max-cost": String(maxCost) }, f.requests[0]!, {
     activity: silent, meter: silent, reply: silent, close: silent,
     event: e => { if (e.type === "Thinking") turn++; },
     toolCall: c => { activeTool = c.name; },
@@ -88,7 +92,8 @@ async function worker(ws: string, task: Task, trial: number, arm: Arm) {
     });
     try { if (proc.exitCode === 0 && isDeepStrictEqual(JSON.parse(proc.stdout), check.expected)) passedChecks++; } catch {}
   }
-  return { task, trial, arm, pass: code === 0 && passedStages === f.answers.length && passedChecks === f.checks.length,
+  const pass = code === 0 && passedStages === f.answers.length && passedChecks === f.checks.length;
+  return { task, trial, arm, pass, outcome: classifyOutcome(end.reason, pass), end_reason: end.reason as string,
     passedStages, stages: f.answers.length, passedChecks, checks: f.checks.length, turns: turns.length,
     peak_context: Math.max(...turns.map(e => e.context_tokens)), cut_turns: cutTurns, nudge_turn: events.find(e => e.event === "cut_nudge")?.turn ?? null,
     reported_cache_turns: turns.filter(e => e.reported_cache?.cached_tokens != null).length,
@@ -96,6 +101,50 @@ async function worker(ws: string, task: Task, trial: number, arm: Arm) {
 }
 
 type Row = Awaited<ReturnType<typeof worker>>;
+export type Outcome = "pass" | "fail" | "limit" | "aborted";
+
+/** Runtime stops that mean the trial ran out of budget, not that the agent got it wrong. */
+const LIMIT_REASONS = new Set(["max_cost", "max_turns", "max_time"]);
+/** SIGINT/SIGTERM: a person or the machine stopped the trial; says nothing about the model. */
+const ABORT_REASONS = new Set(["interrupted"]);
+
+export function classifyOutcome(endReason: string, passed: boolean): Outcome {
+  if (LIMIT_REASONS.has(endReason)) return "limit";
+  if (ABORT_REASONS.has(endReason)) return "aborted";
+  return passed ? "pass" : "fail";
+}
+
+/** Rows written before `outcome` existed: classify them from their journal's run_end. */
+function withOutcome(row: Row): Row {
+  if (row.outcome) return row;
+  let endReason = "";
+  try { endReason = JSON.parse(readFileSync(row.journal, "utf8").trimEnd().split("\n").at(-1)!).reason ?? ""; }
+  catch (e) { console.error(`[eval] cannot read journal for ${row.task}-${row.trial}-${row.arm} (${(e as Error).message}); classifying by pass flag`); }
+  return { ...row, outcome: classifyOutcome(endReason, row.pass), end_reason: endReason };
+}
+
+/** Counts per outcome. Limit and aborted runs are reported but left out of the pass rate. */
+export function outcomeCounts(group: Array<{ outcome: Outcome }>) {
+  const count = (o: Outcome) => group.filter(r => r.outcome === o).length;
+  const passes = count("pass"), fails = count("fail"), limits = count("limit"), aborted = count("aborted");
+  const scored = passes + fails;
+  return { runs: group.length, passes, fails, limits, aborted, scored, pass_rate: scored ? passes / scored : null };
+}
+
+export interface EvalArgs { provider: ProviderName; model: string; maxCost: number; resume?: string }
+
+export function parseEvalArgs(argv: string[]): EvalArgs {
+  const { values } = parseArgs({ args: argv, options: {
+    resume: { type: "string" }, provider: { type: "string" }, model: { type: "string" }, "max-cost": { type: "string" },
+  } });
+  const provider = (values.provider ?? DEFAULT_PROVIDER) as ProviderName;
+  if (!PROVIDERS.includes(provider)) throw Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
+  const model = values.model ?? DEFAULT_MODEL;
+  if (!model.trim()) throw Error("--model must not be empty");
+  const maxCost = values["max-cost"] === undefined ? DEFAULT_MAX_COST : Number(values["max-cost"]);
+  if (!Number.isFinite(maxCost) || maxCost <= 0) throw Error(`--max-cost must be a positive number, got "${values["max-cost"]}"`);
+  return { provider, model, maxCost, resume: values.resume };
+}
 function spread(xs: number[]) {
   const v = xs.toSorted((a, b) => a - b);
   const quantile = (p: number) => {
@@ -105,16 +154,52 @@ function spread(xs: number[]) {
   return { median: quantile(.5), q1: quantile(.25), q3: quantile(.75), min: v[0], max: v.at(-1) };
 }
 
+const CONFIG_FILE = "eval-config.json";
+
+/** What `run()` used before eval passed --max-cost: its own default. */
+const LEGACY_MAX_COST = 5;
+
+export interface EvalConfig { provider: ProviderName; model: string; max_cost: number }
+
+export function writeConfig(root: string, config: EvalConfig): void {
+  writeFileSync(join(root, CONFIG_FILE), JSON.stringify(config) + "\n", { flag: "wx" });
+}
+
+/**
+ * Refuses to resume a root started with a different provider, model or cost cap,
+ * so one summary never mixes runs made under different settings. Roots made before
+ * eval-config.json existed ran with the old hardcoded defaults; configs written
+ * before max_cost was saved ran with run()'s default cap.
+ */
+export function assertSameConfig(root: string, config: EvalConfig): void {
+  if (!existsSync(root)) throw Error("No such eval root: " + root);
+  const path = join(root, CONFIG_FILE);
+  let saved: Partial<Record<keyof EvalConfig, unknown>> = { provider: DEFAULT_PROVIDER, model: DEFAULT_MODEL };
+  if (existsSync(path)) {
+    try { saved = JSON.parse(readFileSync(path, "utf8")); }
+    catch (e) { throw Error(`Unreadable ${path}: ${(e as Error).message}`); }
+  }
+  const savedCost = saved.max_cost ?? LEGACY_MAX_COST;
+  if (saved.provider !== config.provider || saved.model !== config.model || savedCost !== config.max_cost) {
+    const flags = (p: unknown, m: unknown, c: unknown) => `--provider ${String(p)} --model ${String(m)} --max-cost ${String(c)}`;
+    throw Error(`Root ${root} was started with ${flags(saved.provider, saved.model, savedCost)}; ` +
+      `refusing to resume with ${flags(config.provider, config.model, config.max_cost)}`);
+  }
+}
+
 async function main() {
   if (Bun.argv[2] === "--worker") {
-    const [, , , ws, task, trial, arm, result] = Bun.argv;
-    const row = await worker(ws!, task as Task, Number(trial), arm as Arm);
+    const [, , , ws, task, trial, arm, provider, model, maxCost, result] = Bun.argv;
+    const row = await worker(ws!, task as Task, Number(trial), arm as Arm, provider as ProviderName, model!, Number(maxCost));
     writeFileSync(result!, JSON.stringify(row) + "\n", { flag: "wx" });
     return;
   }
-  const { values } = parseArgs({ args: Bun.argv.slice(2), options: { resume: { type: "string" } } });
-  const root = values.resume ? resolve(values.resume) : mkdtempSync(join(tmpdir(), "tack-eval-"));
-  console.log(JSON.stringify({ model, root, tasks, trials, arms, runs: tasks.length * trials * arms.length }));
+  const { provider, model, maxCost, resume } = parseEvalArgs(Bun.argv.slice(2));
+  const root = resume ? resolve(resume) : mkdtempSync(join(tmpdir(), "tack-eval-"));
+  const config: EvalConfig = { provider, model, max_cost: maxCost };
+  if (resume) assertSameConfig(root, config);
+  else writeConfig(root, config);
+  console.log(JSON.stringify({ provider, model, max_cost: maxCost, root, tasks, trials, arms, runs: tasks.length * trials * arms.length }));
   const probe = join(root, "probe"), logDir = join(probe, "log");
   mkdirSync(logDir, { recursive: true });
   const problem = probeSandbox({ workspace: root, mode: "workspace", kind: detectSandboxKind(), network: false, logDir }, probe);
@@ -126,18 +211,18 @@ async function main() {
       const result = join(root, name + ".json");
       if (!existsSync(result)) {
         const dir = mkdtempSync(join(root, name + "-"));
-        const p = Bun.spawn([process.execPath, import.meta.path, "--worker", join(dir, "workspace"), task, String(trial), arm, result], {
+        const p = Bun.spawn([process.execPath, import.meta.path, "--worker", join(dir, "workspace"), task, String(trial), arm, provider, model, String(maxCost), result], {
           stdin: "ignore", stdout: "inherit", stderr: "inherit", env: { ...process.env, TACK_ANIM: "off" },
         });
-        if (await p.exited) throw Error("Resume using: bun eval/cut.ts --resume " + root);
+        if (await p.exited) throw Error(`Resume using: bun eval/cut.ts --provider ${provider} --model ${model} --max-cost ${maxCost} --resume ${root}`);
       }
-      const row: Row = JSON.parse(readFileSync(result, "utf8"));
+      const row = withOutcome(JSON.parse(readFileSync(result, "utf8")));
       rows.push(row); console.log(JSON.stringify(row));
     }
   }
   for (const task of tasks) for (const arm of arms) {
     const group = rows.filter(r => r.task === task && r.arm === arm);
-    console.log(JSON.stringify({ task, arm, runs: group.length, pass_rate: group.filter(r => r.pass).length / group.length,
+    console.log(JSON.stringify({ task, arm, ...outcomeCounts(group),
       runs_with_cuts: group.filter(r => r.cut_turns.length).length, runs_over_60k: group.filter(r => r.peak_context >= 60000).length,
       runs_over_30_turns: group.filter(r => r.turns >= 30).length, api_equivalent_usd: spread(group.map(r => r.cost_usd)),
       peak_context: spread(group.map(r => r.peak_context)), turns: spread(group.map(r => r.turns)) }));
