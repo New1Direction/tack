@@ -15,6 +15,7 @@ export interface ToolCall {
 }
 
 export interface ToolResult {
+  log_seq?: number;
   tool_call_id: string;
   name: string;
   content: string;

@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
 import type { ExecutionLog } from "./log.ts";
 import { killGroup, runProcess } from "./proc.ts";
-import { wrapBash, writableExtras, type SandboxSpec } from "./sandbox.ts";
+import { checkPath, scratchDir, wrapBash, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolCall, ToolDefinition, ToolResult } from "./types.ts";
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
@@ -17,6 +17,7 @@ const SECRET_ENV = [
 
 export interface ToolRuntimeOptions {
   workspace: string;
+  cutEnabled?: boolean;
   log: ExecutionLog;
   sandbox: SandboxSpec;
   bashTimeoutMs: number;
@@ -26,43 +27,13 @@ export interface ToolRuntimeOptions {
   maxCaptureBytes: number;
 }
 
-function within(parent: string, child: string): boolean {
-  const rel = relative(parent, child);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-}
-
-/** realpath of the deepest existing ancestor, plus the rest of the path. */
-function realpathDeep(p: string): string {
-  let cur = p;
-  const rest: string[] = [];
-  while (!existsSync(cur)) {
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    rest.unshift(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
-    cur = parent;
-  }
-  let base = cur;
-  try {
-    base = realpathSync(cur);
-  } catch {
-    /* keep as is */
-  }
-  return rest.length ? join(base, ...rest) : base;
-}
+const cli = import.meta.dir.startsWith("/$bunfs/") ? [process.execPath] : [process.execPath, join(import.meta.dir, "index.ts")];
+const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[] {
   const { sandbox } = opts;
-  const writeScope =
-    sandbox.mode === "workspace" && sandbox.kind
-      ? "Writes are allowed only inside the workspace and temp directories."
-      : "Writes are allowed anywhere except the execution log.";
-  const net = sandbox.network ? "" : " Network access is disabled.";
-  const bashSandbox =
-    sandbox.mode === "none" || !sandbox.kind
-      ? "No OS sandbox is active."
-      : sandbox.mode === "workspace"
-        ? `OS sandbox: the filesystem is read-only except the workspace, temp directories and tool caches (~/.cache, ~/.bun, ~/.npm, ~/.cargo, ...); the execution log is read-only.${net}`
-        : `OS sandbox: the execution log is read-only; everything else follows normal permissions.${net}`;
+  const writeScope = sandbox.mode === "none" ? "OS sandbox disabled." : "Writes are limited to workspace files and run scratch.";
+  const bashSandbox = sandbox.mode === "none" ? writeScope : `${writeScope} Git metadata, tool installations and the log are read-only. Private Tack state is hidden. Network is ${sandbox.network ? "enabled" : "disabled"}.`;
 
   return [
     {
@@ -83,7 +54,7 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
       name: "edit",
       description:
         `Create, overwrite or patch a file. Without old_text, new_text becomes the whole file (parent directories are created). With old_text, that exact text is replaced by new_text; it must occur exactly once unless replace_all is true. ${writeScope} ` +
-        "The transcript is a plain-text file of blocks, each starting with a header line such as `=== ASSISTANT ===`, `=== TOOL_CALL [id=.. name=..] ===`, `=== TOOL_RESULT [id=.. name=.. error=..] ===`, `=== METER ===` or `=== USER ===`. Delete or shorten blocks to cut context; add a `=== USER ===` block for notes. A call and its result are sent together or, if either is missing, as plain text. Lines inside a block that start with `===` are stored with one extra leading backslash.",
+        "Full tool arguments and results are available in the execution log.",
       input_schema: {
         type: "object",
         properties: {
@@ -115,7 +86,7 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
     {
       name: "bash",
       description:
-        `Run a command with \`bash -lc\`. Returns exit code, stdout and stderr. Stdin is closed. The command runs in its own process group; after timeout_ms the whole group is killed and the result says TIMEOUT, so its effects are unknown until checked. Background processes started with & keep running between calls; all are killed when the run ends. Long output is cut in the middle in the transcript; the log entry named in the result has up to ${Math.round(opts.maxCaptureBytes / 1024 / 1024)} MB per stream. Provider API keys are removed from the environment. ${bashSandbox}`,
+        `Run a command with \`bash --noprofile --norc -c\`. Returns exit code, stdout and stderr. Stdin is closed. The command runs in its own process group; after timeout_ms the whole group is killed and the result says TIMEOUT, so its effects are unknown until checked. Background processes started with & keep running between calls; all are killed when the run ends. Long output is cut in the middle in the transcript; the log entry named in the result has up to ${Math.round(opts.maxCaptureBytes / 1024 / 1024)} MB per stream. Provider API keys are removed from the environment. ${bashSandbox}`,
       input_schema: {
         type: "object",
         properties: {
@@ -129,91 +100,19 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
   ];
 }
 
-export class ToolRuntime {
-  readonly definitions: ToolDefinition[];
-  private readonly ws: string;
-  private readonly wsReal: string;
-  private readonly logDirReal: string;
-  private readonly groups = new Set<number>();
-  private readonly env: NodeJS.ProcessEnv;
+export class FileTools {
+  constructor(protected readonly ws: string) {}
 
-  constructor(private readonly opts: ToolRuntimeOptions) {
-    this.ws = resolve(opts.workspace);
-    this.wsReal = realpathDeep(this.ws);
-    this.logDirReal = realpathDeep(opts.log.dir);
-    this.definitions = buildToolDefinitions(opts);
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
-    for (const k of SECRET_ENV) delete env[k];
-    this.env = env;
+  fileCall(name: string, args: Record<string, unknown>): string | Promise<string> {
+    switch (name) {
+      case "read": return this.read(args);
+      case "edit": return this.edit(args);
+      case "search": return this.search(args);
+      default: throw new Error("Unknown file tool: " + name);
+    }
   }
 
-  async execute(call: ToolCall): Promise<ToolResult> {
-    const start = performance.now();
-    let output = "";
-    let isError = false;
-    let extra: Record<string, unknown> = {};
-
-    try {
-      switch (call.name) {
-        case "read":
-          output = this.read(call.arguments);
-          break;
-        case "edit":
-          output = this.edit(call.arguments);
-          break;
-        case "search":
-          output = await this.search(call.arguments);
-          break;
-        case "bash": {
-          const r = await this.bash(call.arguments);
-          output = r.text;
-          isError = r.isError;
-          extra = r.meta;
-          break;
-        }
-        default:
-          throw new Error(`Unknown tool "${call.name}". Tools: read, edit, search, bash.`);
-      }
-    } catch (err) {
-      isError = true;
-      output = `Error: ${err instanceof Error ? err.message : String(err)}`;
-    }
-
-    const seq = this.opts.log.append({
-      event: "tool_exec",
-      id: call.id,
-      name: call.name,
-      arguments: call.arguments,
-      is_error: isError,
-      duration_ms: Math.round(performance.now() - start),
-      output_chars: output.length,
-      ...extra,
-      output,
-    });
-
-    let content = output;
-    const max = this.opts.maxResultChars;
-    if (content.length > max) {
-      const head = content.slice(0, Math.floor(max * 0.6));
-      const tail = content.slice(-Math.floor(max * 0.4));
-      const cut = content.length - head.length - tail.length;
-      content = `${head}\n\n... [${cut} chars cut here. Full output: execution log entry seq=${seq}, e.g. jq -r 'select(.seq==${seq}).output' ${this.opts.log.path}] ...\n\n${tail}`;
-    }
-    return { tool_call_id: call.id, name: call.name, content, is_error: isError };
-  }
-
-  /** Kills every process group started by bash during the run. */
-  cleanup(): number {
-    let n = 0;
-    for (const pid of this.groups) {
-      killGroup(pid);
-      n++;
-    }
-    this.groups.clear();
-    return n;
-  }
-
-  private str(args: Record<string, unknown>, key: string, required: boolean): string | undefined {
+  protected str(args: Record<string, unknown>, key: string, required: boolean): string | undefined {
     const v = args[key];
     if (v === undefined || v === null) {
       if (required) throw new Error(`"${key}" is required`);
@@ -223,7 +122,7 @@ export class ToolRuntime {
     return v;
   }
 
-  private int(args: Record<string, unknown>, key: string, def: number, min: number, max: number): number {
+  protected int(args: Record<string, unknown>, key: string, def: number, min: number, max: number): number {
     const v = args[key];
     if (v === undefined || v === null) return def;
     const n = Number(v);
@@ -231,21 +130,9 @@ export class ToolRuntime {
     return Math.max(min, Math.min(max, Math.floor(n)));
   }
 
-  private resolvePath(raw: string): string {
+  protected resolvePath(raw: string): string {
     if (!raw.trim()) throw new Error("path is empty");
     return resolve(this.ws, raw);
-  }
-
-  private checkWritable(abs: string): void {
-    const real = realpathDeep(abs);
-    if (within(this.logDirReal, real)) {
-      throw new Error(`Permission denied: ${abs} is in the read-only execution log directory.`);
-    }
-    const sb = this.opts.sandbox;
-    if (sb.mode === "workspace" && sb.kind) {
-      const allowed = [this.wsReal, ...writableExtras()].some((p) => within(realpathDeep(p), real));
-      if (!allowed) throw new Error(`Permission denied: ${abs} is outside the workspace (${this.ws}).`);
-    }
   }
 
   private read(args: Record<string, unknown>): string {
@@ -291,7 +178,6 @@ export class ToolRuntime {
     const p = this.resolvePath(this.str(args, "path", true)!);
     const newText = this.str(args, "new_text", true)!;
     const oldText = this.str(args, "old_text", false);
-    this.checkWritable(p);
 
     if (oldText === undefined) {
       mkdirSync(dirname(p), { recursive: true });
@@ -370,10 +256,110 @@ export class ToolRuntime {
     return `${lines.length} matches in ${root}\n${shown.join("\n")}${note}`;
   }
 
+}
+
+export class ToolRuntime extends FileTools {
+  readonly definitions: ToolDefinition[];
+  private readonly groups = new Set<number>();
+  private readonly env: NodeJS.ProcessEnv;
+
+  constructor(private readonly opts: ToolRuntimeOptions) {
+    super(resolve(opts.workspace));
+    this.definitions = buildToolDefinitions(opts);
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
+    for (const k of SECRET_ENV) delete env[k];
+    const bin = join(opts.log.dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    const executable = join(bin, "tack");
+    writeFileSync(executable, "#!/bin/sh\nexec " + cli.map(shellQuote).join(" ") + ' "$@"\n', { mode: 0o755, flag: "wx" });
+    env.TACK_BIN = executable;
+    env.TACK_LOG = opts.log.path;
+    env.TACK_CUT = opts.cutEnabled === false ? "off" : "on";
+    env.TACK_TRANSCRIPT = join(dirname(opts.log.dir), "transcript.md");
+    env.PATH = bin + ":" + (env.PATH ?? "/usr/bin:/bin");
+    env.TMPDIR = scratchDir(opts.sandbox);
+    mkdirSync(env.TMPDIR, { recursive: true, mode: 0o700 });
+    this.env = env;
+  }
+
+  async execute(call: ToolCall): Promise<ToolResult> {
+    const start = performance.now();
+    let output = "";
+    let isError = false;
+    let extra: Record<string, unknown> = {};
+
+    try {
+      switch (call.name) {
+        case "read":
+        case "edit":
+        case "search": {
+          const path = this.resolvePath(this.str(call.arguments, "path", call.name !== "search") ?? ".");
+          checkPath(this.opts.sandbox, path, call.name === "edit");
+          if (this.opts.sandbox.mode === "none") {
+            output = await this.fileCall(call.name, call.arguments);
+          } else {
+            const proc = await runProcess(wrapCommand(this.opts.sandbox, [...cli, "__file-tool"]), {
+              cwd: this.ws, env: this.env, input: JSON.stringify(call), timeoutMs: 65_000, maxCaptureBytes: 32 << 20,
+            });
+            if (proc.exitCode !== 0 || proc.timedOut) throw new Error(proc.spawnError ?? (proc.stderr.trim() || "File tool failed"));
+            output = proc.stdout;
+          }
+          break;
+        }
+        case "bash": {
+          const r = await this.bash(call.arguments);
+          output = r.text;
+          isError = r.isError;
+          extra = r.meta;
+          break;
+        }
+        default:
+          throw new Error(`Unknown tool "${call.name}". Tools: read, edit, search, bash.`);
+      }
+    } catch (err) {
+      isError = true;
+      output = `Error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+
+    const seq = this.opts.log.append({
+      event: "tool_exec",
+      id: call.id,
+      name: call.name,
+      arguments: call.arguments,
+      is_error: isError,
+      duration_ms: Math.round(performance.now() - start),
+      output_chars: output.length,
+      ...extra,
+      output,
+    });
+
+    let content = output;
+    const max = this.opts.maxResultChars;
+    if (content.length > max) {
+      const head = content.slice(0, Math.floor(max * 0.6));
+      const tail = content.slice(-Math.floor(max * 0.4));
+      const cut = content.length - head.length - tail.length;
+      content = `${head}\n\n... [${cut} chars cut here. Full output: execution log entry seq=${seq}, e.g. jq -r 'select(.seq==${seq}).output' ${this.opts.log.path}] ...\n\n${tail}`;
+    }
+    return { log_seq: seq, tool_call_id: call.id, name: call.name, content, is_error: isError };
+  }
+
+  /** Kills every process group started by bash during the run. */
+  cleanup(): number {
+    let n = 0;
+    for (const pid of this.groups) {
+      killGroup(pid);
+      n++;
+    }
+    this.groups.clear();
+    return n;
+  }
+
   private async bash(args: Record<string, unknown>): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
     const command = this.str(args, "command", true)!;
     if (!command.trim()) throw new Error("command is empty");
     const cwd = this.resolvePath(this.str(args, "cwd", false) ?? ".");
+    checkPath(this.opts.sandbox, cwd);
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) throw new Error(`cwd is not a directory: ${cwd}`);
     const timeoutMs = this.int(args, "timeout_ms", this.opts.bashTimeoutMs, 1000, 1_800_000);
 

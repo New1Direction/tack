@@ -49,15 +49,32 @@ Tack writes each run to `.harness/runs/<id>/` inside the workspace.
 | `transcript.md` | The pinned task, editable conversation, tool results, and per-turn usage. |
 | `log/execution.log.jsonl` | The execution record, including model turns, tool calls, captured output, and final status. |
 
-The transcript supports local images through references such as `<image path="screenshot.png" />`. If the model shortens a tool result in the transcript, you can still inspect the captured output in the log. To verify the log’s hash chain, substitute the run ID in this command.
+The transcript supports local images through references such as `<image path="screenshot.png" />`. If the model shortens a tool result in the transcript, you can still inspect the captured output in the log. To verify the log against the completion receipt on this host, substitute the run ID in this command.
 
 ```sh
 tack verify ".harness/runs/<id>/log/execution.log.jsonl"
 ```
 
+Tack writes a receipt in its private config directory when the run finishes. Verification binds the exact log bytes to their original location. For a copied, older, or unfinished log, `verify --chain-only` checks internal consistency. Anyone who controls both the log and the host receipt store controls this local check.
+
+### Trim working context
+
+From the model’s shell, `"$TACK_BIN" cut --list` lists completed tool blocks with their size, log sequence, and estimated tokens after each block. The estimate uses four UTF-8 bytes per token of transcript text. Provider formatting, images and reasoning can change the actual cache cost. Use short IDs to batch changes:
+
+```sh
+"$TACK_BIN" cut c12 r12 r19
+jq 'select(.seq == 12) | {arguments, output}' "$TACK_LOG"
+```
+
+`c12` shortens long string arguments, including both sides of a whole-file edit. `r12` replaces the result body with a log pointer. The command validates every ID and atomically replaces the transcript. From another terminal, supply `--transcript FILE`. Use `--no-cut` for a run without the command or its prompt guidance.
+
+Cut for context space or focus. A deep edit invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25. Removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Batch recent blocks while the suffix is short.
+
 ## Sandbox and run limits
 
-By default, Tack requests a workspace sandbox for shell commands. It allows writes to the workspace, temporary directories, and configured tool caches. Tack probes the sandbox at startup and warns if it falls back to a weaker mode. If no sandbox works, shell commands run unsandboxed and retain network access even if you requested `--no-network`. [Sandbox implementation](src/sandbox.ts)
+Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata, home tool installations and the execution log are read-only. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](src/sandbox.ts)
+
+Use `--network` to allow tool networking for a run. The legacy `--sandbox log` setting now uses workspace restrictions. Explicitly passing `--sandbox none --network` gives shell commands the host user's filesystem and network access.
 
 Use `--max-turns` and `--max-time` (minutes) to bound a run, and `--bash-timeout` (milliseconds) to limit a shell command. For API-key runs with known rates, `--max-cost` sets a limit on estimated spend. Use `--price` to supply custom rates. ChatGPT subscription runs display an API-equivalent cost estimate. Run `tack --help` for all options.
 

@@ -10,7 +10,8 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { configDir } from "../paths.ts";
+export { configDir } from "../paths.ts";
 import { join } from "node:path";
 import type { ResponsesAuth } from "./responses.ts";
 
@@ -23,9 +24,6 @@ const REFRESH_MARGIN_MS = 2 * 60_000;
 
 const authBase = () => (process.env.MH_CHATGPT_AUTH_BASE ?? "https://auth.openai.com").replace(/\/$/, "");
 
-export function configDir(): string {
-  return process.env.MH_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "minimal-harness");
-}
 const credsPath = () => join(configDir(), "chatgpt.json");
 
 export interface ChatGPTCreds {

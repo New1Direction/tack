@@ -138,7 +138,7 @@ httpTest("no sandbox: a bash write to the log is detected, undone and recorded",
     return { stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] };
   });
   stops.push(api.stop);
-  const r = await runCli(["--provider", "claude-api", "--sandbox", "none", "-w", ws, "tamper"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
+  const r = await runCli(["--provider", "claude-api", "--sandbox", "none", "--network", "-w", ws, "tamper"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
   expect(r.code).toBe(0);
   const text = readFileSync(logPath, "utf8");
   expect(text).not.toContain('{"forged":1}');

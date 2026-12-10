@@ -1,14 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { canonical, privateDirs, within } from "./paths.ts";
 
-/**
- * none:      no OS sandbox. The log is still chmod 0444 and checked before every write.
- * log:       bash may write anywhere except the log directory.
- * workspace: bash may write only the workspace, temp dirs and common tool caches;
- *            the log directory stays read-only.
- */
 export type SandboxMode = "none" | "log" | "workspace";
 export type SandboxKind = "bwrap" | "sandbox-exec" | null;
 
@@ -20,101 +15,128 @@ export interface SandboxSpec {
   network: boolean;
 }
 
-const CACHE_DIRS = [".cache", ".bun", ".npm", ".cargo", ".rustup", ".local", ".pnpm-store", ".yarn", "go", ".gradle", ".m2"];
-
-function real(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return p;
-  }
-}
-
 export function detectSandboxKind(): SandboxKind {
   if (process.platform === "linux") {
-    const r = spawnSync("bwrap", ["--version"], { stdio: "ignore" });
-    return r.status === 0 ? "bwrap" : null;
+    return spawnSync("bwrap", ["--version"], { stdio: "ignore" }).status === 0 ? "bwrap" : null;
   }
-  if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) return "sandbox-exec";
-  return null;
+  return process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? "sandbox-exec" : null;
 }
 
-/** Paths (besides the workspace) that stay writable in workspace mode. */
-export function writableExtras(): string[] {
-  const home = homedir();
-  const out = new Set<string>([real(tmpdir()), "/tmp", "/var/tmp"]);
-  if (process.platform === "darwin") {
-    out.add("/private/tmp");
-    out.add("/private/var/folders");
-  }
-  for (const d of CACHE_DIRS) {
-    const p = join(home, d);
-    if (existsSync(p)) out.add(real(p));
-  }
-  return [...out].filter((p) => existsSync(p));
-}
+export const scratchDir = (s: SandboxSpec) => join(dirname(s.logDir), "tmp");
 
-function sbplString(s: string): string {
-  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-}
-
-function seatbeltProfile(spec: SandboxSpec): string {
-  const rules = ["(version 1)", "(allow default)"];
-  if (spec.mode === "workspace") {
-    const allowed = [real(spec.workspace), ...writableExtras()].map((p) => `(subpath ${sbplString(p)})`);
-    rules.push("(deny file-write*)");
-    rules.push(
-      `(allow file-write* ${allowed.join(" ")} (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))`,
-    );
-  }
-  // Later rules win in SBPL, so this comes last.
-  rules.push(`(deny file-write* (subpath ${sbplString(real(spec.logDir))}))`);
-  if (!spec.network) rules.push("(deny network*)");
-  return rules.join("\n");
-}
-
-/** argv that runs `bash -lc command` inside the sandbox. */
-export function wrapBash(spec: SandboxSpec, command: string): string[] {
-  const bash = ["bash", "-lc", command];
-  if (spec.mode === "none" || !spec.kind) return bash;
-
-  if (spec.kind === "bwrap") {
-    const args: string[] = ["bwrap", "--die-with-parent"];
-    if (spec.mode === "workspace") {
-      args.push("--ro-bind", "/", "/", "--dev", "/dev");
-      for (const p of writableExtras()) args.push("--bind", p, p);
-      args.push("--bind", spec.workspace, spec.workspace);
-    } else {
-      args.push("--dev-bind", "/", "/");
+function gitPaths(workspace: string): string[] {
+  const paths = new Set<string>();
+  function add(dir: string) {
+    const entry = join(dir, ".git");
+    const st = lstatSync(entry, { throwIfNoEntry: false });
+    if (!st) return;
+    paths.add(entry);
+    let git = canonical(entry);
+    if (st.isFile()) {
+      const match = /^gitdir: (.+)$/m.exec(readFileSync(entry, "utf8"));
+      if (!match) throw new Error("Invalid Git worktree metadata: " + entry);
+      git = canonical(resolve(dir, match[1]!.trim()));
     }
-    if (!spec.network) args.push("--unshare-net");
-    // Last mount wins: the log directory is read-only no matter what is above it.
-    args.push("--ro-bind", spec.logDir, spec.logDir);
-    return [...args, "--", ...bash];
+    paths.add(git);
+    const common = join(git, "commondir");
+    if (existsSync(common)) paths.add(canonical(resolve(git, readFileSync(common, "utf8").trim())));
   }
-
-  return ["/usr/bin/sandbox-exec", "-p", seatbeltProfile(spec), ...bash];
+  for (let dir = workspace;; dir = dirname(dir)) {
+    add(dir);
+    if (dirname(dir) === dir) break;
+  }
+  return [...paths];
 }
 
-/**
- * Runs a probe inside the sandbox to prove it works on this machine:
- * the workspace must be writable, the log directory must not be.
- * Returns an error string, or null when the sandbox behaves as promised.
- */
-export function probeSandbox(spec: SandboxSpec, probeDir: string): string | null {
-  if (spec.mode === "none" || !spec.kind) return null;
-  const marker = join(probeDir, `.sandbox-probe-${process.pid}`);
-  const logMarker = join(spec.logDir, `.sandbox-probe-${process.pid}`);
-  const outside = join(homedir(), `.mh-sandbox-probe-${process.pid}`);
-  const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-  let script = `touch ${q(marker)} || { echo "workspace not writable"; exit 3; }; rm -f ${q(marker)}; `;
-  script += `if touch ${q(logMarker)} 2>/dev/null; then rm -f ${q(logMarker)}; echo "log dir is writable"; exit 4; fi; `;
-  if (spec.mode === "workspace" && !outside.startsWith(real(spec.workspace))) {
-    script += `if touch ${q(outside)} 2>/dev/null; then rm -f ${q(outside)}; echo "home is writable"; exit 5; fi; `;
+const homeDirs = () => [".local", ".cargo", ".bun", ".rustup"].map(name => canonical(join(homedir(), name)));
+
+export function assertWorkspace(path: string): void {
+  const ws = canonical(path);
+  if (ws === "/" || within(ws, canonical(homedir()))) throw new Error("Choose a project directory below or outside your home directory.");
+  if (ws.split("/").some(part => part.toLowerCase() === ".git") ||
+      [...privateDirs(), ...homeDirs()].some(p => within(p, ws))) {
+    throw new Error("Workspace is inside protected configuration or tool installation directories.");
   }
-  script += "exit 0";
-  const argv = wrapBash(spec, script);
+}
+
+export function checkPath(spec: SandboxSpec, path: string, write = false): string {
+  const p = canonical(path);
+  if (privateDirs().some(dir => within(dir, p))) throw new Error("Permission denied: private Tack state");
+  if (!write) return p;
+  if (within(canonical(spec.logDir), p)) throw new Error("Permission denied: read-only execution log");
+  if (spec.mode === "none") return p;
+  if (p.split("/").some(part => part.toLowerCase() === ".git") ||
+      [...homeDirs(), ...gitPaths(canonical(spec.workspace))].some(dir => within(dir, p))) {
+    throw new Error("Permission denied: protected Git metadata or tool installation directory");
+  }
+  if (!within(canonical(spec.workspace), p) && !within(canonical(scratchDir(spec)), p)) {
+    throw new Error("Permission denied: outside the workspace");
+  }
+  return p;
+}
+
+const quote = (p: string) => JSON.stringify(p);
+
+export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
+  if (spec.mode === "none") return command;
+  if (!spec.kind) throw new Error("Requested OS sandbox is unavailable");
+  const ws = canonical(spec.workspace), log = canonical(spec.logDir), run = dirname(log);
+  const scratch = scratchDir(spec);
+  if (!existsSync(scratch)) mkdirSync(scratch, { mode: 0o700 });
+  if (canonical(scratch) !== join(run, "tmp")) throw new Error("Unsafe sandbox scratch directory");
+  const privatePaths = privateDirs();
+  const locked = [...new Set([log, ...gitPaths(ws), ...homeDirs()])];
+  if (spec.kind === "sandbox-exec") {
+    const rules = ["(version 1)", "(allow default)", "(deny file-write*)",
+      `(allow file-write* (subpath ${quote(ws)}) (subpath ${quote(canonical(scratch))}) (literal "/dev/null") (literal "/dev/zero") (regex #"^/dev/fd/"))`,
+      '(deny file-write* (regex #"(^|/)[.][gG][iI][tT](/|$)"))',
+      ...locked.map(p => `(deny file-write* (subpath ${quote(p)}))`),
+      ...privatePaths.map(p => `(deny file-read* file-write* (subpath ${quote(p)}))`)];
+    // Keep the trusted names of the run, its log, and other protected directories stable.
+    const ancestors = new Set<string>();
+    for (const protectedPath of [...locked, ...privatePaths, run, canonical(scratch)]) {
+      for (let dir = protectedPath; within(ws, dir); dir = dirname(dir)) {
+        ancestors.add(dir);
+        if (dir === ws) break;
+      }
+    }
+    for (const dir of ancestors) rules.push(`(deny file-write-unlink (literal ${quote(dir)}))`);
+    if (!spec.network) rules.push("(deny network*)");
+    return ["/usr/bin/sandbox-exec", "-p", rules.join("\n"), ...command];
+  }
+
+  const args = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+    "--bind", ws, ws];
+  // Pin ancestors as mount points so their names cannot be replaced during the run.
+  const parents = [];
+  for (let p = run; p !== ws && within(ws, p); p = dirname(p)) parents.unshift(p);
+  for (const p of parents) args.push("--bind", p, p);
+  if (!spec.network) args.push("--unshare-net");
+  // Linux mount policy is path based. Include existing nested repositories and
+  // linked worktrees below writable roots before granting control to the shell.
+  const nested = new Set(locked);
+  function scan(dir: string) {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const child = join(dir, e.name);
+      if (e.name === ".git") {
+        for (const path of gitPaths(dir)) nested.add(path);
+      } else if (e.isDirectory() && !nested.has(child) && !privatePaths.includes(child)) scan(child);
+    }
+  }
+  scan(ws);
+  for (const p of nested) if (existsSync(p)) args.push("--ro-bind", p, p);
+  for (const p of privatePaths) if (existsSync(p)) args.push("--tmpfs", p, "--remount-ro", p);
+  return [...args, "--", ...command];
+}
+
+export const wrapBash = (spec: SandboxSpec, command: string) =>
+  wrapCommand(spec, ["bash", "--noprofile", "--norc", "-c", command]);
+
+export function probeSandbox(spec: SandboxSpec, probeDir: string): string | null {
+  if (spec.mode === "none") return null;
+  const script = 'set -e; touch "$1"; rm "$1"; if touch "$2" 2>/dev/null; then rm "$2"; exit 4; fi';
+  const argv = wrapCommand(spec, ["/bin/sh", "-c", script, "tack-probe",
+    join(probeDir, ".sandbox-probe"), join(spec.logDir, ".sandbox-probe")]);
   const r = spawnSync(argv[0]!, argv.slice(1), { cwd: spec.workspace, encoding: "utf8", timeout: 20_000 });
-  if (r.status === 0) return null;
-  return (r.stdout || r.stderr || r.error?.message || `exit ${r.status}`).trim().split("\n").slice(-3).join(" | ");
+  return r.status === 0 ? null : (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim();
 }
