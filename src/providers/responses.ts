@@ -113,7 +113,7 @@ export class ResponsesProvider implements Provider {
     private readonly baseUrl = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
   ) {}
 
-  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string): Promise<ModelResponse> {
+  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, onTokens?: (delta: number) => void): Promise<ModelResponse> {
     const body = JSON.stringify({
       model: this.model,
       reasoning: effort === undefined ? undefined : { effort },
@@ -149,13 +149,17 @@ export class ResponsesProvider implements Provider {
       try {
         for await (const ev of readSse(resp)) {
           if (ev.data === "[DONE]") continue;
-          let payload: { type?: string; response?: CompletedResponse; message?: string; error?: { message?: string } };
+          let payload: { type?: string; delta?: string; logprobs?: unknown[]; response?: CompletedResponse; message?: string; error?: { message?: string } };
           try {
             payload = JSON.parse(ev.data);
           } catch {
             continue;
           }
           const type = payload.type ?? ev.event;
+          if (onTokens && (type === "response.output_text.delta" || type === "response.function_call_arguments.delta") && payload.delta) {
+            // SSE text chunks can span token boundaries. Exact billing stays in response.usage.
+            onTokens(payload.logprobs?.length || Buffer.byteLength(payload.delta) / 4);
+          }
           if (type === "response.completed" || type === "response.incomplete") final = payload.response ?? null;
           else if (type === "response.failed") {
             throw new StreamFailure(`${this.name}: response failed: ${payload.response?.error?.message ?? ev.data.slice(0, 500)}`);

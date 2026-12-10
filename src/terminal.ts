@@ -1,3 +1,9 @@
+import { writeSync } from "node:fs";
+import { frameClock } from "./anim/clock.ts";
+import { config, firstLaunch } from "./anim/config.ts";
+import { Status, SceneDisplay, terminalColor } from "./anim/display.ts";
+import { packet, synchronized, TextDiff } from "./anim/pixels.ts";
+import { atTime, initialState, logo, reduce, type AnimEvent, type Scene } from "./anim/state.ts";
 import { homedir } from "node:os";
 import { emitKeypressEvents, type Key } from "node:readline";
 import type { ToolCall, ToolResult } from "./types.ts";
@@ -8,12 +14,6 @@ const accent = "\x1b[36m";
 const muted = "\x1b[2m";
 const bold = "\x1b[1m";
 const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const logo = [
-  "▀▀█▀▀  ▄▀▀▄  ▄▀▀▀  █ ▄▀",
-  "  █    █▄▄█  █     █▀▄ ",
-  "  ▀    ▀  ▀   ▀▀▀  ▀  ▀",
-];
-
 function plain(text: string): string {
   return Bun.stripANSI(text).replace(/\r\n?/g, "\n").replace(/\t/g, "    ").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
 }
@@ -76,6 +76,31 @@ export class TerminalChat {
   private frame?: ReturnType<typeof setImmediate>;
   private readonly wasRaw = stdin.isRaw;
   private readonly location: string;
+  private settings = config();
+  private color = terminalColor();
+  private sync = synchronized(process.env);
+  private intro = this.settings.mode === "full" && this.color !== "plain" && firstLaunch(this.settings.dir);
+  private state = initialState("", performance.now());
+  private display = new SceneDisplay();
+  private indicator = new Status(this.color);
+  private stopClock?: () => void;
+  private period = 0;
+  private layout = "";
+  private previous: string[] = [];
+  private cursorAt = "";
+  private footer = new TextDiff();
+
+  event(event: AnimEvent): void {
+    this.state = reduce(this.state, event, performance.now());
+    this.refresh();
+  }
+
+  private ticking(period: number) {
+    if (period === this.period) return;
+    this.stopClock?.();
+    this.period = period;
+    this.stopClock = period ? frameClock(this.refresh, period) : undefined;
+  }
 
   constructor(workspace: string, private readonly model: string, private readonly effort?: string) {
     const home = homedir();
@@ -143,6 +168,7 @@ export class TerminalChat {
   close = () => {
     if (this.closed) return;
     this.closed = true;
+    this.ticking(0);
     if (this.frame) clearImmediate(this.frame);
     stdout.off("resize", this.refresh);
     stdin.off("keypress", this.keypress);
@@ -152,7 +178,7 @@ export class TerminalChat {
     process.off("SIGINT", this.onSignal);
     stdin.setRawMode(!!this.wasRaw);
     stdin.pause();
-    stdout.write(reset + "\x1b[?25h\x1b[?7h\x1b[?2004l\x1b[?1049l");
+    writeSync(1, reset + "\x1b[?25h\x1b[?7h\x1b[?2004l\x1b[?1049l");
   };
 
   private setInput(text: string): void {
@@ -185,6 +211,9 @@ export class TerminalChat {
       this.setInput("");
       this.scroll = 0;
       if (message === "/exit") { this.endInput(); return; }
+      this.intro = false;
+      this.state = initialState(message, performance.now());
+      this.indicator = new Status(this.color);
       this.history.push(message);
       this.historyIndex = this.history.length;
       this.draft = "";
@@ -259,15 +288,29 @@ export class TerminalChat {
     const inputHeight = Math.min(Math.max(1, height - 7), 5, inputLines.length);
     const firstInput = Math.max(0, cursorRow - inputHeight + 1);
     const bodyHeight = Math.max(0, height - 5 - inputHeight);
+    const now = performance.now();
+    const state = atTime(this.state, now);
+    const active = !!state.prompt;
+    const done = state.phase === "Done";
+    const slam = done && state.elapsed > 30_000;
+    const rich = width >= 60 && height >= 20 && this.settings.mode === "full" && this.color !== "plain";
+    const chosen = this.settings.scene;
+    let scene: Scene | undefined;
+    if (rich && !this.scroll) {
+      if (this.intro || slam) scene = "tack";
+      else if (active && chosen && chosen !== "status") scene = chosen;
+    }
+    const sceneRows = scene ? (this.intro ? bodyHeight : Math.max(1, bodyHeight - (slam ? Math.max(4, Math.ceil(bodyHeight / 2)) : 3))) : 0;
+    const historyRows = bodyHeight - sceneRows;
     const body = this.entries.length ? this.conversation(inner) : [];
-    if (!this.entries.length && inner >= 25 && bodyHeight >= 5) {
+    if (!scene && !this.entries.length && inner >= 25 && bodyHeight >= 5) {
       const pad = " ".repeat(Math.max(0, Math.floor((width - 23) / 2)));
       for (let i = 0; i < Math.floor((bodyHeight - 3) / 2); i++) body.push("");
       for (const line of logo) body.push(pad + bold + accent + line + reset);
     }
-    this.scroll = Math.min(this.scroll, Math.max(0, body.length - bodyHeight));
+    this.scroll = Math.min(this.scroll, Math.max(0, body.length - historyRows));
     const end = body.length - this.scroll;
-    const visible = body.slice(Math.max(0, end - bodyHeight), end);
+    const visible = body.slice(Math.max(0, end - historyRows), end);
     while (visible.length < bodyHeight) visible.push("");
     const details = width >= 32 ? clip([plain(this.model), this.effort && plain(this.effort), this.usage].filter(Boolean).join("  ·  "), Math.floor(inner * 0.55)) : "";
     const heading = clip("Tack  ·  " + clip(plain(this.location), inner - Bun.stringWidth(details) - 11, true), inner);
@@ -281,7 +324,36 @@ export class TerminalChat {
     }
     const outputHint = this.showToolOutput ? "Ctrl+O collapse" : "Ctrl+O expand";
     rows.push(rule, " " + muted + clip(this.status + "  ·  " + outputHint + (this.pending ? "   Enter send   Esc clear   ↑ history   PgUp/PgDn scroll   /exit quit" : "   Ctrl+C quit"), width - 1) + reset);
-    stdout.write("\x1b[?25l\x1b[H" + rows.slice(0, height).map(line => line + "\x1b[K").join("\r\n")
-      + (this.pending ? `\x1b[${Math.min(height, inputAt + cursorRow - firstInput + 1)};${Math.min(width, cursorCol + 4)}H\x1b[?25h` : ""));
+    const still = this.settings.reducedMotion || this.settings.mode === "off" || this.color === "plain";
+    const frame = Math.floor((now-state.run_started_at)*.03);
+    if (active) {
+      const line = this.indicator.draw(state, frame, still || (done && !scene));
+      rows[rows.length-1] = Bun.stringWidth(line) > width ? Bun.stripANSI(line).slice(0,width) : line;
+    }
+    const key = [width,height,scene || "",sceneRows,scene ? state.run_started_at : ""].join("/");
+    let out = "";
+    if (key !== this.layout) {
+      this.layout = key; this.previous = []; this.display.clear(); this.footer = new TextDiff(); this.cursorAt = "";
+      out += "\x1b[2J";
+    }
+    for (let i=0; i<Math.min(rows.length,height); i++) {
+      const value = this.color === "plain" ? Bun.stripANSI(rows[i]!) : rows[i]!;
+      if (active && i === height-1) {
+        if (this.previous[i]) { out += `\x1b[${height};1H\x1b[K`; this.previous[i] = ""; }
+        out += this.footer.draw(value,width,height);
+        continue;
+      }
+      if (this.previous[i] === value) continue;
+      this.previous[i] = value;
+      out += `\x1b[${i+1};1H${value}\x1b[K`;
+    }
+    if (scene) out += this.display.draw(scene,state,now,width,sceneRows,3+historyRows,this.color,still,slam);
+    const moving = !!scene && !still && (!done || now-state.phase_started_at < 3400);
+    const cursor = this.pending && !moving ? `\x1b[${Math.min(height,inputAt+cursorRow-firstInput+1)};${Math.min(width,cursorCol+4)}H\x1b[?25h` : "\x1b[?25l";
+    if (out || cursor !== this.cursorAt) {
+      stdout.write(packet(out + cursor, this.sync));
+      this.cursorAt = cursor;
+    }
+    this.ticking(moving || (active && !done && !still) ? 1000/30 : active && !done ? 1000 : 0);
   }
 }
