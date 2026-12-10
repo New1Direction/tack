@@ -5,8 +5,8 @@ import { detectSandboxKind, type SandboxSpec } from "../src/sandbox.ts";
 import { sniffImage, Transcript } from "../src/transcript.ts";
 import { tmpWorkspace, writePng } from "./helpers.ts";
 
-const oldConfig = process.env.MH_CONFIG_DIR;
-afterEach(() => { process.env.MH_CONFIG_DIR = oldConfig; });
+const oldConfig = process.env.TACK_CONFIG_DIR;
+afterEach(() => { process.env.TACK_CONFIG_DIR = oldConfig; });
 
 const hasSandbox = detectSandboxKind() !== null;
 
@@ -27,7 +27,7 @@ for (const mode of ["none", "workspace"] as const) {
   test.skipIf(mode === "workspace" && !hasSandbox)(`an image tag pointing into private Tack state is not loaded, directly or by symlink (${mode})`, () => {
     // Arrange
     const ws = tmpWorkspace(), config = tmpWorkspace("tack-private-");
-    process.env.MH_CONFIG_DIR = config;
+    process.env.TACK_CONFIG_DIR = config;
     writePng(config, "secret.png");
     symlinkSync(join(config, "secret.png"), join(ws, "link.png"));
     writePng(ws, "ok.png");

@@ -29,7 +29,7 @@ export async function runCli(
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(["bun", "run", CLI, ...args], {
     cwd,
-    env: { ...process.env, MH_CONFIG_DIR: TEST_CONFIG, ...env },
+    env: { ...process.env, TACK_CONFIG_DIR: TEST_CONFIG, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });

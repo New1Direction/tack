@@ -8,7 +8,7 @@ import { hasLoopback } from "./host.ts";
 const loginTest = test.skipIf(!hasLoopback);
 let auth: ReturnType<typeof authServer>;
 const configDir = tmpWorkspace("mh-cfg-");
-const env = { MH_CONFIG_DIR: configDir, MH_CHATGPT_AUTH_BASE: "" };
+const env = { TACK_CONFIG_DIR: configDir, MH_CHATGPT_AUTH_BASE: "" };
 beforeAll(() => {
   if (hasLoopback) {
     auth = authServer();
@@ -93,7 +93,7 @@ loginTest("parallel processes sharing one sign-in refresh only once", async () =
   writeFileSync(credsFile, JSON.stringify({ ...creds(), expires_at: Date.now() - 1000 }));
   const before = auth.st.refreshCount;
   const script = `
-    process.env.MH_CONFIG_DIR = ${JSON.stringify(configDir)};
+    process.env.TACK_CONFIG_DIR = ${JSON.stringify(configDir)};
     process.env.MH_CHATGPT_AUTH_BASE = ${JSON.stringify(auth.url)};
     const { ChatGPTAuth } = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "providers", "chatgpt-auth.ts"))});
     console.log(await new ChatGPTAuth().token());

@@ -2,7 +2,7 @@
 
 **A minimal terminal coding harness for frontier models.**
 
-Tack gives a model four tools for working in your repository (`read`, `edit`, `search`, and `bash`). Use it for an interactive coding session or give it a single task from the command line. The model can ask Tack to trim its working transcript as it goes. Your original task stays pinned, and a separate hash-chained log records tool calls and their results.
+Tack gives a model four tools for working in your repository (`read`, `edit`, `search`, and `bash`). Use it for an interactive coding session or give it a single task from the command line. The model can ask Tack to trim its working transcript; Tack, not the model, decides when a trim pays for itself. Your original task stays pinned, and a separate hash-chained log records tool calls and their results.
 
 ![Tack running bun test and showing the result above the next prompt](docs/assets/terminal.png)
 
@@ -57,9 +57,11 @@ tack verify ".harness/runs/<id>/log/execution.log.jsonl"
 
 Before an entry is hashed, Tack replaces known secret formats (API keys, tokens, private keys, seed phrases) with a `[REDACTED:kind]` marker. The entry records the kind and a short fingerprint, never the secret. A secret that a command prints still reaches the model during that run; scrubbing keeps it out of the stored log. Earlier runs under `.harness/runs` are read-only to the model, so it can search them but not rewrite them. [Patterns](src/redact.ts)
 
-Tack writes a receipt in its private config directory when the run finishes. Verification binds the exact log bytes to their original location. For a copied, older, or unfinished log, `verify --chain-only` checks internal consistency. Anyone who controls both the log and the host receipt store controls this local check.
+Tack writes a receipt in its private config directory (`~/.config/tack`, or `$TACK_CONFIG_DIR`) when the run finishes. Nothing inside the sandbox can read that directory, so keys you keep there stay out of the model's reach. On first run Tack moves anything left in the old `~/.config/minimal-harness` into it. Verification binds the exact log bytes to their original location. For a copied, older, or unfinished log, `verify --chain-only` checks internal consistency. Anyone who controls both the log and the host receipt store controls this local check.
 
 ### Trim working context
+
+The model asks for cuts; the harness decides when they apply. In the pilot, cuts the model made mid-task cost about 50% more on Anthropic than not cutting, because each one rewrote the cached prompt after it (see [FINDINGS.md](FINDINGS.md)). So Tack applies a requested cut only when it pays for itself.
 
 From the model’s shell, `"$TACK_BIN" cut --list` lists completed tool blocks with their size, log sequence, and estimated tokens after each block. The estimate uses four UTF-8 bytes per token of transcript text. Provider formatting, images and reasoning can change the actual cache cost. Use short IDs to batch changes:
 
@@ -72,13 +74,13 @@ jq 'select(.seq == 12) | {arguments, output}' "$TACK_LOG"
 
 `--cut-nudge` reminds the model once context reaches 40,000 tokens, listing the three largest blocks it has already seen and the exact command to cut them. It repeats after each further 30,000 tokens, at most three times. `--compact-at <tokens>` takes the other approach: past that size, Tack has the model summarize older turns and keeps the most recent quarter of that size (at most 20,000 tokens) as it was.
 
-When a cut takes effect is the harness's decision, not the model's. Inside a run, `tack cut` and the `cut` tool only record the request; before the next request Tack applies each cut that pays for itself now: `removed tokens × turns left × read price > tokens after the cut × (write price − read price)`, with prices per model as multiples of its input price (`src/pricing.ts`, with links to both providers' price pages) and turns left assumed to be 10 (`--cut-turns-left`). A cut near the end of the transcript usually pays; a deep one usually waits until the next task or until the cache has expired, when the rewrite costs nothing extra. `--cut-timing immediate` applies every cut at once (the eval uses this, to measure cutting itself) and `deferred` always waits. `--cache-ttl` picks the cache lifetime: `5m` or `1h` on claude-api, `30m` or `12h` on openai-api. The nudge lists only cuts that would apply now. These settings come from flags read once at startup; nothing the model runs inside the sandbox can change them.
+When a cut takes effect is the harness's decision, not the model's. Inside a run, `tack cut` and the `cut` tool only record the request; before the next request Tack applies each cut that pays for itself now: `removed tokens × turns left × read price > tokens after the cut × (write price − read price)`, with prices per model as multiples of its input price (`src/pricing.ts`, with links to both providers' price pages) and turns left guessed low: the lower of the turns taken so far and the median turns earlier runs in this workspace still had at that point (`--cut-turns-left` sets it by hand). A cut near the end of the transcript usually pays; a deep one usually waits until the next task or until the cache has expired, when the rewrite costs nothing extra. `--cut-timing immediate` applies every cut at once (the eval uses this, to measure cutting itself) and `deferred` always waits. `--cache-ttl` picks the cache lifetime: `5m` or `1h` on claude-api, `30m` or `12h` on openai-api. The nudge lists only cuts that would apply now. These settings come from flags read once at startup; nothing the model runs inside the sandbox can change them.
 
 The model cannot write the transcript itself, so it cannot skip this rule. File tools refuse the run directory except its scratch folder (`tmp/`) and `requests/`, where cut requests wait; with the sandbox on, the shell gets the same limits from `sandbox-exec` or `bwrap`, and the sealed log stays read-only. With `--sandbox none` the shell has no such limits.
 
 `--drop-thinking` (off by default) stops replaying earlier turns' reasoning when a new chat message starts a turn, if that pays for itself by the same rule (or the cache has expired). The reasoning of the current task is always kept, and dropped reasoning never comes back, so the cached prefix stays stable. A single unattended task has no new user turns, so the flag changes nothing there.
 
-Cut for context space or focus. A deep edit invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25. Removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Batch recent blocks while the suffix is short.
+Why the rule: a deep cut invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25, while removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Replaying 30 days of real sessions, the best cut rules saved about 3–13% of the input bill ([FINDINGS.md](FINDINGS.md)).
 
 ## Sandbox and run limits
 
@@ -157,7 +159,7 @@ Today's numbers in one place: [FINDINGS.md](FINDINGS.md).
 | nudge | 40 | 85,432 | 7 | 0 | 39 of 40 | $0.99 |
 | summary | 40 | 48,005 | 0 | 3 | 39 of 40 | $0.98 |
 
-The model followed both nudges and cut once more on its own. Summarizing kept context under 48,000 tokens without losing an answer. Both cost about half as much again as doing nothing, because every cut or summary rewrites the cached context after it. On Sonnet a cache write costs 25 times a cache read ($2.50 against $0.10 per million tokens), so removing X tokens with S tokens after the cut only pays off after about 25 × S ÷ X more turns. With accuracy at 12 of 12 in every arm, this task cannot show whether cutting helps accuracy; that needs a task the `off` arm starts to fail as context grows. One trial per arm is a pilot, not a result.
+The model followed both nudges and cut once more on its own. Summarizing kept context under 48,000 tokens without losing an answer. Both cost about half as much again as doing nothing, because every cut or summary rewrites the cached context after it. On Sonnet a cache write costs 25 times a cache read ($2.50 against $0.10 per million tokens), so removing X tokens with S tokens after the cut only pays off after about 24 × S ÷ X more turns. That is why Tack now applies a requested cut only when this break-even holds, instead of whenever the model asks. With accuracy at 12 of 12 in every arm, this task cannot show whether cutting helps accuracy; that needs a task the `off` arm starts to fail as context grows. One trial per arm is a pilot, not a result.
 
 ## License
 

@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
+import { migrateConfig } from "./config-migrate.ts";
 import { decideDropThinking } from "./thinking.ts";
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { CACHE_TTLS, cacheCosts, CUT_TIMINGS, cutPaysNow, decideCuts, DEFAULT_TURNS_LEFT, extendedTtl, type CacheTtl, type CutTiming } from "./cache-policy.ts";
+import { CACHE_TTLS, cacheCosts, CUT_TIMINGS, cutPaysNow, decideCuts, extendedTtl, type CacheTtl, type CutTiming } from "./cache-policy.ts";
+import { estimateTurnsLeft, pastRunTurns } from "./turns-left.ts";
 import { applyCuts, cutCommand, cutQueuePath, largestBlocks, queuedCuts, setQueue, tokensOf } from "./cut.ts";
 import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
 import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } from "./compact.ts";
@@ -12,7 +14,7 @@ import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
 import { TerminalChat } from "./terminal.ts";
 import { parseArgs } from "node:util";
-import { canonical, within, privateDirs } from "./paths.ts";
+import { canonical, configDir, legacyConfigDir, within, privateDirs } from "./paths.ts";
 import { ExecutionLog, receiptStore } from "./log.ts";
 import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
 import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
@@ -66,7 +68,7 @@ Options
   --no-cut               Disable the cut command and its prompt guidance
   --cut-timing <t>       auto (default): a cut applies once removed x turns left x read > tokens after it x (write - read),
                          else at the next task or once the cache expires. immediate | deferred: always now | always wait
-  --cut-turns-left <n>   Turns left assumed by the cut check. Default 10
+  --cut-turns-left <n>   Turns left assumed by the cut check. Default: the lower of turns so far and the median left in earlier runs here
   --cache-ttl <ttl>      Prompt cache lifetime: claude-api 5m (default) | 1h; openai-api 30m (default) | 12h
   --drop-thinking        At each new chat message, stop replaying earlier turns' reasoning when that pays for itself (off by default)
   --compact-at <tokens>  Once context reaches this, summarize older turns and keep the last quarter of it (at most 20k tokens)
@@ -103,6 +105,12 @@ const err = (s: string) => process.stderr.write(`${s}\n`);
 
 
 async function main(): Promise<number> {
+  try {
+    const moved = migrateConfig();
+    if (moved.length) process.stderr.write(`[tack] moved ${moved.join(", ")} from ${legacyConfigDir()} to ${configDir()}\n`);
+  } catch (e) {
+    process.stderr.write(`[tack] could not move settings from ${legacyConfigDir()}: ${e instanceof Error ? e.message : String(e)}\n`);
+  }
   if (Bun.argv[2] === "cut") {
     process.stdout.write(cutCommand(Bun.argv.slice(3)));
     return 0;
@@ -272,7 +280,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   // Cut and cache settings are read once, here, from flags. Nothing the model runs can change them later.
   const timing = (values["cut-timing"] as string | undefined) ?? "auto";
   if (!CUT_TIMINGS.includes(timing as CutTiming)) throw new Error(`--cut-timing must be ${CUT_TIMINGS.join(", ")}`);
-  const turnsLeft = values["cut-turns-left"] === undefined ? DEFAULT_TURNS_LEFT : Math.floor(num(values["cut-turns-left"] as string, "cut-turns-left", 1));
+  const fixedTurnsLeft = values["cut-turns-left"] === undefined ? undefined : Math.floor(num(values["cut-turns-left"] as string, "cut-turns-left", 1));
   const ttls = CACHE_TTLS[providerName];
   const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
   if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
@@ -316,7 +324,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network,
       escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny", shell },
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
-    cut: values["no-cut"] ? "off" : { timing, turns_left: turnsLeft },
+    cut: values["no-cut"] ? "off" : { timing, turns_left: fixedTurnsLeft ?? "estimated" },
     drop_thinking: !!values["drop-thinking"],
     cache: { ttl: cacheTtl, ...cacheCosts(model, cacheTtl, priceOverride) },
     warnings,
@@ -413,15 +421,19 @@ export async function run(values: Values, task: string, chat?: Chat,
   const costs = cacheCosts(model, cacheTtl, priceOverride);
   const queue = cutQueuePath(log.dir);
   const reportedWaiting = new Set<string>();
+  // Read once at startup: how long earlier runs in this workspace lasted.
+  const pastTotals = fixedTurnsLeft === undefined ? pastRunTurns(join(workspace, ".harness", "runs"), runDir) : [];
+  const turnsLeftAfter = (turnsSoFar: number) => fixedTurnsLeft ?? estimateTurnsLeft(turnsSoFar, pastTotals);
   let taskStart = true, lastCallAt: number | undefined;
   const applyRequestedCuts = (turn: number) => {
     const pending = queuedCuts(queue, transcript.path);
     if (!pending.length) return setQueue(queue, []);
     const idleMs = lastCallAt === undefined ? 0 : Date.now() - lastCallAt;
+    const turnsLeft = turnsLeftAfter(turn - 1);
     const d = decideCuts(pending, { timing: timing as CutTiming, taskStart, idleMs, turnsLeft, costs });
     const applied = applyCuts(transcript.path, d.apply);
     setQueue(queue, d.wait);
-    if (applied.length) log.append({ event: "cut_applied", turn, blocks: applied, reason: d.reason, idle_ms: idleMs });
+    if (applied.length) log.append({ event: "cut_applied", turn, blocks: applied, reason: d.reason, idle_ms: idleMs, turns_left: turnsLeft });
     const newlyWaiting = d.wait.filter(id => !reportedWaiting.has(id));
     newlyWaiting.forEach(id => reportedWaiting.add(id));
     if (newlyWaiting.length) log.append({ event: "cut_waiting", turn, blocks: newlyWaiting });
@@ -437,11 +449,12 @@ export async function run(values: Values, task: string, chat?: Chat,
     const chars = transcript.storedReasoningChars();
     if (!chars) return;
     const idleMs = lastCallAt === undefined ? 0 : Date.now() - lastCallAt;
+    const turnsLeft = turnsLeftAfter(turn - 1);
     const d = decideDropThinking(transcript.load().messages, chars, { timing: timing as CutTiming, idleMs, turnsLeft, costs });
     const { removedTokens, afterTokens } = d;
     if (d.apply.length) {
       transcript.dropStoredReasoning();
-      log.append({ event: "thinking_dropped", turn, tokens: removedTokens, after_tokens: afterTokens, reason: d.reason, idle_ms: idleMs });
+      log.append({ event: "thinking_dropped", turn, tokens: removedTokens, after_tokens: afterTokens, reason: d.reason, idle_ms: idleMs, turns_left: turnsLeft });
     } else {
       log.append({ event: "thinking_kept", turn, tokens: removedTokens, after_tokens: afterTokens });
     }
@@ -578,7 +591,7 @@ export async function run(values: Values, task: string, chat?: Chat,
       // Only blocks the model has already seen: not this turn's results.
       // Only blocks the model has seen, and only cuts that would apply before the next request.
       const wouldApply = (b: { removedTokens: number; afterTokens: number }) =>
-        timing === "immediate" || (timing === "auto" && cutPaysNow({ ...b, turnsLeft }, costs));
+        timing === "immediate" || (timing === "auto" && cutPaysNow({ ...b, turnsLeft: turnsLeftAfter(turn) }, costs));
       const biggest = largestBlocks(transcript.path, Number.MAX_SAFE_INTEGER, seq => turnOf(seq) < turn).filter(wouldApply).slice(0, NUDGE_BLOCKS);
       if (biggest.length) {
         transcript.appendNotes([cutNudge(contextNow, biggest, shell)]);
