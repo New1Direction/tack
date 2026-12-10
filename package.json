@@ -5,6 +5,7 @@
   "version": "0.2.0",
   "type": "module",
   "private": true,
+  "license": "MIT",
   "bin": { "tack": "src/index.ts", "mh": "src/index.ts" },
   "scripts": {
     "start": "bun run src/index.ts",
