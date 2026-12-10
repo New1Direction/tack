@@ -13,11 +13,21 @@ import { PROVIDERS } from "../src/providers/index.ts";
 import type { ProviderName } from "../src/types.ts";
 
 const DEFAULT_PROVIDER: ProviderName = "chatgpt-sub", DEFAULT_MODEL = "gpt-6.2-sol";
-const DEFAULT_MAX_COST = 30;
-const arms = ["off", "on", "nudge"] as const;
+const DEFAULT_MAX_COST = 3;
+const arms = ["off", "nudge", "summary"] as const;
+/** The summary arm starts at the same context size as the nudge (NUDGE_START_TOKENS). */
+const PRESSURE_TOKENS = 40_000;
+/**
+ * Bumped whenever arms or the harness behaviour they measure change, so a resume
+ * never mixes trials from two protocols. 2: concrete nudge, summary arm, scrubbed logs.
+ * 3: evidence staged as files (no preload), smaller incident task, nudge at 40k/+30k, arms off/nudge/summary.
+ */
+export const EVAL_PROTOCOL = 3;
 type Arm = typeof arms[number];
-const tasks: Task[] = ["incidents", "migration"];
-const trials = 5;
+const TASKS: readonly Task[] = ["incidents", "migration"];
+/** Budget-safe defaults: the pilot. Ask for more with --trials and --tasks. */
+const DEFAULT_TRIALS = 1, MAX_TRIALS = 10;
+const DEFAULT_TASKS: readonly Task[] = ["incidents"];
 
 function grade(path: string, expected: unknown): boolean {
   try {
@@ -49,7 +59,8 @@ async function worker(ws: string, task: Task, trial: number, arm: Arm, provider:
   let marks = new Set<string>();
   const cutTurns: number[] = [];
   const silent = () => {};
-  const code = await run({ workspace: ws, provider, model, "no-cut": arm === "off", "cut-nudge": arm === "nudge",
+  const code = await run({ workspace: ws, provider, model, "no-cut": arm === "off" || arm === "summary", "cut-nudge": arm === "nudge",
+    "compact-at": arm === "summary" ? String(PRESSURE_TOKENS) : undefined,
     "max-time": "90", "max-turns": "180", "max-cost": String(maxCost) }, f.requests[0]!, {
     activity: silent, meter: silent, reply: silent, close: silent,
     event: e => { if (e.type === "Thinking") turn++; },
@@ -65,20 +76,8 @@ async function worker(ws: string, task: Task, trial: number, arm: Arm, provider:
       if (grade(join(ws, answer.path), answer.expected)) passedStages++;
       return f.requests[++stage] ?? null;
     },
-  }, async (history, runtime, log) => {
+  }, async (history, _runtime, log) => {
     transcript = history.path; logPath = log.path;
-    const calls = f.evidencePaths.map((path, i) => ({ id: "handoff_" + i, name: "read", arguments: { path } }));
-    const edit = { id: "handoff_index", name: "edit", arguments: { path: "trace-index.txt", new_text: f.index } };
-    const all = [...calls, edit];
-    history.appendAssistant("Collected the diagnostic shards and indexed their trace IDs for the investigation.", all);
-    const results = [];
-    for (const c of all) {
-      const r = await runtime.execute(c);
-      if (r.is_error) throw Error("Unable to seed evidence: " + r.content);
-      results.push(r);
-    }
-    history.appendResults(results, "Evidence collection complete.");
-    log.append({ event: "eval_handoff", blocks: all.length, task, trial, arm });
   });
   if (!ExecutionLog.verifyFile(logPath).ok) throw Error("Unverified eval journal");
   const events = readFileSync(logPath, "utf8").trimEnd().split("\n").map(s => JSON.parse(s));
@@ -95,8 +94,12 @@ async function worker(ws: string, task: Task, trial: number, arm: Arm, provider:
   const pass = code === 0 && passedStages === f.answers.length && passedChecks === f.checks.length;
   return { task, trial, arm, pass, outcome: classifyOutcome(end.reason, pass), end_reason: end.reason as string,
     passedStages, stages: f.answers.length, passedChecks, checks: f.checks.length, turns: turns.length,
-    peak_context: Math.max(...turns.map(e => e.context_tokens)), cut_turns: cutTurns, nudge_turn: events.find(e => e.event === "cut_nudge")?.turn ?? null,
+    peak_context: Math.max(...turns.map(e => e.context_tokens)), cut_turns: cutTurns, cut_blocks: cutBlocks(readTranscript(transcript)).size,
+    nudge_turns: events.filter(e => e.event === "cut_nudge").map(e => e.turn as number),
+    compactions: events.filter(e => e.event === "compaction").length,
+    compaction_failures: events.filter(e => e.event === "compaction_failed").length,
     reported_cache_turns: turns.filter(e => e.reported_cache?.cached_tokens != null).length,
+    cache_hit_turns: turns.filter(e => e.usage.cacheReadTokens > 0).length,
     cache_read_tokens: end.totals.cacheReadTokens, cache_write_tokens: end.totals.cacheWriteTokens, cost_usd: end.cost_usd as number, journal: logPath };
 }
 
@@ -114,15 +117,6 @@ export function classifyOutcome(endReason: string, passed: boolean): Outcome {
   return passed ? "pass" : "fail";
 }
 
-/** Rows written before `outcome` existed: classify them from their journal's run_end. */
-function withOutcome(row: Row): Row {
-  if (row.outcome) return row;
-  let endReason = "";
-  try { endReason = JSON.parse(readFileSync(row.journal, "utf8").trimEnd().split("\n").at(-1)!).reason ?? ""; }
-  catch (e) { console.error(`[eval] cannot read journal for ${row.task}-${row.trial}-${row.arm} (${(e as Error).message}); classifying by pass flag`); }
-  return { ...row, outcome: classifyOutcome(endReason, row.pass), end_reason: endReason };
-}
-
 /** Counts per outcome. Limit and aborted runs are reported but left out of the pass rate. */
 export function outcomeCounts(group: Array<{ outcome: Outcome }>) {
   const count = (o: Outcome) => group.filter(r => r.outcome === o).length;
@@ -131,11 +125,12 @@ export function outcomeCounts(group: Array<{ outcome: Outcome }>) {
   return { runs: group.length, passes, fails, limits, aborted, scored, pass_rate: scored ? passes / scored : null };
 }
 
-export interface EvalArgs { provider: ProviderName; model: string; maxCost: number; resume?: string }
+export interface EvalArgs { provider: ProviderName; model: string; maxCost: number; trials: number; tasks: Task[]; resume?: string }
 
 export function parseEvalArgs(argv: string[]): EvalArgs {
   const { values } = parseArgs({ args: argv, options: {
     resume: { type: "string" }, provider: { type: "string" }, model: { type: "string" }, "max-cost": { type: "string" },
+    trials: { type: "string" }, tasks: { type: "string" },
   } });
   const provider = (values.provider ?? DEFAULT_PROVIDER) as ProviderName;
   if (!PROVIDERS.includes(provider)) throw Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
@@ -143,7 +138,12 @@ export function parseEvalArgs(argv: string[]): EvalArgs {
   if (!model.trim()) throw Error("--model must not be empty");
   const maxCost = values["max-cost"] === undefined ? DEFAULT_MAX_COST : Number(values["max-cost"]);
   if (!Number.isFinite(maxCost) || maxCost <= 0) throw Error(`--max-cost must be a positive number, got "${values["max-cost"]}"`);
-  return { provider, model, maxCost, resume: values.resume };
+  const trials = values.trials === undefined ? DEFAULT_TRIALS : Number(values.trials);
+  if (!Number.isInteger(trials) || trials < 1 || trials > MAX_TRIALS) throw Error(`--trials must be a whole number from 1 to ${MAX_TRIALS}, got "${values.trials}"`);
+  const tasks = values.tasks === undefined ? [...DEFAULT_TASKS] : values.tasks.split(",").map(t => t.trim());
+  const unknown = tasks.filter(t => !TASKS.includes(t as Task));
+  if (!tasks.length || unknown.length) throw Error(`--tasks must be a comma list of ${TASKS.join(", ")}, got "${values.tasks}"`);
+  return { provider, model, maxCost, trials, tasks: [...new Set(tasks)] as Task[], resume: values.resume };
 }
 function spread(xs: number[]) {
   const v = xs.toSorted((a, b) => a - b);
@@ -156,33 +156,32 @@ function spread(xs: number[]) {
 
 const CONFIG_FILE = "eval-config.json";
 
-/** What `run()` used before eval passed --max-cost: its own default. */
-const LEGACY_MAX_COST = 5;
-
-export interface EvalConfig { provider: ProviderName; model: string; max_cost: number }
+export interface EvalConfig { protocol: number; provider: ProviderName; model: string; max_cost: number }
 
 export function writeConfig(root: string, config: EvalConfig): void {
   writeFileSync(join(root, CONFIG_FILE), JSON.stringify(config) + "\n", { flag: "wx" });
 }
 
 /**
- * Refuses to resume a root started with a different provider, model or cost cap,
- * so one summary never mixes runs made under different settings. Roots made before
- * eval-config.json existed ran with the old hardcoded defaults; configs written
- * before max_cost was saved ran with run()'s default cap.
+ * Refuses to resume a root made by another eval protocol, or started with a different
+ * provider, model or cost cap, so one summary never mixes runs made under different settings.
  */
 export function assertSameConfig(root: string, config: EvalConfig): void {
   if (!existsSync(root)) throw Error("No such eval root: " + root);
   const path = join(root, CONFIG_FILE);
-  let saved: Partial<Record<keyof EvalConfig, unknown>> = { provider: DEFAULT_PROVIDER, model: DEFAULT_MODEL };
+  let saved: Partial<Record<keyof EvalConfig, unknown>> = {};
   if (existsSync(path)) {
     try { saved = JSON.parse(readFileSync(path, "utf8")); }
     catch (e) { throw Error(`Unreadable ${path}: ${(e as Error).message}`); }
   }
-  const savedCost = saved.max_cost ?? LEGACY_MAX_COST;
-  if (saved.provider !== config.provider || saved.model !== config.model || savedCost !== config.max_cost) {
+  const savedProtocol = saved.protocol ?? 1;
+  if (savedProtocol !== config.protocol) {
+    throw Error(`Root ${root} was made by eval protocol ${String(savedProtocol)}; this is protocol ${config.protocol}. ` +
+      "Its trials are not comparable with new ones: start a new root instead of resuming");
+  }
+  if (saved.provider !== config.provider || saved.model !== config.model || saved.max_cost !== config.max_cost) {
     const flags = (p: unknown, m: unknown, c: unknown) => `--provider ${String(p)} --model ${String(m)} --max-cost ${String(c)}`;
-    throw Error(`Root ${root} was started with ${flags(saved.provider, saved.model, savedCost)}; ` +
+    throw Error(`Root ${root} was started with ${flags(saved.provider, saved.model, saved.max_cost)}; ` +
       `refusing to resume with ${flags(config.provider, config.model, config.max_cost)}`);
   }
 }
@@ -194,12 +193,12 @@ async function main() {
     writeFileSync(result!, JSON.stringify(row) + "\n", { flag: "wx" });
     return;
   }
-  const { provider, model, maxCost, resume } = parseEvalArgs(Bun.argv.slice(2));
+  const { provider, model, maxCost, trials, tasks, resume } = parseEvalArgs(Bun.argv.slice(2));
   const root = resume ? resolve(resume) : mkdtempSync(join(tmpdir(), "tack-eval-"));
-  const config: EvalConfig = { provider, model, max_cost: maxCost };
+  const config: EvalConfig = { protocol: EVAL_PROTOCOL, provider, model, max_cost: maxCost };
   if (resume) assertSameConfig(root, config);
   else writeConfig(root, config);
-  console.log(JSON.stringify({ provider, model, max_cost: maxCost, root, tasks, trials, arms, runs: tasks.length * trials * arms.length }));
+  console.log(JSON.stringify({ protocol: EVAL_PROTOCOL, provider, model, max_cost: maxCost, root, tasks, trials, arms, runs: tasks.length * trials * arms.length }));
   const probe = join(root, "probe"), logDir = join(probe, "log");
   mkdirSync(logDir, { recursive: true });
   const problem = probeSandbox({ workspace: root, mode: "workspace", kind: detectSandboxKind(), network: false, logDir }, probe);
@@ -214,9 +213,9 @@ async function main() {
         const p = Bun.spawn([process.execPath, import.meta.path, "--worker", join(dir, "workspace"), task, String(trial), arm, provider, model, String(maxCost), result], {
           stdin: "ignore", stdout: "inherit", stderr: "inherit", env: { ...process.env, TACK_ANIM: "off" },
         });
-        if (await p.exited) throw Error(`Resume using: bun eval/cut.ts --provider ${provider} --model ${model} --max-cost ${maxCost} --resume ${root}`);
+        if (await p.exited) throw Error(`Resume using: bun eval/cut.ts --provider ${provider} --model ${model} --max-cost ${maxCost} --trials ${trials} --tasks ${tasks.join(",")} --resume ${root}`);
       }
-      const row = withOutcome(JSON.parse(readFileSync(result, "utf8")));
+      const row: Row = JSON.parse(readFileSync(result, "utf8"));
       rows.push(row); console.log(JSON.stringify(row));
     }
   }

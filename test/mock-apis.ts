@@ -113,7 +113,8 @@ export function responsesServer(opts: {
   token: (auth: string | null) => boolean;
   script: (body: Json) => Json[];
   dropFirstFinal?: boolean;
-  usage?: Json;
+  /** Fixed usage, or computed per request. */
+  usage?: Json | ((body: Json) => Json);
 }): { url: string; rec: Recorded & { unauthorized: number }; stop: () => void } {
   const rec = { bodies: [] as Json[], errors: [] as string[], unauthorized: 0 };
   let dropped = false;
@@ -136,7 +137,7 @@ export function responsesServer(opts: {
       const isFinal = !output.some((o) => o.type === "function_call");
       const completed = {
         type: "response.completed",
-        response: { status: "completed", output, usage: opts.usage ?? { input_tokens: 200, output_tokens: 30, input_tokens_details: { cached_tokens: 120 } } },
+        response: { status: "completed", output, usage: (typeof opts.usage === "function" ? opts.usage(body) : opts.usage) ?? { input_tokens: 200, output_tokens: 30, input_tokens_details: { cached_tokens: 120 } } },
       };
       if (opts.dropFirstFinal && isFinal && !dropped) {
         dropped = true;

@@ -2,7 +2,9 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { cutCommand } from "./cut.ts";
+import { cutCommand, largestBlocks } from "./cut.ts";
+import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
+import { BYTES_PER_TOKEN, compactTranscript, KEEP_RECENT_TOKENS, SUMMARY_PROMPT } from "./compact.ts";
 import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
@@ -55,8 +57,9 @@ Options
   --max-tokens <n>       Output token cap per reply (claude-api). Default 32000
   --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
-  --cut-nudge            Once above 60k input tokens, suggest listing large blocks
+  --cut-nudge            From 40k tokens, suggest cutting the 3 largest older blocks (again every +30k, at most 3 times)
   --no-cut               Disable the cut command and its prompt guidance
+  --compact-at <tokens>  Once context reaches this, summarize older turns and keep the last ~20k tokens
   --network              Enable tool network access (default off)
   --no-network           Explicitly disable tool network access
   --price <in,out[,cacheRead[,cacheWrite]]>  USD per million tokens, overrides the built-in table
@@ -84,6 +87,7 @@ function num(v: string | undefined, name: string, def: number): number {
 }
 
 const err = (s: string) => process.stderr.write(`${s}\n`);
+
 
 async function main(): Promise<number> {
   if (Bun.argv[2] === "cut") {
@@ -113,6 +117,7 @@ async function main(): Promise<number> {
       sandbox: { type: "string" },
       "cut-nudge": { type: "boolean" },
       "no-cut": { type: "boolean" },
+      "compact-at": { type: "string" },
       network: { type: "boolean" },
       "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
@@ -221,6 +226,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const transcript = new Transcript(join(runDir, "transcript.md"), task, workspace, spec);
   const warnings: string[] = [];
   if (values["no-cut"] && values["cut-nudge"]) throw new Error("--cut-nudge requires cut to be enabled");
+  const compactAt = values["compact-at"] === undefined ? undefined : Math.floor(num(values["compact-at"] as string, "compact-at", 0));
 
   const runtime = new ToolRuntime({
     workspace,
@@ -322,7 +328,31 @@ export async function run(values: Values, task: string, chat?: Chat,
     return 2;
   };
 
-  let nudged = false;
+  /** Context size at each nudge so far. */
+  const nudgedAt: number[] = [];
+  /** Log seq of each tool block -> the turn it came from. Blocks staged before turn 1 count as turn 0. */
+  const blockTurn = new Map<number, number>();
+  const addUsage = (u: Usage) => {
+    total.inputTokens += u.inputTokens;
+    total.cacheReadTokens += u.cacheReadTokens;
+    total.cacheWriteTokens += u.cacheWriteTokens;
+    total.outputTokens += u.outputTokens;
+    cost += estimateCostUsd(model, u, priceOverride) ?? 0;
+  };
+  /** Summarizes older turns when context passes --compact-at. A failed summary is logged and the run goes on. */
+  const compact = async (turn: number, contextNow: number) => {
+    try {
+      const done = await compactTranscript(transcript.path, KEEP_RECENT_TOKENS * BYTES_PER_TOKEN, async (head) => {
+        const r = await provider.call(SUMMARY_PROMPT, [{ role: "user", content: [{ type: "text", text: head }] }], [], effort);
+        addUsage(r.usage);
+        log.append({ event: "compaction_call", turn, usage: r.usage });
+        return r.text;
+      });
+      if (done) log.append({ event: "compaction", turn, context_tokens: contextNow, removed_chars: done.removedChars, kept_chars: done.keptChars, summary: done.summary });
+    } catch (e) {
+      log.append({ event: "compaction_failed", turn, error: e instanceof Error ? e.message : String(e) });
+    }
+  };
   const reportedRepairs = new Set<string>();
   for (let turn = 1; turn <= maxTurns; turn++) {
     const elapsed = performance.now() - started;
@@ -354,11 +384,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     }
 
     if (resp.reportedCache?.cached_tokens === null) missingCacheReads++;
-    total.inputTokens += resp.usage.inputTokens;
-    total.cacheReadTokens += resp.usage.cacheReadTokens;
-    total.cacheWriteTokens += resp.usage.cacheWriteTokens;
-    total.outputTokens += resp.usage.outputTokens;
-    cost += estimateCostUsd(model, resp.usage, priceOverride) ?? 0;
+    addUsage(resp.usage);
     const amount = `$${cost.toFixed(4)}`;
     const costLabel = isSub ? `~${amount} API-equivalent (billed to ChatGPT plan)` : amount;
 
@@ -440,12 +466,20 @@ export async function run(values: Values, task: string, chat?: Chat,
       `turn ${turn}/${maxTurns} | context ${fmtTok(contextTokens(resp.usage))} tokens (transcript ${transcriptKb.toFixed(1)} KB)` +
       ` | tokens in ${fmtTok(contextTokens(total))} (cached ${cached}) out ${fmtTok(total.outputTokens)}` +
       ` | cost ${costStr} | elapsed ${fmtDur(now)} of ${fmtDur(maxTimeMs)}`;
-    if (values["cut-nudge"] && !nudged && contextTokens(resp.usage) >= 60_000) {
-      notes.push('Large blocks: "$TACK_BIN" cut --list');
-      log.append({ event: "cut_nudge", turn, context_tokens: contextTokens(resp.usage) });
-      nudged = true;
-    }
     transcript.appendResults(results, meter, notes);
+    for (const r of results) if (r.log_seq !== undefined) blockTurn.set(r.log_seq, turn);
+    const contextNow = contextTokens(resp.usage);
+    const turnOf = (seq: number) => blockTurn.get(seq) ?? 0;
+    if (values["cut-nudge"] && shouldNudge({ contextNow, turn, firedAt: nudgedAt, blockTurns: [...blockTurn.values()] })) {
+      // Only blocks the model has already seen: not this turn's results.
+      const biggest = largestBlocks(transcript.path, NUDGE_BLOCKS, seq => turnOf(seq) < turn);
+      if (biggest.length) {
+        transcript.appendNotes([cutNudge(contextNow, biggest)]);
+        log.append({ event: "cut_nudge", turn, context_tokens: contextNow, blocks: biggest });
+        nudgedAt.push(contextNow);
+      }
+    }
+    if (compactAt !== undefined && contextTokens(resp.usage) >= compactAt) await compact(turn, contextTokens(resp.usage));
     if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
     else progress!.message(`[meter] ${meter}`);
 

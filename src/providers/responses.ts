@@ -112,7 +112,7 @@ export class ResponsesProvider implements Provider {
     readonly model: string,
     private readonly auth: ResponsesAuth,
     private readonly opts: Pick<RetryOptions, "onRetry"> & {
-      /** Sent as prompt_cache_key on every request so turns of one run share a cache shard. */
+      /** Sent as prompt_cache_key and the session headers on every request so turns of one run share a cache. */
       cacheKey: string;
     },
     private readonly baseUrl = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
@@ -138,7 +138,13 @@ export class ResponsesProvider implements Provider {
           `${this.baseUrl}/responses`,
           async () => ({
             method: "POST",
-            headers: { "content-type": "application/json", authorization: `Bearer ${await this.auth.token()}` },
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${await this.auth.token()}`,
+              // Same key as prompt_cache_key: routes every turn of one run to the same cache.
+              "session-id": this.opts.cacheKey,
+              "x-client-request-id": this.opts.cacheKey,
+            },
             body,
           }),
           { label: this.name, onRetry: this.opts.onRetry },
