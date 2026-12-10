@@ -176,6 +176,52 @@ httpTest("max-turns stops the run with exit code 2", async () => {
   expect(events.at(-1)!.reason).toBe("max_turns");
 }, 60_000);
 
+test("verify with a missing or empty path is a usage error and never starts a run", async () => {
+  const ws = tmpWorkspace("mh-e2e-verify-");
+  for (const args of [["verify"], ["verify", ""]]) {
+    const r = await runCli(args, { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: "http://127.0.0.1:9" }, ws);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain("Usage: tack verify");
+  }
+  expect(existsSync(join(ws, ".harness"))).toBe(false);
+}, 30_000);
+
+httpTest("--json prints one outcome line on stdout and reads AGENTS.md into the prompt", async () => {
+  // Arrange
+  const ws = tmpWorkspace("mh-e2e-json-");
+  writeFileSync(join(ws, "AGENTS.md"), "PROJECT-RULE: answer in one word.\n");
+  let system = "";
+  const api = anthropicServer((turn, body) => {
+    system = body.system?.[0]?.text ?? "";
+    return turn === 1
+      ? { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "bash", input: { command: "true" } }] }
+      : { stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] };
+  });
+  stops.push(api.stop);
+
+  // Act
+  const ok = await runCli(["--provider", "claude-api", "--json", "-w", ws, "say done"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
+  const loop = anthropicServer((turn) => ({ stop_reason: "tool_use", content: [{ type: "tool_use", id: `t${turn}`, name: "bash", input: { command: "true" } }] }));
+  stops.push(loop.stop);
+  const stopped = await runCli(["--provider", "claude-api", "--json", "--max-turns", "2", "-w", ws, "loop"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: loop.url }, ws);
+
+  // Assert
+  expect(ok.code).toBe(0);
+  const lines = ok.stdout.trim().split("\n");
+  expect(lines).toHaveLength(1);
+  const outcome = JSON.parse(lines[0]!);
+  expect(outcome).toMatchObject({ reason: "completed", exit_code: 0, result: "Done.", log_intact: true, turns: 2 });
+  expect(outcome.log).toEndWith("execution.log.jsonl");
+  expect(system).toContain("PROJECT-RULE: answer in one word.");
+  const start = readLog(outcome.log)[0]!;
+  expect(start.project_instructions.map((f: { path: string }) => f.path)).toEqual(["AGENTS.md"]);
+
+  expect(stopped.code).toBe(2);
+  expect(stopped.stdout.trim().split("\n")).toHaveLength(1);
+  expect(JSON.parse(stopped.stdout)).toMatchObject({ reason: "max_turns", exit_code: 2, result: null, turns: 2 });
+  expect(stopped.stderr).toContain("turn limit of 2 reached");
+}, 60_000);
+
 /**
  * Nine turns. Turn n reads files[n] and the mock reports contexts[n] tokens. Returns the
  * nudge lines the model saw, by the request that carried them, and the log.

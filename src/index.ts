@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
+import { instructionsSection, loadProjectInstructions } from "./project-instructions.ts";
 import { migrateConfig } from "./config-migrate.ts";
 import { decideDropThinking } from "./thinking.ts";
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -65,7 +66,9 @@ Options
   --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
   --cut-nudge            From 40k tokens, suggest cutting the 3 largest older blocks (again every +30k, at most 3 times)
+  --json                 For CI: print one JSON line with the outcome on stdout (other output goes to stderr)
   --no-cut               Disable the cut command and its prompt guidance
+  --no-project-instructions  Do not read AGENTS.md and CLAUDE.md from the workspace root
   --cut-timing <t>       auto (default): a cut applies once removed x turns left x read > tokens after it x (write - read),
                          else at the next task or once the cache expires. immediate | deferred: always now | always wait
   --cut-turns-left <n>   Turns left assumed by the cut check. Default: the lower of turns so far and the median left in earlier runs here
@@ -105,12 +108,6 @@ const err = (s: string) => process.stderr.write(`${s}\n`);
 
 
 async function main(): Promise<number> {
-  try {
-    const moved = migrateConfig();
-    if (moved.length) process.stderr.write(`[tack] moved ${moved.join(", ")} from ${legacyConfigDir()} to ${configDir()}\n`);
-  } catch (e) {
-    process.stderr.write(`[tack] could not move settings from ${legacyConfigDir()}: ${e instanceof Error ? e.message : String(e)}\n`);
-  }
   if (Bun.argv[2] === "cut") {
     process.stdout.write(cutCommand(Bun.argv.slice(3)));
     return 0;
@@ -119,6 +116,16 @@ async function main(): Promise<number> {
     const { name, arguments: args } = JSON.parse(await Bun.stdin.text());
     process.stdout.write(await new FileTools(process.cwd()).fileCall(name, args));
     return 0;
+  }
+  // Move old settings only from a top-level command: never from tack cut or file tools run inside a sandbox,
+  // where the config directory is hidden on purpose.
+  if (!process.env.TACK_LOG) {
+    try {
+      const moved = migrateConfig();
+      if (moved.length) process.stderr.write(`[tack] moved ${moved.join(", ")} from ${legacyConfigDir()} to ${configDir()}\n`);
+    } catch (e) {
+      process.stderr.write(`[tack] could not move settings from ${legacyConfigDir()}: ${e instanceof Error ? e.message : String(e)}\n`);
+    }
   }
   const { values, positionals } = parseArgs({
     args: Bun.argv.slice(2),
@@ -142,6 +149,8 @@ async function main(): Promise<number> {
       "cache-ttl": { type: "string" },
       "drop-thinking": { type: "boolean" },
       "no-cut": { type: "boolean" },
+      json: { type: "boolean" },
+      "no-project-instructions": { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
       "no-shell": { type: "boolean" },
@@ -155,6 +164,7 @@ async function main(): Promise<number> {
     },
     allowPositionals: true,
   });
+  jsonOutput = !!values.json;
 
   if (values.help) {
     process.stdout.write(USAGE);
@@ -175,7 +185,9 @@ async function main(): Promise<number> {
     err(logoutChatGPT() ? "Signed out." : "Was not signed in.");
     return 0;
   }
-  if (positionals.length === 2 && cmd === "verify" && arg) {
+  if (positionals.length <= 2 && cmd === "verify") {
+    // Never start a run from a verify with a missing or empty path.
+    if (!arg) { err("Usage: tack verify [--chain-only] <path/to/execution.log.jsonl>"); return 2; }
     const r = ExecutionLog.verifyFile(arg, { chainOnly: values["chain-only"] });
     if (r.ok) process.stdout.write(`OK: ${r.entries} entries, ${values["chain-only"] ? "hash chain intact (receipt unchecked)" : "completion receipt verified"}\n`);
     else process.stdout.write(`FAIL after ${r.entries} good entries: ${r.error}\n`);
@@ -309,7 +321,9 @@ export async function run(values: Values, task: string, chat?: Chat,
       }
     },
   });
-  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat, !values["no-cut"], shell);
+  const project = values["no-project-instructions"] ? { text: "", files: [], skipped: [] } : loadProjectInstructions(workspace, spec);
+  for (const s of project.skipped) warnings.push(`${s.path} not read: ${s.reason}`);
+  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project);
   const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
@@ -326,6 +340,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
     cut: values["no-cut"] ? "off" : { timing, turns_left: fixedTurnsLeft ?? "estimated" },
     drop_thinking: !!values["drop-thinking"],
+    project_instructions: values["no-project-instructions"] ? "off" : project.files,
     cache: { ttl: cacheTtl, ...cacheCosts(model, cacheTtl, priceOverride) },
     warnings,
     system_prompt: systemPrompt,
@@ -354,6 +369,8 @@ export async function run(values: Values, task: string, chat?: Chat,
     progress?.close();
     const killed = runtime.cleanup();
     const intact = log.verifyNow();
+    outcome = { run_id: runId, reason, turns: extra.turn ?? lastTurn, cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
+      result: finalText, error: extra.error ?? null, log_intact: intact, transcript: transcript.path, log: log.path };
     log.append({
       event: "run_end",
       reason,
@@ -371,12 +388,15 @@ export async function run(values: Values, task: string, chat?: Chat,
   };
 
   let finished = false;
+  let finalText: string | null = null;
+  let lastTurn = 0;
   const onSignal = (sig: string) => {
     if (stopping) process.exit(130);
     stopping = true;
     chat?.close();
     err(`[harness] ${sig}: stopping`);
     if (!finished) finish("interrupted", { signal: sig });
+    printOutcome(130);
     process.exit(130);
   };
   process.on("SIGINT", () => onSignal("SIGINT"));
@@ -387,7 +407,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     chat?.close();
     finish(reason);
     err(`[harness] stopped: ${message}`);
-    process.stdout.write(`Run stopped by the runtime: ${message}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
+    out(`Run stopped by the runtime: ${message}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
     return 2;
   };
 
@@ -460,6 +480,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     }
   };
   for (let turn = 1; turn <= maxTurns; turn++) {
+    lastTurn = turn;
     const elapsed = performance.now() - started;
     if (elapsed >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
     applyRequestedCuts(turn);
@@ -488,7 +509,7 @@ export async function run(values: Values, task: string, chat?: Chat,
       chat?.close();
       finish("provider_error", { error: msg, turn });
       err(`[harness] provider error: ${msg}`);
-      process.stdout.write(`Run failed: provider error on turn ${turn}: ${msg.slice(0, 500)}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
+      out(`Run failed: provider error on turn ${turn}: ${msg.slice(0, 500)}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
       return 1;
     }
 
@@ -526,7 +547,8 @@ export async function run(values: Values, task: string, chat?: Chat,
       } else {
         progress?.close();
         err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? costLabel : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
-        process.stdout.write(`${resp.text.trim()}\n`);
+        finalText = resp.text.trim();
+        out(`${finalText}\n`);
       }
       if (chat) {
         if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
@@ -608,11 +630,23 @@ export async function run(values: Values, task: string, chat?: Chat,
   return stop("max_turns", `turn limit of ${maxTurns} reached`);
 }
 
+/** The outcome of the last run, for --json. */
+let outcome: Record<string, unknown> | null = null;
+let jsonOutput = false;
+/** Text meant for the person: stdout normally, stderr when stdout carries --json. */
+const out = (text: string) => (jsonOutput ? process.stderr : process.stdout).write(text);
+function printOutcome(exitCode: number): void {
+  if (!jsonOutput) return;
+  process.stdout.write(JSON.stringify({ ...(outcome ?? { reason: "not_started" }), exit_code: exitCode }) + "\n");
+}
+
 if (import.meta.main) {
   main()
-    .then((code) => process.exit(code))
+    .then((code) => { printOutcome(code); process.exit(code); })
     .catch((e) => {
       err(`[harness] fatal: ${e instanceof Error ? e.message : String(e)}`);
+      outcome ??= { reason: "fatal", error: e instanceof Error ? e.message : String(e) };
+      printOutcome(1);
       process.exit(1);
     });
 }

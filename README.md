@@ -8,17 +8,15 @@ Tack gives a model four tools for working in your repository (`read`, `edit`, `s
 
 ## Install
 
-Tack runs on macOS and Linux with Bun and has no runtime package dependencies. On Linux, install bubblewrap to enable shell sandboxing. [Install Bun](https://bun.com/) · [Get bubblewrap](https://github.com/containers/bubblewrap)
+Tack runs on macOS and Linux. On Linux, install bubblewrap to enable shell sandboxing ([get bubblewrap](https://github.com/containers/bubblewrap)).
+
+With [Bun](https://bun.com/) installed, one command puts `tack` on your `PATH`:
 
 ```sh
-git clone https://github.com/New1Direction/tack.git
-cd tack
-mkdir -p "$HOME/.local/bin"
-ln -s "$PWD/src/index.ts" "$HOME/.local/bin/tack"
-export PATH="$HOME/.local/bin:$PATH"
+bun add -g github:New1Direction/tack
 ```
 
-The `tack` command points to this checkout. To use it in new terminals, include `~/.local/bin` in your shell’s `PATH`.
+Tagged releases also attach single-file binaries for macOS and Linux (arm64 and x64) with SHA-256 checksums. To work on Tack itself, clone the repository and run `bun src/index.ts`.
 
 ## Start a session
 
@@ -37,6 +35,8 @@ For a single task, pass the prompt as an argument. Use `-w` to target a workspac
 ```sh
 tack --provider chatgpt-sub -w ./my-project "Fix the failing tests and verify the change."
 ```
+
+If the workspace root has `AGENTS.md` or `CLAUDE.md`, Tack adds them to the model's instructions (up to 32 KiB, recorded in the log by hash). The runtime's limits still apply. A symlink cannot pull in a file from outside the workspace. Use `--no-project-instructions` to skip them.
 
 Use `--model` to select a model and `--effort` to set its reasoning effort. Tack recommends `--effort max` for demanding tasks when the model supports it. Use `xhigh` if the model offers that level, or omit the flag for the provider default.
 
@@ -81,6 +81,25 @@ The model cannot write the transcript itself, so it cannot skip this rule. File 
 `--drop-thinking` (off by default) stops replaying earlier turns' reasoning when a new chat message starts a turn, if that pays for itself by the same rule (or the cache has expired). The reasoning of the current task is always kept, and dropped reasoning never comes back, so the cached prefix stays stable. A single unattended task has no new user turns, so the flag changes nothing there.
 
 Why the rule: a deep cut invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25, while removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Replaying 30 days of real sessions, the best cut rules saved about 3–13% of the input bill ([FINDINGS.md](FINDINGS.md)).
+
+## Run in CI
+
+`--json` prints exactly one line on stdout when the run ends: `reason`, `exit_code`, `result` (the final answer), `turns`, `cost_usd`, `log_intact`, and the transcript and log paths. Everything else goes to stderr. Exit codes: 0 completed, 1 failed, 2 stopped by a limit, 130 interrupted.
+
+The repository is also a GitHub Action. It installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed:
+
+```yaml
+- uses: New1Direction/tack@v0.3.0
+  env:
+    ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+  with:
+    task: Fix the failing test and verify it.
+    max-cost: "3"
+```
+
+Inputs: `task`, `provider`, `model`, `max-cost`, `max-turns`, `args` (extra flags), `working-directory`, `upload-log`. Outputs: `reason`, `exit-code`, `result`, `log`.
+
+With `upload-log: "true"` the action uploads `.harness/runs` (transcript and sealed log) as an artifact, even when the run fails, so a reviewer can download it and run `tack verify --chain-only` on the log to confirm what the agent ran. It is off by default: **on a public repository, any GitHub user can download workflow artifacts**, and the log holds every command and its output. Known secret patterns are scrubbed, but that is not a guarantee that nothing private is in it. The action prints a warning when it uploads from a public repository.
 
 ## Sandbox and run limits
 

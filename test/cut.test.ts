@@ -54,7 +54,10 @@ for (const mode of ["none", "workspace"] as const) {
     t.appendAssistant("", [edit]);
     t.appendResults([await runtime.execute(edit)], "used");
     const bash = (command: string) => runtime.execute({ id: "shell", name: "bash", arguments: { command } });
-    expect((await bash('PATH= "$TACK_BIN" cut --list')).content).toContain("c1\tedit");
+    const listed = (await bash('PATH= "$TACK_BIN" cut --list')).content;
+    expect(listed).toContain("c1\tedit");
+    // tack cut inside a run never touches the (hidden) config directory.
+    expect(listed).not.toContain("could not move settings");
     // Inside a run the command only records the request, from inside the sandbox; the harness applies it.
     expect((await bash('PATH= "$TACK_BIN" cut c1 r1')).content).toContain("requested 2 cut(s)");
     const queue = cutQueuePath(log.dir);
