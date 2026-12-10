@@ -290,9 +290,12 @@ export class ToolRuntime extends FileTools {
   readonly definitions: ToolDefinition[];
   private readonly groups = new Set<number>();
   private readonly env: NodeJS.ProcessEnv;
+  /** The sandbox in force now. Only the person can change it, through setSandbox. */
+  private sandbox: SandboxSpec;
 
   constructor(private readonly opts: ToolRuntimeOptions) {
     super(resolve(opts.workspace));
+    this.sandbox = opts.sandbox;
     this.definitions = buildToolDefinitions(opts);
     const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
     for (const k of SECRET_ENV) delete env[k];
@@ -310,6 +313,22 @@ export class ToolRuntime extends FileTools {
     this.env = env;
   }
 
+  get sandboxOn(): boolean {
+    return this.sandbox.mode !== "none";
+  }
+
+  /**
+   * Switches the sandbox for later tool calls; returns false if it was already so.
+   * "On" restores the sandbox the run started with. Tool definitions never change, so
+   * the prompt cache survives; the caller tells the model.
+   */
+  setSandbox(on: boolean): boolean {
+    if (on && this.opts.sandbox.mode === "none") throw new Error("this run was started without a sandbox (--sandbox none), so there is none to switch on");
+    if (on === this.sandboxOn) return false;
+    this.sandbox = on ? this.opts.sandbox : { ...this.opts.sandbox, mode: "none", network: true };
+    return true;
+  }
+
   async execute(call: ToolCall): Promise<ToolResult> {
     const start = performance.now();
     let output = "";
@@ -322,11 +341,11 @@ export class ToolRuntime extends FileTools {
         case "edit":
         case "search": {
           const path = this.resolvePath(this.str(call.arguments, "path", call.name !== "search") ?? ".");
-          checkPath(this.opts.sandbox, path, call.name === "edit");
-          if (this.opts.sandbox.mode === "none") {
+          checkPath(this.sandbox, path, call.name === "edit");
+          if (this.sandbox.mode === "none") {
             output = await this.fileCall(call.name, call.arguments);
           } else {
-            const proc = await runProcess(wrapCommand(this.opts.sandbox, [...cli, "__file-tool"]), {
+            const proc = await runProcess(wrapCommand(this.sandbox, [...cli, "__file-tool"]), {
               cwd: this.ws, env: this.env, input: JSON.stringify(call), timeoutMs: 65_000, maxCaptureBytes: 32 << 20,
             });
             if (proc.exitCode !== 0 || proc.timedOut) throw new Error(proc.spawnError ?? (proc.stderr.trim() || "File tool failed"));
@@ -336,7 +355,7 @@ export class ToolRuntime extends FileTools {
         }
         case "bash":
         case "bash_outside_sandbox": {
-          const r = call.name === "bash" ? await this.bash(call.arguments, this.opts.sandbox) : await this.escape(call);
+          const r = call.name === "bash" ? await this.bash(call.arguments, this.sandbox) : await this.escape(call);
           output = r.text;
           isError = r.isError;
           extra = r.meta;
@@ -389,7 +408,7 @@ export class ToolRuntime extends FileTools {
    * are logged before anything runs; the sandbox spec itself never changes.
    */
   private async escape(call: ToolCall): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
-    if (this.opts.sandbox.mode === "none") throw new Error("the sandbox is already off; use bash");
+    if (this.sandbox.mode === "none") throw new Error("the sandbox is off right now; use bash");
     const command = this.str(call.arguments, "command", true)!;
     if (!command.trim()) throw new Error("command is empty");
     const reason = this.str(call.arguments, "reason", false)?.trim();
@@ -405,7 +424,7 @@ export class ToolRuntime extends FileTools {
         ? "denied: this run is unattended and was not started with --approve-unsandboxed, so no one can approve. The sandbox stays on."
         : "denied by the person. The sandbox stays on; work inside it or explain what you need and why.");
     }
-    return this.bash(call.arguments, { ...this.opts.sandbox, mode: "none" });
+    return this.bash(call.arguments, { ...this.sandbox, mode: "none" });
   }
 
   private async bash(args: Record<string, unknown>, sandbox: SandboxSpec): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
