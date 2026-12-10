@@ -33,14 +33,20 @@ test("an arm with no pass or fail runs has no pass rate", () => {
   expect(outcomeCounts([{ outcome: "limit" }, { outcome: "aborted" }]).pass_rate).toBeNull();
 });
 
-test("--max-cost defaults to 30 and must be a positive number", () => {
-  expect(parseEvalArgs([]).maxCost).toBe(30);
+test("--max-cost defaults to 3 and must be a positive number", () => {
+  expect(parseEvalArgs([]).maxCost).toBe(3);
   expect(parseEvalArgs(["--max-cost", "12.5"]).maxCost).toBe(12.5);
   for (const bad of ["0", "-1", "abc", "Infinity"]) {
     expect(() => parseEvalArgs([`--max-cost=${bad}`])).toThrow(/--max-cost must be a positive number/);
   }
 });
 
-test("provider and model defaults are unchanged", () => {
-  expect(parseEvalArgs([])).toEqual({ provider: "chatgpt-sub", model: "gpt-6.2-sol", maxCost: 30, resume: undefined });
+test("defaults are the budget-safe pilot: one incidents trial per arm on chatgpt-sub", () => {
+  expect(parseEvalArgs([])).toEqual({ provider: "chatgpt-sub", model: "gpt-6.2-sol", maxCost: 3, trials: 1, tasks: ["incidents"], resume: undefined });
+});
+
+test("--trials and --tasks are validated", () => {
+  expect(parseEvalArgs(["--trials", "3", "--tasks", "incidents,migration"])).toMatchObject({ trials: 3, tasks: ["incidents", "migration"] });
+  for (const bad of ["0", "1.5", "11", "x"]) expect(() => parseEvalArgs([`--trials=${bad}`])).toThrow(/--trials must be/);
+  expect(() => parseEvalArgs(["--tasks", "incidents,other"])).toThrow(/--tasks must be/);
 });
