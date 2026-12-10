@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, extname, join, resolve } from "node:path";
 import type { ExecutionLog } from "./log.ts";
 import { canonical } from "./paths.ts";
+import { cutCommand } from "./cut.ts";
 import { killGroup, runProcess } from "./proc.ts";
 import { checkPath, scratchDir, wrapBash, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolCall, ToolDefinition, ToolResult } from "./types.ts";
@@ -31,6 +32,12 @@ export interface ToolRuntimeOptions {
    * there to say yes, so every request is denied.
    */
   approveEscape?: (request: EscapeRequest) => Promise<EscapeDecision>;
+  /**
+   * False removes bash, search and bash_outside_sandbox, leaving read and edit (plus a
+   * cut tool when cutting is on). Used to make the model read evidence it could
+   * otherwise filter with a shell. Default true.
+   */
+  shell?: boolean;
 }
 
 export interface EscapeRequest { command: string; reason: string; cwd: string }
@@ -55,6 +62,20 @@ const ESCAPE_TOOL: ToolDefinition = {
       timeout_ms: { type: "integer", description: "Timeout in ms. Default as for bash, max 1800000." },
     },
     required: ["command", "reason"],
+  },
+};
+
+const CUT_TOOL: ToolDefinition = {
+  name: "cut",
+  description:
+    "Shorten blocks of your own context. {\"list\": true} lists completed tool blocks with their size, log sequence and estimated tokens after each block. " +
+    "{\"blocks\": [\"r12\", \"c12\"]} replaces those blocks: rN is a tool result, cN the long arguments of a call. A cut block becomes a one-line pointer; its full output stays in the execution log, which you can read back with the read tool.",
+  input_schema: {
+    type: "object",
+    properties: {
+      list: { type: "boolean", description: "List the blocks instead of cutting." },
+      blocks: { type: "array", items: { type: "string" }, description: "Block IDs to cut, e.g. [\"r12\", \"c12\"]." },
+    },
   },
 };
 
@@ -126,6 +147,10 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
       },
     },
   ];
+  if (opts.shell === false) {
+    const fileTools = tools.filter(t => t.name === "read" || t.name === "edit");
+    return opts.cutEnabled === false ? fileTools : [...fileTools, CUT_TOOL];
+  }
   return opts.sandbox.mode === "none" ? tools : [...tools, ESCAPE_TOOL];
 }
 
@@ -336,7 +361,16 @@ export class ToolRuntime extends FileTools {
     let extra: Record<string, unknown> = {};
 
     try {
+      if (!this.definitions.some(d => d.name === call.name)) {
+        throw new Error(`Unknown tool "${call.name}". Tools: ${this.definitions.map(d => d.name).join(", ")}.`);
+      }
       switch (call.name) {
+        case "cut": {
+          const list = call.arguments.list === true;
+          const ids = Array.isArray(call.arguments.blocks) ? call.arguments.blocks.map(String) : [];
+          output = cutCommand(list ? ["--list"] : ids, this.env);
+          break;
+        }
         case "read":
         case "edit":
         case "search": {

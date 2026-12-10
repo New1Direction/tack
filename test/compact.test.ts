@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { compactTranscript, splitForCompaction } from "../src/compact.ts";
+import { keepRecentTokens } from "../src/compact.ts";
 import { tmpWorkspace } from "./helpers.ts";
 
 const PIN = "=== PINNED TASK ===\nDo the task.\n=== END PINNED TASK ===\n\n";
@@ -63,4 +64,9 @@ test("compaction is abandoned if the transcript changed while the summary was wr
   });
   expect(result).toBeNull();
   expect(readFileSync(path, "utf8")).toContain("new note");
+});
+
+test("at a low threshold, summarizing keeps a quarter so it does not fire again at once", () => {
+  expect(keepRecentTokens(40_000)).toBe(10_000);
+  expect(keepRecentTokens(200_000)).toBe(20_000);
 });

@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { detectSandboxKind, probeSandbox, wrapCommand, type SandboxMode, type SandboxSpec } from "../src/sandbox.ts";
 import { ToolRuntime, type EscapeRequest, type ToolRuntimeOptions } from "../src/tools.ts";
+import { Transcript } from "../src/transcript.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { PNG_1X1, tmpWorkspace } from "./helpers.ts";
 
@@ -372,4 +373,51 @@ test("a run started without a sandbox cannot switch one on", () => {
   const { rt } = setup("none");
   expect(rt.sandboxOn).toBe(false);
   expect(() => rt.setSandbox(true)).toThrow(/started without a sandbox/);
+});
+
+test("--no-shell leaves read, edit and cut; bash and search are refused", async () => {
+  // Arrange
+  const ws = tmpWorkspace();
+  const make = (cutEnabled: boolean) => {
+    const log = new ExecutionLog(join(ws, ".harness", "runs", cutEnabled ? "r1" : "r2", "log"));
+    const spec: SandboxSpec = { mode: "none", kind: null, workspace: ws, logDir: log.dir, network: true };
+    return new ToolRuntime({ workspace: ws, log, sandbox: spec, bashTimeoutMs: 10_000, maxResultChars: 2000, maxCaptureBytes: 1 << 20, shell: false, cutEnabled });
+  };
+
+  // Act
+  const rt = make(true);
+  const bash = await rt.execute({ id: "b", name: "bash", arguments: { command: "echo hi" } });
+  const search = await rt.execute({ id: "s", name: "search", arguments: { pattern: "x" } });
+
+  // Assert
+  expect(rt.definitions.map(d => d.name)).toEqual(["read", "edit", "cut"]);
+  expect(make(false).definitions.map(d => d.name)).toEqual(["read", "edit"]);
+  expect(bash.is_error).toBe(true);
+  expect(bash.content).toContain('Unknown tool "bash"');
+  expect(search.content).toContain('Unknown tool "search"');
+});
+
+test("the cut tool lists and cuts blocks of the run's transcript", async () => {
+  // Arrange: a run directory with a transcript holding one large result.
+  const ws = tmpWorkspace();
+  const run = join(ws, ".harness", "runs", "r1");
+  const log = new ExecutionLog(join(run, "log"));
+  const spec: SandboxSpec = { mode: "none", kind: null, workspace: ws, logDir: log.dir, network: true };
+  const rt = new ToolRuntime({ workspace: ws, log, sandbox: spec, bashTimeoutMs: 10_000, maxResultChars: 50_000, maxCaptureBytes: 1 << 20, shell: false });
+  writeFileSync(join(ws, "big.txt"), Array.from({ length: 300 }, (_, i) => `line ${i} ${"x".repeat(30)}`).join("\n") + "\n");
+  const read = await rt.execute({ id: "t1", name: "read", arguments: { path: "big.txt" } });
+  const transcript = new Transcript(join(run, "transcript.md"), "the task", ws);
+  transcript.appendAssistant("", [{ id: "t1", name: "read", arguments: { path: "big.txt" } }]);
+  transcript.appendResults([read], "meter");
+  const before = readFileSync(transcript.path, "utf8").length;
+
+  // Act
+  const listed = await rt.execute({ id: "l", name: "cut", arguments: { list: true } });
+  const cut = await rt.execute({ id: "c", name: "cut", arguments: { blocks: [`r${read.log_seq}`] } });
+
+  // Assert
+  expect(listed.content).toContain(`r${read.log_seq}`);
+  expect(cut.content).toBe("cut 1 block(s)\n");
+  expect(readFileSync(transcript.path, "utf8").length).toBeLessThan(before - 8000);
+  expect(readFileSync(transcript.path, "utf8")).toContain(`log seq=${read.log_seq}`);
 });

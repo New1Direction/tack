@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { postmortemFixture } from "./postmortem.ts";
 
-export type Task = "incidents" | "migration";
+export type Task = "incidents" | "migration" | "postmortem";
 export interface Evidence {
   files: Map<string, string>;
   requests: string[];
@@ -13,7 +14,7 @@ export interface Evidence {
  * 65k tokens (about 0.48 tokens per byte, measured): context then grows from the
  * model's own reads and peaks around 80-100k, instead of starting there.
  */
-const SHARDS: Record<Task, number> = { incidents: 12, migration: 24 };
+const SHARDS: Record<Exclude<Task, "postmortem">, number> = { incidents: 12, migration: 24 };
 const ROWS_PER_SHARD = 90;
 /** Incident batches, one stage each. */
 export const INCIDENT_BATCHES = 16;
@@ -21,6 +22,7 @@ export const INCIDENT_BATCHES = 16;
 // Same trial seed and bytes in every arm. Evidence is staged as files; the model
 // decides what to read, so context grows from its own work.
 export function fixture(task: Task, seed: number): Evidence {
+  if (task === "postmortem") return postmortemFixture(seed);
   const files = new Map<string, string>(), ids: string[] = [];
   const incidents = Array.from({ length: INCIDENT_BATCHES }, () => new Map<string, { attempt: number; error: string }>());
   type Change = { route: string; revision: number; region: string; enabled: boolean; trace: string };
