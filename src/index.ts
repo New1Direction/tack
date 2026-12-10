@@ -2,6 +2,9 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { CommandProgress } from "./anim/command.ts";
+import { type AnimEvent } from "./anim/state.ts";
+import { demo } from "./anim/demo.ts";
 import { TerminalChat } from "./terminal.ts";
 import { parseArgs } from "node:util";
 import { ExecutionLog } from "./log.ts";
@@ -29,6 +32,7 @@ const USAGE = `Tack
 
   tack [options]                 Open a terminal chat
   tack [options] "<task>"
+  tack --demo [tack|fire|status]  Preview animations (q or Esc exits)
   tack login chatgpt [--port 1455] [--no-browser]
   tack logout chatgpt
   tack verify <path/to/execution.log.jsonl>
@@ -78,6 +82,7 @@ async function main(): Promise<number> {
   const { values, positionals } = parseArgs({
     args: Bun.argv.slice(2),
     options: {
+      demo: { type: "boolean" },
       provider: { type: "string" },
       model: { type: "string" },
       effort: { type: "string" },
@@ -104,6 +109,10 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  if (values.demo) {
+    if (positionals.length > 1) throw new Error("Use tack --demo [tack|fire|status]");
+    return demo(positionals[0]);
+  }
   const [cmd, arg] = positionals;
   if (positionals.length === 2 && cmd === "login" && arg === "chatgpt") {
     const c = await loginChatGPT({ port: values.port ? Number(values.port) : undefined, openBrowser: !values["no-browser"], log: err });
@@ -204,12 +213,16 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     maxResultChars,
     maxCaptureBytes: 8 * 1024 * 1024,
   });
+  let progress: CommandProgress | undefined;
   const provider = createProvider(providerName, model, {
     maxTokens,
     onRetry: (info) => {
       log.append({ event: "api_retry", ...info });
       if (chat) chat.activity(`Retrying in ${fmtDur(info.waitMs)} · ${info.reason}`);
-      else err(`[harness] API retry ${info.attempt} in ${info.waitMs}ms: ${info.reason}`);
+      else {
+        const message = `[harness] API retry ${info.attempt} in ${info.waitMs}ms: ${info.reason}`;
+        if (progress) progress.message(message); else err(message);
+      }
     },
   });
   const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat);
@@ -241,11 +254,14 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
   }
 
   const started = performance.now();
+  progress = chat ? undefined : new CommandProgress(task, started);
+  const emit = (event: AnimEvent) => chat ? chat.event(event) : progress?.event(event);
   const total: Usage = emptyUsage();
   let cost = 0;
   let stopping = false;
 
   const finish = (reason: string, extra: Record<string, unknown> = {}) => {
+    progress?.close();
     const killed = runtime.cleanup();
     const intact = log.verifyNow();
     log.append({
@@ -262,18 +278,20 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     if (log.tamperCount > 0) err(`[harness] warning: the execution log was modified ${log.tamperCount} time(s) during the run and restored`);
   };
 
+  let finished = false;
   const onSignal = (sig: string) => {
     if (stopping) process.exit(130);
     stopping = true;
     chat?.close();
     err(`[harness] ${sig}: stopping`);
-    finish("interrupted", { signal: sig });
+    if (!finished) finish("interrupted", { signal: sig });
     process.exit(130);
   };
   process.on("SIGINT", () => onSignal("SIGINT"));
   process.on("SIGTERM", () => onSignal("SIGTERM"));
 
   const stop = (reason: string, message: string): number => {
+    emit({type:"Failed",msg:message});
     chat?.close();
     finish(reason);
     err(`[harness] stopped: ${message}`);
@@ -298,9 +316,12 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
 
     let resp;
     try {
-      resp = await provider.call(systemPrompt, messages, runtime.definitions, effort);
+      emit({type:"Thinking"});
+      resp = await provider.call(systemPrompt, messages, runtime.definitions, effort,
+        tokens_delta => emit({type:"Streaming",tokens_delta}));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      emit({type:"Failed",msg});
       chat?.close();
       finish("provider_error", { error: msg, turn });
       err(`[harness] provider error: ${msg}`);
@@ -336,10 +357,12 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     transcript.appendAssistant(resp.text, calls, resp.stopReason === "end" ? resp.providerOutput : undefined);
 
     if (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0) {
+      emit({type:"Done"});
       if (chat) {
         chat.reply(resp.text.trim());
         chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
       } else {
+        progress?.close();
         err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? costLabel : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
         process.stdout.write(`${resp.text.trim()}\n`);
       }
@@ -354,6 +377,8 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
         }
       }
       finish("completed", { turn });
+      finished = true;
+      await progress?.landing();
       return 0;
     }
     if (calls.length === 0 && resp.toolCalls.length === 0) {
@@ -363,9 +388,13 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
     const results = [];
     if (chat && calls.length && resp.text.trim()) chat.reply(resp.text.trim());
     for (const c of calls) {
+      const target = c.arguments.command ?? c.arguments.pattern ?? c.arguments.path ?? "";
+      emit({type:"ToolStart",name:c.name,args_short:String(target).slice(0,140)});
       if (chat) chat.toolCall(c);
-      else err(`[turn ${turn}] ${c.name} ${JSON.stringify(c.arguments).slice(0, 160)}`);
+      else progress!.message(`[turn ${turn}] ${c.name} ${JSON.stringify(c.arguments).slice(0, 160)}`);
       const result = await runtime.execute(c);
+      const ok = !result.is_error && (result.name !== "bash" || result.content.startsWith("exit_code: 0\n") || result.content === "exit_code: 0");
+      emit({type:"ToolEnd",ok});
       results.push(result);
       chat?.toolResult(result);
     }
@@ -384,7 +413,7 @@ async function run(values: Values, task: string, chat?: TerminalChat): Promise<n
       ` | cost ${costStr} | elapsed ${fmtDur(now)} of ${fmtDur(maxTimeMs)}`;
     transcript.appendResults(results, meter, notes);
     if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
-    else err(`[meter] ${meter}`);
+    else progress!.message(`[meter] ${meter}`);
 
     if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
   }

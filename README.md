@@ -28,6 +28,22 @@ tack --provider chatgpt-sub
 
 Try **“Run the tests and tell me what they cover.”** Ask a follow-up at the next prompt. Press **Ctrl+O** to inspect tool output or type `/exit` to leave.
 
+## Loading animations
+
+`tack --demo` previews the spinning pin, tool activity, failure colors, and landing. Run `tack --demo fire` for token fire or `tack --demo status` to preview the compact line. Press **q** or **Esc** to exit. The demo runs locally without credentials.
+
+![Tack demo showing the cyan pixel pin spinning, turning red on failure, and landing with sparks](docs/assets/loading.gif)
+
+The pin greets you on first launch. During chat, the status line counts tool calls and seconds and shows estimated tokens per second while a provider streams. Replies taking over 30 seconds get a landing animation beneath them.
+
+Set `TACK_ANIM=minimal` for the status line or `TACK_ANIM=off` for static status. The default is `full`. To select a working scene or request reduced motion, create `~/.config/tack/config.json` (or `$XDG_CONFIG_HOME/tack/config.json`).
+
+```json
+{"anim": {"mode": "full", "scene": "fire", "reducedMotion": false}}
+```
+
+Omit `scene` for the default chat layout. `TACK_ANIM` overrides `anim.mode`. Scenes need a color terminal of at least 60 columns by 20 rows. `NO_COLOR` and redirected output use plain status.
+
 ## Models and effort
 
 | To use | Set up | Start a chat |

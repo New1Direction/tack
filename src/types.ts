@@ -72,7 +72,7 @@ export interface ModelResponse {
 export interface Provider {
   readonly name: ProviderName;
   readonly model: string;
-  call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string): Promise<ModelResponse>;
+  call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, onTokens?: (delta: number) => void): Promise<ModelResponse>;
 }
 
 export function emptyUsage(): Usage {
