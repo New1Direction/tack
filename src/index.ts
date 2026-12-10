@@ -21,18 +21,24 @@ import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pric
 import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, defaultModel, PROVIDERS } from "./providers/index.ts";
 import { CATALOG, catalogRates } from "./providers/catalog.ts";
+import { runNote } from "./run-note.ts";
+import { formatRuns, listRuns, openSession, parentRecord, verifyChain, type Session } from "./session.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
 import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
 
-export function buildSystemPrompt(logPath: string, transcriptPath: string, tools: ToolDefinition[], interactive = false, cutEnabled = true, shell = true): string {
+/**
+ * The system prompt. It holds nothing specific to one run, so a resumed or branched run shares its parent's
+ * cached prefix; each run's file paths are in its opening run note instead (see runNote).
+ */
+export function buildSystemPrompt(tools: ToolDefinition[], interactive = false, cutEnabled = true, shell = true): string {
   const toolsList = tools.map((t) => t.name).join(", ");
   return `You are a coding agent in a minimal runtime. A loop sends you this context, executes your tool calls, and appends their results. You choose the approach.
 Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enforces permissions and resource limits.
-The execution log at ${logPath} is read-only and records every tool call and its full result. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
-Your context is kept at ${transcriptPath}. It is read-only to you; Tack writes it. The task block at the top is pinned. The execution log remains independent of context changes. To view an image, write ${IMAGE_PART_SYNTAX} in your reply.
+The execution log is read-only and records every tool call and its full result; the latest run note in your context gives its path${shell ? ' (in commands, "$TACK_LOG")' : ""}. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
+Your context is kept in the transcript file that note names. It is read-only to you; Tack writes it. The task block at the top is pinned. The execution log remains independent of context changes. To view an image, write ${IMAGE_PART_SYNTAX} in your reply.
 ${!cutEnabled ? '' : shell
     ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Recover originals with jq from "$TACK_LOG".'
     : 'For room or focus, use the cut tool: {"list": true} shows blocks (chars, estimated suffix tokens), {"blocks": ["r8", "c12"]} cuts them. Batch recent large results. Deep cuts rebuild any cached suffix. Recover originals by reading the execution log.'}
@@ -51,6 +57,9 @@ const USAGE = `Tack
   tack logout chatgpt
   tack verify [--chain-only] <path/to/execution.log.jsonl>
   tack providers [name]          List providers, or one provider's models and prices
+  tack runs                      List runs in the workspace, with parents, outcome and cost
+  tack --resume <run> [message]  Continue a past run in a new run (run: last, an ID, or the end of one)
+  tack --branch <run> --at <id> [message]  New run from a past run, up to the turn of block c<id>/r<id>
   tack cut [--transcript FILE] --list | ID...
 
 Options
@@ -163,6 +172,9 @@ async function main(): Promise<number> {
       "no-network": { type: "boolean" },
       price: { type: "string" },
       "base-url": { type: "string" },
+      resume: { type: "string" },
+      branch: { type: "string" },
+      at: { type: "string" },
       port: { type: "string" },
       "no-browser": { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -190,6 +202,10 @@ async function main(): Promise<number> {
     err(logoutChatGPT() ? "Signed out." : "Was not signed in.");
     return 0;
   }
+  if (cmd === "runs" && positionals.length === 1) {
+    process.stdout.write(formatRuns(listRuns(canonical(resolve((values.workspace as string | undefined) ?? ".")))));
+    return 0;
+  }
   if (cmd === "providers" && positionals.length <= 2) {
     process.stdout.write(providersListing(arg));
     return 0;
@@ -197,11 +213,23 @@ async function main(): Promise<number> {
   if (positionals.length <= 2 && cmd === "verify") {
     // Never start a run from a verify with a missing or empty path.
     if (!arg) { err("Usage: tack verify [--chain-only] <path/to/execution.log.jsonl>"); return 2; }
-    const r = ExecutionLog.verifyFile(arg, { chainOnly: values["chain-only"] });
-    if (r.ok) process.stdout.write(`OK: ${r.entries} entries, ${values["chain-only"] ? "hash chain intact (receipt unchecked)" : "completion receipt verified"}\n`);
-    else process.stdout.write(`FAIL after ${r.entries} good entries: ${r.error}\n`);
-    return r.ok ? 0 : 1;
+    const links = verifyChain(arg, { chainOnly: values["chain-only"] });
+    const what = values["chain-only"] ? "hash chain intact (receipt unchecked)" : "completion receipt verified";
+    links.forEach((r, i) => {
+      const label = i === 0 ? "" : `parent ${r.runId}: `;
+      if (r.ok) process.stdout.write(`${label}OK: ${r.entries} entries, ${what}\n`);
+      else process.stdout.write(`${label}FAIL after ${r.entries} good entries: ${r.error}\n`);
+    });
+    return links.every((r) => r.ok) ? 0 : 1;
   }
+
+  if (values.resume !== undefined && values.branch !== undefined) throw new Error("Use --resume or --branch, not both");
+  if (values.at !== undefined && values.branch === undefined) throw new Error("--at goes with --branch");
+  if (values.branch !== undefined && values.at === undefined) throw new Error("--branch needs --at <block ID>, for example --at c12");
+  const parentRef = (values.resume ?? values.branch) as string | undefined;
+  const session = parentRef === undefined ? undefined
+    : openSession(canonical(resolve((values.workspace as string | undefined) ?? ".")), parentRef, values.at as string | undefined);
+  if (session) err(`[tack] continuing run ${session.parent.runId}${session.at === null ? "" : ` up to the turn of r${session.at}`}`);
 
   if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
     const name = (values.provider ?? "claude-api") as ProviderName;
@@ -210,7 +238,7 @@ async function main(): Promise<number> {
     try {
       const task = await readChatMessage(chat, () =>
         "Start a task first; the sandbox applies once a run starts. To start without it, run tack with --sandbox none --network.");
-      return task === null ? 0 : await run(values, task, chat);
+      return task === null ? 0 : await run(values, task, chat, undefined, session);
     } finally {
       chat.close();
     }
@@ -224,7 +252,7 @@ async function main(): Promise<number> {
     process.stderr.write(USAGE);
     return 1;
   }
-  return run(values, task);
+  return run(values, task, undefined, undefined, session);
 }
 
 type Values = Record<string, string | boolean | undefined>;
@@ -245,8 +273,12 @@ async function readChatMessage(chat: Chat, onSandbox: (command: SandboxCommand) 
     }
   }
 }
+/**
+ * Runs one task. With a session, `task` is the new message: the run keeps the parent's pinned task,
+ * starts from a copy of its transcript and records the parent in run_start.
+ */
 export async function run(values: Values, task: string, chat?: Chat,
-  prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>): Promise<number> {
+  prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>, session?: Session): Promise<number> {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
   if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
   const model = (values.model as string | undefined) ?? defaultModel(providerName);
@@ -289,7 +321,10 @@ export async function run(values: Values, task: string, chat?: Chat,
   const spec: SandboxSpec = { mode: requested, kind: detectSandboxKind(), workspace, logDir: log.dir, network: !!values.network };
   const problem = probeSandbox(spec);
   if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
-  const transcript = new Transcript(join(runDir, "transcript.md"), task, workspace, spec);
+  const transcript = new Transcript(join(runDir, "transcript.md"), session ? session.parent.task : task, workspace, spec);
+  if (session) transcript.seed(session.body);
+  transcript.appendNotes([runNote(runId, log.path, transcript.path)]);
+  if (session) transcript.appendUser(task);
   const warnings: string[] = [];
   if (values["no-cut"] && values["cut-nudge"]) throw new Error("--cut-nudge requires cut to be enabled");
   const compactAt = values["compact-at"] === undefined ? undefined : Math.floor(num(values["compact-at"] as string, "compact-at", 0));
@@ -334,7 +369,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   });
   const project = values["no-project-instructions"] ? { text: "", files: [], skipped: [] } : loadProjectInstructions(workspace, spec);
   for (const s of project.skipped) warnings.push(`${s.path} not read: ${s.reason}`);
-  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project);
+  const systemPrompt = buildSystemPrompt(runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project);
   const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
@@ -345,7 +380,8 @@ export async function run(values: Values, task: string, chat?: Chat,
     model,
     effort,
     workspace,
-    task,
+    task: session ? session.parent.task : task,
+    ...(session ? { message: task, parent: parentRecord(session) } : {}),
     sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network,
       escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny", shell },
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },

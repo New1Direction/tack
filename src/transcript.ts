@@ -122,6 +122,16 @@ export class Transcript {
     return n;
   }
 
+  /**
+   * Starts a resumed or branched run from a parent's transcript body (everything after its pinned task).
+   * Only valid before anything else is appended.
+   */
+  seed(body: string): void {
+    if (this.bytes() !== Buffer.byteLength(this.pinnedBlock())) throw new Error("seed must come before any other block");
+    const trimmed = body.replace(/\s+$/, "");
+    if (trimmed) this.append(`${trimmed}\n\n`);
+  }
+
   appendUser(text: string): void {
     this.append(`${headerLine("USER")}\n${escapeBody(text)}\n\n`);
   }

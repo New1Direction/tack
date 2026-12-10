@@ -22,7 +22,7 @@ test("keeps whole recent rounds within the budget and summarizes everything befo
   const split = splitForCompaction(text, 400);
 
   // Assert
-  expect(split).toEqual({ pinned: PIN, head: old, tail: recent });
+  expect(split).toEqual({ pinned: PIN, head: old, tail: recent, note: "" });
 });
 
 test("never splits a call from its result: the tail always starts at a turn", () => {
@@ -30,6 +30,21 @@ test("never splits a call from its result: the tail always starts at a turn", ()
   const split = splitForCompaction(text, 50)!;
   expect(split.tail).toBe(round("c", "z".repeat(300)));
   expect(split.tail.startsWith("=== TOOL_CALL")).toBe(true);
+});
+
+test("a run note is never a round by itself, and the latest one survives compaction word for word", async () => {
+  const note = (id: string) => `=== METER ===\nnote: run ${id}: execution log /r/${id}/log/execution.log.jsonl; transcript /r/${id}/transcript.md\n\n`;
+  // Only a note and one round: nothing to summarize.
+  expect(splitForCompaction(PIN + note("one") + round("a", "x".repeat(1000)), 10)).toBeNull();
+
+  // A resumed run: the parent's note and rounds, then this run's note and rounds.
+  const path = join(tmpWorkspace(), "transcript.md");
+  writeFileSync(path, PIN + note("parent") + round("a", "x".repeat(500)) + note("child") + round("b", "y".repeat(500)) + round("c", "z"));
+  await compactTranscript(path, 60, async () => "SUMMARY");
+  const after = readFileSync(path, "utf8");
+  expect(after).toContain(note("child"));
+  expect(after).not.toContain("run parent:");
+  expect(after.indexOf("SUMMARY")).toBeLessThan(after.indexOf("run child:"));
 });
 
 test("nothing to compact with a single round", () => {

@@ -86,6 +86,23 @@ The model cannot write the transcript itself, so it cannot skip this rule. File 
 
 Why the rule: a deep cut invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25, while removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Replaying 30 days of real sessions, the best cut rules saved about 3–13% of the input bill ([FINDINGS.md](FINDINGS.md)).
 
+## Resume or branch a run
+
+`tack runs` lists the runs in a workspace with their parent, how each ended, turns, cost and task.
+
+```sh
+tack --resume last "Now add a test for it."
+tack --branch 6834b259 --at c12 "Try the other approach instead."
+```
+
+- `--resume <run>` continues a run in a **new** run. Its transcript starts as a copy of the old one, then your message.
+- `--branch <run> --at <id>` does the same but copies only up to the end of the turn that ran block `c<id>` (or `r<id>`), so a tool call is never left without its result.
+- `<run>` is `last`, a run ID, its start or end (such as the last 8 characters), or the run's folder.
+- The old run's folder and sealed log are never changed. Tack refuses to continue a run whose log does not verify.
+- The new run's `run_start` records the parent's run ID, the hash of the parent log's last entry and the branch point. `tack verify` on the new log checks every run in the chain, and fails if a parent's log changed after the child started from it.
+- With no message, `--resume` and `--branch` open a chat that continues the run.
+- The system prompt holds nothing specific to one run (each run's file paths are in a note at the start of its part of the context), so a resumed run reuses the parent's prompt cache. In a live check on Claude Sonnet 5.5, a resumed run's first request read the parent's whole 2,971-token prompt from the cache.
+
 ## Run in CI
 
 `--json` prints exactly one line on stdout when the run ends: `reason`, `exit_code`, `result` (the final answer), `turns`, `cost_usd`, `log_intact`, and the transcript and log paths. Everything else goes to stderr. Exit codes: 0 completed, 1 failed, 2 stopped by a limit, 130 interrupted.

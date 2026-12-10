@@ -12,12 +12,13 @@ const httpTest = test.skipIf(!hasLoopback);
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
 
+/** This run's paths, from the run note at the start of its context. */
 function runPaths(body: Record<string, any>): { log: string; transcript: string } {
-  const sys = body.system?.[0]?.text ?? body.input?.[0]?.content?.[0]?.text ?? "";
-  const log = /execution log at (\S+) is read-only/.exec(sys)?.[1];
-  const transcript = /context is kept at (\S+transcript\.md)/.exec(sys)?.[1];
-  if (!log || !transcript) throw new Error("paths not found in system prompt");
-  return { log, transcript };
+  const all = JSON.stringify(body.messages ?? body.input ?? []);
+  const notes = [...all.matchAll(/run \S+: execution log (\S+execution\.log\.jsonl); transcript (\S+transcript\.md)/g)];
+  const last = notes.at(-1);
+  if (!last) throw new Error("run note not found in the request");
+  return { log: last[1]!, transcript: last[2]! };
 }
 
 function textOf(msg: Record<string, any>): string {
@@ -63,7 +64,7 @@ httpTest("claude-api: full loop with log protection, a read-only transcript, ima
         // Only Tack writes the transcript: both bash writes fail and nothing needs repairing.
         const t = textOf(last);
         if (hasSandbox && (t.match(/Operation not permitted|Read-only file system|Permission denied/gi) ?? []).length < 2) throw new Error("turn 4: transcript writes were not blocked");
-        if (textOf(msgs[0]!) !== TASK) throw new Error(`turn 4: pinned task changed: ${textOf(msgs[0]!)}`);
+        if (!textOf(msgs[0]!).startsWith(TASK)) throw new Error(`turn 4: pinned task changed: ${textOf(msgs[0]!)}`);
         if (hasSandbox && t.includes("pinned task was edited")) throw new Error("turn 4: transcript was edited");
         return { stop_reason: "tool_use", content: [{ type: "text", text: 'look: <image path="dot.png" />' }, { type: "tool_use", id: "t5", name: "bash", input: { command: "true" } }] };
       }
