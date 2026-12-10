@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { cutCommand } from "../src/cut.ts";
+import { applyCuts, cutCommand, cutQueuePath, queuedCuts } from "../src/cut.ts";
 import { ExecutionLog } from "../src/log.ts";
 import { ToolRuntime } from "../src/tools.ts";
 import { Transcript } from "../src/transcript.ts";
@@ -49,13 +49,17 @@ test("list estimates the suffix, batch cuts keep pairs and JSON, and bad IDs can
 
 for (const mode of ["none", "workspace"] as const) {
   test.skipIf(mode === "workspace" && !hasSandbox)(`model bash can list and cut completed blocks by absolute path with empty PATH (${mode})`, async () => {
-    const { t, runtime, log } = fixture(mode);
+    const { t, runtime, log, path } = fixture(mode);
     const edit = { id: "a", name: "edit", arguments: { path: "a.txt", new_text: "x".repeat(2048) } };
     t.appendAssistant("", [edit]);
     t.appendResults([await runtime.execute(edit)], "used");
     const bash = (command: string) => runtime.execute({ id: "shell", name: "bash", arguments: { command } });
     expect((await bash('PATH= "$TACK_BIN" cut --list')).content).toContain("c1\tedit");
-    expect((await bash('PATH= "$TACK_BIN" cut c1 r1')).content).toContain("cut 2 block(s)");
+    // Inside a run the command only records the request, from inside the sandbox; the harness applies it.
+    expect((await bash('PATH= "$TACK_BIN" cut c1 r1')).content).toContain("requested 2 cut(s)");
+    const queue = cutQueuePath(log.dir);
+    expect(queuedCuts(queue, path).map(c => c.id).sort()).toEqual(["c1", "r1"]);
+    expect(applyCuts(path, ["c1", "r1"]).sort()).toEqual(["c1", "r1"]);
     expect((await bash('PATH= "$TACK_BIN" cut bogus')).content).toContain("exit_code: 1");
     expect(t.load().repairs).toEqual([]);
     expect(JSON.parse(readFileSync(log.path, "utf8").split("\n")[0]!).arguments.new_text).toBe(edit.arguments.new_text);

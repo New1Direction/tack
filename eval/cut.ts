@@ -68,6 +68,8 @@ async function worker(ws: string, task: Task, trial: number, arm: Arm, provider:
   const cutTurns: number[] = [];
   const silent = () => {};
   const code = await run({ workspace: ws, provider, model, "no-cut": arm === "off" || arm === "summary", "cut-nudge": arm === "nudge",
+    // The arms measure cutting itself, so cuts apply at once on every provider.
+    "cut-timing": "immediate",
     "compact-at": arm === "summary" ? String(PRESSURE_TOKENS) : undefined,
     "no-shell": NO_SHELL_TASKS.includes(task),
     "max-time": "90", "max-turns": "180", "max-cost": String(maxCost) }, f.requests[0]!, {
@@ -214,7 +216,7 @@ async function main() {
   console.log(JSON.stringify({ protocol: EVAL_PROTOCOL, provider, model, max_cost: maxCost, root, tasks, trials, arms, runs: tasks.length * trials * arms.length }));
   const probe = join(root, "probe"), logDir = join(probe, "log");
   mkdirSync(logDir, { recursive: true });
-  const problem = probeSandbox({ workspace: root, mode: "workspace", kind: detectSandboxKind(), network: false, logDir }, probe);
+  const problem = probeSandbox({ workspace: root, mode: "workspace", kind: detectSandboxKind(), network: false, logDir });
   if (problem) throw Error("No runs started: " + problem);
   const rows: Row[] = [];
   for (let trial = 1; trial <= trials; trial++) for (const [j, task] of tasks.entries()) {

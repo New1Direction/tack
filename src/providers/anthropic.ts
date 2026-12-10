@@ -1,4 +1,5 @@
 import type { Message, ModelResponse, Provider, ToolCall, ToolDefinition } from "../types.ts";
+import type { CacheTtl } from "../cache-policy.ts";
 import { fetchWithRetry, type RetryOptions } from "./http.ts";
 
 type Block = Record<string, unknown>;
@@ -47,6 +48,8 @@ export class AnthropicProvider implements Provider {
     private readonly maxTokens: number,
     private readonly retry: Pick<RetryOptions, "onRetry">,
     private readonly baseUrl = process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com",
+    /** "1h" asks for the 1-hour cache (2x write price); the default is 5 minutes. */
+    private readonly cacheTtl: CacheTtl = "5m",
   ) {}
 
   async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string): Promise<ModelResponse> {
@@ -54,13 +57,15 @@ export class AnthropicProvider implements Provider {
     // Cache breakpoints: system (covers tools + system) and the newest block.
     const lastMsg = apiMessages[apiMessages.length - 1];
     const lastBlock = lastMsg?.content[lastMsg.content.length - 1];
-    if (lastBlock) lastBlock.cache_control = { type: "ephemeral" };
+    // https://platform.claude.com/docs/en/build-with-claude/prompt-caching: {"type": "ephemeral", "ttl": "1h"}
+    const cacheControl = this.cacheTtl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
+    if (lastBlock) lastBlock.cache_control = cacheControl;
 
     const body = JSON.stringify({
       model: this.model,
       output_config: effort === undefined ? undefined : { effort },
       max_tokens: this.maxTokens,
-      system: [{ type: "text", text: systemPrompt, cache_control: { type: "ephemeral" } }],
+      system: [{ type: "text", text: systemPrompt, cache_control: cacheControl }],
       tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.input_schema })),
       messages: apiMessages,
     });

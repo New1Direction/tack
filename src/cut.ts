@@ -1,4 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { requestsDir } from "./sandbox.ts";
+import type { PendingCut } from "./cache-policy.ts";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { HEADER_RE, PIN_END, parseMeta, unescapeBody } from "./transcript.ts";
@@ -72,7 +74,7 @@ function shorten(b: Block, body: string): string {
   return changed ? JSON.stringify(args) + (nl === -1 ? "" : body.slice(nl)) : body;
 }
 
-export interface BlockSize { id: string; tool: string; chars: number }
+export interface BlockSize { id: string; tool: string; chars: number; removedTokens: number; afterTokens: number }
 
 /** The n largest tool blocks that can still be cut, biggest first, optionally only those whose log seq passes `include`. */
 export function largestBlocks(path: string, n: number, include: (seq: number) => boolean = () => true): BlockSize[] {
@@ -81,7 +83,7 @@ export function largestBlocks(path: string, n: number, include: (seq: number) =>
     .filter(b => include(Number(b.seq)))
     .map(b => ({ b, body: text.slice(b.start, b.end) }))
     .filter(({ b, body }) => shorten(b, body) !== body)
-    .map(({ b, body }) => ({ id: blockId(b), tool: b.tool, chars: body.length }))
+    .map(({ b, body }) => ({ id: blockId(b), tool: b.tool, chars: body.length, removedTokens: tokensOf(body.length), afterTokens: b.suffixTokens }))
     .sort((x, y) => y.chars - x.chars)
     .slice(0, n);
 }
@@ -105,22 +107,31 @@ export function cutCommand(argv: string[], env = process.env): string {
   if (!file) throw new Error("Set TACK_TRANSCRIPT or supply --transcript FILE");
   if (values.list ? ids.length : !ids.length) throw new Error("Use tack cut --list or tack cut ID...");
   const path = resolve(file);
+  if (values.list) {
+    return withTranscriptLock(path, () => {
+      const rows = blocks(readTranscript(path), path).map(b => [blockId(b), b.tool, b.end - b.start, b.seq, b.suffixTokens].join("\t"));
+      return ["id\ttool\tchars\tseq\tafter_tokens_est", ...rows].join("\n") + "\n";
+    });
+  }
+  // Inside a run the harness decides when each cut applies, from prices it read at startup.
+  if (env.TACK_CUT_QUEUE) return requestCuts(path, ids, env.TACK_CUT_QUEUE);
+  return `cut ${cutBlocks(path, ids, false).length} block(s)\n`;
+}
+
+/** Cuts the given blocks in one rewrite and returns the IDs it changed. Unknown IDs throw, or are skipped when `skipUnknown`. */
+function cutBlocks(path: string, ids: readonly string[], skipUnknown: boolean): string[] {
   return withTranscriptLock(path, () => {
     const text = readTranscript(path);
     const available = blocks(text, path);
-    if (values.list) {
-      const rows = available.map(b => [blockId(b), b.tool, b.end - b.start, b.seq, b.suffixTokens].join("\t"));
-      return ["id\ttool\tchars\tseq\tafter_tokens_est", ...rows].join("\n") + "\n";
-    }
     const byId = new Map(available.map(b => [blockId(b), b]));
     const selected = new Set<Block>();
     for (const id of ids) {
       const b = byId.get(id);
-      if (!b) throw new Error("Unknown block ID: " + id);
-      selected.add(b);
+      if (b) selected.add(b);
+      else if (!skipUnknown) throw new Error("Unknown block ID: " + id);
     }
-    let cursor = 0, count = 0;
-    const chunks: string[] = [];
+    let cursor = 0;
+    const chunks: string[] = [], changed: string[] = [];
     for (const b of available) {
       if (!selected.has(b)) continue;
       const original = text.slice(b.start, b.end);
@@ -128,9 +139,50 @@ export function cutCommand(argv: string[], env = process.env): string {
       if (replacement === original) continue;
       chunks.push(text.slice(cursor, b.start), replacement);
       cursor = b.end;
-      count++;
+      changed.push(blockId(b));
     }
-    if (count) replaceTranscript(path, chunks.join("") + text.slice(cursor));
-    return `cut ${count} block(s)\n`;
+    if (changed.length) replaceTranscript(path, chunks.join("") + text.slice(cursor));
+    return changed;
   });
+}
+
+/** Checks the IDs exist, then records them for the harness. */
+function requestCuts(path: string, ids: readonly string[], queue: string): string {
+  const known = withTranscriptLock(path, () => new Set(blocks(readTranscript(path), path).map(blockId)));
+  const unknown = ids.find(id => !known.has(id));
+  if (unknown) throw new Error("Unknown block ID: " + unknown);
+  mkdirSync(dirname(queue), { recursive: true, mode: 0o700 });
+  appendFileSync(queue, ids.join("\n") + "\n");
+  return `requested ${ids.length} cut(s). Before your next turn Tack applies each cut that pays for itself now ` +
+    "(the tokens it removes, re-read every turn, cost more than rewriting the cached prompt after it). " +
+    "The rest wait for the next task or an expired cache. Nothing is lost either way.\n";
+}
+
+/** Where cut requests wait: beside the transcript, in the run folder the sandbox lets the run write. */
+export const cutQueuePath = (logDir: string) => join(requestsDir(logDir), "cut-queue");
+
+export const tokensOf = (chars: number) => Math.ceil(chars / 4);
+
+/** The queued cuts that can still be made, with their sizes. IDs already cut or gone are dropped. */
+export function queuedCuts(queue: string, transcriptPath: string): PendingCut[] {
+  if (!existsSync(queue)) return [];
+  const ids = new Set(readFileSync(queue, "utf8").split("\n").filter(Boolean));
+  const path = resolve(transcriptPath);
+  return withTranscriptLock(path, () => {
+    const text = readTranscript(path);
+    return blocks(text, path)
+      .filter(b => ids.has(blockId(b)) && shorten(b, text.slice(b.start, b.end)) !== text.slice(b.start, b.end))
+      .map(b => ({ id: blockId(b), removedTokens: tokensOf(b.end - b.start), afterTokens: b.suffixTokens }));
+  });
+}
+
+/** Cuts the given blocks now. Returns the IDs it changed; unknown or already-cut IDs are skipped. */
+export function applyCuts(transcriptPath: string, ids: readonly string[]): string[] {
+  return ids.length ? cutBlocks(resolve(transcriptPath), ids, true) : [];
+}
+
+/** Replaces the queue with the given IDs, or removes it when there are none. */
+export function setQueue(queue: string, ids: readonly string[]): void {
+  if (ids.length) writeFileSync(queue, ids.join("\n") + "\n");
+  else rmSync(queue, { force: true });
 }

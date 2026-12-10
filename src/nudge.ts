@@ -31,7 +31,7 @@ export function shouldNudge({ contextNow, turn, firedAt, blockTurns }: NudgeStat
 
 const kTokens = (n: number) => `${Math.round(n / 1000)}k`;
 
-export function cutNudge(contextNow: number, biggest: readonly BlockSize[], shell = true): string {
+export function cutNudge(contextNow: number, biggest: readonly Pick<BlockSize, "id" | "tool" | "chars">[], shell = true): string {
   const list = biggest.map(b => `${b.id} (${b.tool}, ${b.chars.toLocaleString("en-US")} chars)`).join(", ");
   const ids = biggest.map(b => b.id).join(" ");
   return `Context is ${kTokens(contextNow)} tokens. Largest blocks you have already seen: ${list}. ` +

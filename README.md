@@ -2,7 +2,7 @@
 
 **A minimal terminal coding harness for frontier models.**
 
-Tack gives a model four tools for working in your repository (`read`, `edit`, `search`, and `bash`). Use it for an interactive coding session or give it a single task from the command line. The model can trim its working transcript as it goes. Your original task stays pinned, and a separate hash-chained log records tool calls and their results.
+Tack gives a model four tools for working in your repository (`read`, `edit`, `search`, and `bash`). Use it for an interactive coding session or give it a single task from the command line. The model can ask Tack to trim its working transcript as it goes. Your original task stays pinned, and a separate hash-chained log records tool calls and their results.
 
 ![Tack running bun test and showing the result above the next prompt](docs/assets/terminal.png)
 
@@ -46,10 +46,10 @@ Tack writes each run to `.harness/runs/<id>/` inside the workspace.
 
 | File | Contents |
 | --- | --- |
-| `transcript.md` | The pinned task, editable conversation, tool results, and per-turn usage. |
+| `transcript.md` | The pinned task, conversation, tool results, and per-turn usage. Only Tack writes it: the model's tools and shell cannot. |
 | `log/execution.log.jsonl` | The execution record, including model turns, tool calls, captured output, and final status. |
 
-The transcript supports local images through references such as `<image path="screenshot.png" />`. If the model shortens a tool result in the transcript, you can still inspect the captured output in the log. To verify the log against the completion receipt on this host, substitute the run ID in this command.
+The model views a local image by writing a reference such as `<image path="screenshot.png" />` in its reply; Tack shows the image in the next turn. Tack loads it under the read tool's rules (Tack's private state is refused, and with the sandbox on the read goes through it) and only if the file really is a PNG, JPEG, WebP or GIF. If the model shortens a tool result in the transcript, you can still inspect the captured output in the log. To verify the log against the completion receipt on this host, substitute the run ID in this command.
 
 ```sh
 tack verify ".harness/runs/<id>/log/execution.log.jsonl"
@@ -68,9 +68,15 @@ From the model’s shell, `"$TACK_BIN" cut --list` lists completed tool blocks w
 jq 'select(.seq == 12) | {arguments, output}' "$TACK_LOG"
 ```
 
-`c12` shortens long string arguments, including both sides of a whole-file edit. `r12` replaces the result body with a log pointer. The command validates every ID and atomically replaces the transcript. From another terminal, supply `--transcript FILE`. Use `--no-cut` for a run without the command or its prompt guidance.
+`c12` shortens long string arguments, including both sides of a whole-file edit. `r12` replaces the result body with a log pointer. Outside a run the command validates every ID and atomically replaces the transcript. From another terminal, supply `--transcript FILE`. Use `--no-cut` for a run without the command or its prompt guidance.
 
 `--cut-nudge` reminds the model once context reaches 40,000 tokens, listing the three largest blocks it has already seen and the exact command to cut them. It repeats after each further 30,000 tokens, at most three times. `--compact-at <tokens>` takes the other approach: past that size, Tack has the model summarize older turns and keeps the most recent quarter of that size (at most 20,000 tokens) as it was.
+
+When a cut takes effect is the harness's decision, not the model's. Inside a run, `tack cut` and the `cut` tool only record the request; before the next request Tack applies each cut that pays for itself now: `removed tokens × turns left × read price > tokens after the cut × (write price − read price)`, with prices per model as multiples of its input price (`src/pricing.ts`, with links to both providers' price pages) and turns left assumed to be 10 (`--cut-turns-left`). A cut near the end of the transcript usually pays; a deep one usually waits until the next task or until the cache has expired, when the rewrite costs nothing extra. `--cut-timing immediate` applies every cut at once (the eval uses this, to measure cutting itself) and `deferred` always waits. `--cache-ttl` picks the cache lifetime: `5m` or `1h` on claude-api, `30m` or `12h` on openai-api. The nudge lists only cuts that would apply now. These settings come from flags read once at startup; nothing the model runs inside the sandbox can change them.
+
+The model cannot write the transcript itself, so it cannot skip this rule. File tools refuse the run directory except its scratch folder (`tmp/`) and `requests/`, where cut requests wait; with the sandbox on, the shell gets the same limits from `sandbox-exec` or `bwrap`, and the sealed log stays read-only. With `--sandbox none` the shell has no such limits.
+
+`--drop-thinking` (off by default) stops replaying earlier turns' reasoning when a new chat message starts a turn, if that pays for itself by the same rule (or the cache has expired). The reasoning of the current task is always kept, and dropped reasoning never comes back, so the cached prefix stays stable. A single unattended task has no new user turns, so the flag changes nothing there.
 
 Cut for context space or focus. A deep edit invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25. Removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Batch recent blocks while the suffix is short.
 
@@ -136,6 +142,8 @@ The defaults are a small pilot: one `postmortem` trial per arm on `chatgpt-sub`,
 Rerun with `--resume DIR` to reuse finished trials, for example to add trials with `--trials 3`. Resume refuses a directory started with a different provider, model, cost limit or eval protocol. Responses journals preserve an omitted cache counter as `null` in `model_turn.reported_cache`. An explicit zero means the endpoint reported zero for that request.
 
 ### Findings so far
+
+Today's numbers in one place: [FINDINGS.md](FINDINGS.md).
 
 **Scriptable tasks compress themselves.** In the December 2026 pilot (protocol 3, `incidents`, one trial per arm on `claude-sonnet-5-5`), the model never read the 133 KB of evidence into its context. It sampled 1.5 KB of one shard, wrote a Python script and answered all 16 batches with it. Tool output across the run was about 27,000 characters. Context peaked at 37,577–40,924 tokens in all three arms, so neither the nudge nor summarizing fired and no block was cut. All three trials passed 16 of 16 stages for $0.28–0.34 each, with prompt-cache reads on 34 of 35 or 35 of 36 turns. On work that code execution can do, context does not build up and cutting is not needed. Measuring cutting needs a task whose evidence has to be read and reasoned over.
 

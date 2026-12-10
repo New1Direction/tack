@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
+import { decideDropThinking } from "./thinking.ts";
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { cutCommand, largestBlocks } from "./cut.ts";
+import { CACHE_TTLS, cacheCosts, CUT_TIMINGS, cutPaysNow, decideCuts, DEFAULT_TURNS_LEFT, extendedTtl, type CacheTtl, type CutTiming } from "./cache-policy.ts";
+import { applyCuts, cutCommand, cutQueuePath, largestBlocks, queuedCuts, setQueue, tokensOf } from "./cut.ts";
 import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
 import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } from "./compact.ts";
 import { CommandProgress } from "./anim/command.ts";
@@ -26,7 +28,7 @@ export function buildSystemPrompt(logPath: string, transcriptPath: string, tools
   return `You are a coding agent in a minimal runtime. A loop sends you this context, executes your tool calls, and appends their results. You choose the approach.
 Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enforces permissions and resource limits.
 The execution log at ${logPath} is read-only and records every tool call and its full result. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
-Your editable context lives at ${transcriptPath}. Your version is sent next turn. The task block at the top is pinned. The execution log remains independent of context edits. To view an image, add ${IMAGE_PART_SYNTAX} to the transcript.
+Your context is kept at ${transcriptPath}. It is read-only to you; Tack writes it. The task block at the top is pinned. The execution log remains independent of context changes. To view an image, write ${IMAGE_PART_SYNTAX} in your reply.
 ${!cutEnabled ? '' : shell
     ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Recover originals with jq from "$TACK_LOG".'
     : 'For room or focus, use the cut tool: {"list": true} shows blocks (chars, estimated suffix tokens), {"blocks": ["r8", "c12"]} cuts them. Batch recent large results. Deep cuts rebuild any cached suffix. Recover originals by reading the execution log.'}
@@ -62,6 +64,11 @@ Options
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
   --cut-nudge            From 40k tokens, suggest cutting the 3 largest older blocks (again every +30k, at most 3 times)
   --no-cut               Disable the cut command and its prompt guidance
+  --cut-timing <t>       auto (default): a cut applies once removed x turns left x read > tokens after it x (write - read),
+                         else at the next task or once the cache expires. immediate | deferred: always now | always wait
+  --cut-turns-left <n>   Turns left assumed by the cut check. Default 10
+  --cache-ttl <ttl>      Prompt cache lifetime: claude-api 5m (default) | 1h; openai-api 30m (default) | 12h
+  --drop-thinking        At each new chat message, stop replaying earlier turns' reasoning when that pays for itself (off by default)
   --compact-at <tokens>  Once context reaches this, summarize older turns and keep the last quarter of it (at most 20k tokens)
   --network              Enable tool network access (default off)
   --no-shell             Only read and edit (plus a cut tool): no bash, search or commands outside the sandbox
@@ -122,6 +129,10 @@ async function main(): Promise<number> {
       "max-result-chars": { type: "string" },
       sandbox: { type: "string" },
       "cut-nudge": { type: "boolean" },
+      "cut-timing": { type: "string" },
+      "cut-turns-left": { type: "string" },
+      "cache-ttl": { type: "string" },
+      "drop-thinking": { type: "boolean" },
       "no-cut": { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
@@ -246,7 +257,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   mkdirSync(runDir, { mode: 0o700 });
   const log = new ExecutionLog(join(runDir, "log"));
   const spec: SandboxSpec = { mode: requested, kind: detectSandboxKind(), workspace, logDir: log.dir, network: !!values.network };
-  const problem = probeSandbox(spec, runDir);
+  const problem = probeSandbox(spec);
   if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
   const transcript = new Transcript(join(runDir, "transcript.md"), task, workspace, spec);
   const warnings: string[] = [];
@@ -258,6 +269,13 @@ export async function run(values: Values, task: string, chat?: Chat,
     ? async (request) => ({ approved: await chat.approve!(request), by: "user" })
     : values["approve-unsandboxed"] ? async () => ({ approved: true, by: "flag" }) : undefined;
   const shell = !values["no-shell"];
+  // Cut and cache settings are read once, here, from flags. Nothing the model runs can change them later.
+  const timing = (values["cut-timing"] as string | undefined) ?? "auto";
+  if (!CUT_TIMINGS.includes(timing as CutTiming)) throw new Error(`--cut-timing must be ${CUT_TIMINGS.join(", ")}`);
+  const turnsLeft = values["cut-turns-left"] === undefined ? DEFAULT_TURNS_LEFT : Math.floor(num(values["cut-turns-left"] as string, "cut-turns-left", 1));
+  const ttls = CACHE_TTLS[providerName];
+  const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
+  if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
   const runtime = new ToolRuntime({
     shell,
     approveEscape,
@@ -272,6 +290,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   let progress: CommandProgress | undefined;
   const provider = createProvider(providerName, model, {
     maxTokens,
+    cacheTtl,
     runId,
     onRetry: (info) => {
       log.append({ event: "api_retry", ...info });
@@ -297,6 +316,9 @@ export async function run(values: Values, task: string, chat?: Chat,
     sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network,
       escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny", shell },
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
+    cut: values["no-cut"] ? "off" : { timing, turns_left: turnsLeft },
+    drop_thinking: !!values["drop-thinking"],
+    cache: { ttl: cacheTtl, ...cacheCosts(model, cacheTtl, priceOverride) },
     warnings,
     system_prompt: systemPrompt,
     tools: runtime.definitions,
@@ -370,7 +392,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     total.cacheReadTokens += u.cacheReadTokens;
     total.cacheWriteTokens += u.cacheWriteTokens;
     total.outputTokens += u.outputTokens;
-    cost += estimateCostUsd(model, u, priceOverride) ?? 0;
+    cost += estimateCostUsd(model, u, priceOverride, extendedTtl(cacheTtl)) ?? 0;
   };
   /** Summarizes older turns when context passes --compact-at. A failed summary is logged and the run goes on. */
   const compact = async (turn: number, contextNow: number, threshold: number) => {
@@ -387,9 +409,48 @@ export async function run(values: Values, task: string, chat?: Chat,
     }
   };
   const reportedRepairs = new Set<string>();
+  // The model requests cuts; the harness applies each one before the next request once it pays for itself.
+  const costs = cacheCosts(model, cacheTtl, priceOverride);
+  const queue = cutQueuePath(log.dir);
+  const reportedWaiting = new Set<string>();
+  let taskStart = true, lastCallAt: number | undefined;
+  const applyRequestedCuts = (turn: number) => {
+    const pending = queuedCuts(queue, transcript.path);
+    if (!pending.length) return setQueue(queue, []);
+    const idleMs = lastCallAt === undefined ? 0 : Date.now() - lastCallAt;
+    const d = decideCuts(pending, { timing: timing as CutTiming, taskStart, idleMs, turnsLeft, costs });
+    const applied = applyCuts(transcript.path, d.apply);
+    setQueue(queue, d.wait);
+    if (applied.length) log.append({ event: "cut_applied", turn, blocks: applied, reason: d.reason, idle_ms: idleMs });
+    const newlyWaiting = d.wait.filter(id => !reportedWaiting.has(id));
+    newlyWaiting.forEach(id => reportedWaiting.add(id));
+    if (newlyWaiting.length) log.append({ event: "cut_waiting", turn, blocks: newlyWaiting });
+    const notes = [
+      ...(applied.length ? [`cut applied: ${applied.join(" ")}`] : []),
+      ...(newlyWaiting.length ? [`cut waiting: ${newlyWaiting.join(" ")} (rewriting the cache after it costs more than it saves now; ` +
+        "applied at the next task or once the cache expires)"] : []),
+    ];
+    if (notes.length) transcript.appendNotes(notes);
+  };
+  // Earlier turns' reasoning is dropped only at a new chat message, and only under the same break-even rule as a cut.
+  const maybeDropThinking = (turn: number) => {
+    const chars = transcript.storedReasoningChars();
+    if (!chars) return;
+    const idleMs = lastCallAt === undefined ? 0 : Date.now() - lastCallAt;
+    const d = decideDropThinking(transcript.load().messages, chars, { timing: timing as CutTiming, idleMs, turnsLeft, costs });
+    const { removedTokens, afterTokens } = d;
+    if (d.apply.length) {
+      transcript.dropStoredReasoning();
+      log.append({ event: "thinking_dropped", turn, tokens: removedTokens, after_tokens: afterTokens, reason: d.reason, idle_ms: idleMs });
+    } else {
+      log.append({ event: "thinking_kept", turn, tokens: removedTokens, after_tokens: afterTokens });
+    }
+  };
   for (let turn = 1; turn <= maxTurns; turn++) {
     const elapsed = performance.now() - started;
     if (elapsed >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
+    applyRequestedCuts(turn);
+    if (values["drop-thinking"] && taskStart) maybeDropThinking(turn);
 
     let { messages, repairs } = transcript.load();
     // Tell the agent what the runtime fixed in its transcript, once per distinct repair, in this same request.
@@ -404,6 +465,8 @@ export async function run(values: Values, task: string, chat?: Chat,
     let resp;
     try {
       emit({type:"Thinking"});
+      lastCallAt = Date.now();
+      taskStart = false;
       resp = await provider.call(systemPrompt, messages, runtime.definitions, effort,
         tokens_delta => emit({type:"Streaming",tokens_delta}));
     } catch (e) {
@@ -466,6 +529,7 @@ export async function run(values: Values, task: string, chat?: Chat,
         if (next !== null) {
           transcript.appendUser(next);
           log.append({ event: "user_message", text: next });
+          taskStart = true;
           continue;
         }
       }
@@ -512,7 +576,10 @@ export async function run(values: Values, task: string, chat?: Chat,
     const turnOf = (seq: number) => blockTurn.get(seq) ?? 0;
     if (values["cut-nudge"] && shouldNudge({ contextNow, turn, firedAt: nudgedAt, blockTurns: [...blockTurn.values()] })) {
       // Only blocks the model has already seen: not this turn's results.
-      const biggest = largestBlocks(transcript.path, NUDGE_BLOCKS, seq => turnOf(seq) < turn);
+      // Only blocks the model has seen, and only cuts that would apply before the next request.
+      const wouldApply = (b: { removedTokens: number; afterTokens: number }) =>
+        timing === "immediate" || (timing === "auto" && cutPaysNow({ ...b, turnsLeft }, costs));
+      const biggest = largestBlocks(transcript.path, Number.MAX_SAFE_INTEGER, seq => turnOf(seq) < turn).filter(wouldApply).slice(0, NUDGE_BLOCKS);
       if (biggest.length) {
         transcript.appendNotes([cutNudge(contextNow, biggest, shell)]);
         log.append({ event: "cut_nudge", turn, context_tokens: contextNow, blocks: biggest });
