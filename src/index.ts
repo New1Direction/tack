@@ -23,6 +23,7 @@ import { createProvider, DEFAULT_MODELS, defaultModel, PROVIDERS } from "./provi
 import { CATALOG, catalogRates } from "./providers/catalog.ts";
 import { runNote } from "./run-note.ts";
 import { installSkills, skillsSection } from "./skills.ts";
+import { ExtensionHost, extensionsDir, installExtensions } from "./extensions.ts";
 import { formatRuns, listRuns, openSession, parentRecord, verifyChain, type Session } from "./session.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
@@ -84,6 +85,7 @@ Options
   --no-cut               Disable the cut command and its prompt guidance
   --no-project-instructions  Do not read AGENTS.md and CLAUDE.md from the workspace root
   --no-skills            Do not load skills from ~/.config/tack/skills or the workspace's .tack/skills
+  --no-extensions        Do not load extensions from ~/.config/tack/extensions
   --cut-timing <t>       auto (default): a cut applies once removed x turns left x read > tokens after it x (write - read),
                          else at the next task or once the cache expires. immediate | deferred: always now | always wait
   --cut-turns-left <n>   Turns left assumed by the cut check. Default: the lower of turns so far and the median left in earlier runs here
@@ -167,6 +169,7 @@ async function main(): Promise<number> {
       json: { type: "boolean" },
       "no-project-instructions": { type: "boolean" },
       "no-skills": { type: "boolean" },
+      "no-extensions": { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
       "no-shell": { type: "boolean" },
@@ -263,18 +266,40 @@ type Values = Record<string, string | boolean | undefined>;
 type Chat = Pick<TerminalChat, "activity" | "event" | "close" | "reply" | "meter" | "read" | "toolCall" | "toolResult"> &
   Partial<Pick<TerminalChat, "approve">>;
 
-/** Reads the next chat message, handling /sandbox commands without sending them to the model. */
-async function readChatMessage(chat: Chat, onSandbox: (command: SandboxCommand) => string): Promise<string | null> {
+/**
+ * Reads the next chat message, handling /sandbox and extension commands without sending them to the model.
+ * `onSlash` returns the text to show for a command it handled, or null to send the message on.
+ */
+async function readChatMessage(chat: Chat, onSandbox: (command: SandboxCommand) => string,
+  onSlash?: (text: string) => Promise<string | null>): Promise<string | null> {
   for (;;) {
     const text = await chat.read();
-    const command = text === null ? null : parseSandboxCommand(text);
-    if (command === null) return text;
+    if (text === null) return null;
+    const command = parseSandboxCommand(text);
     try {
-      chat.activity(onSandbox(command));
+      if (command !== null) {
+        chat.activity(onSandbox(command));
+        continue;
+      }
+      const shown = onSlash ? await onSlash(text) : null;
+      if (shown === null) return text;
+      chat.activity(shown);
     } catch (e) {
       chat.activity(e instanceof Error ? e.message : String(e));
     }
   }
+}
+
+/**
+ * Runs `/name args` when an extension provides that command. The person typed it, so only they can
+ * start one; its output is shown to them and logged, and is not sent to the model.
+ */
+export async function extensionCommand(text: string, host: ExtensionHost | undefined, log: ExecutionLog, turn: number): Promise<string | null> {
+  const m = /^\/([a-z][a-z0-9-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  if (!m || !host?.hasCommand(m[1]!)) return null;
+  const r = await host.runCommand(m[1]!, (m[2] ?? "").trim());
+  log.append({ event: "extension_command", name: m[1], args: (m[2] ?? "").trim(), is_error: r.isError, ...r.meta, turn, output: r.text });
+  return r.text;
 }
 /**
  * Runs one task. With a session, `task` is the new message: the run keeps the parent's pinned task,
@@ -345,7 +370,14 @@ export async function run(values: Values, task: string, chat?: Chat,
   const ttls = cacheTtlsFor(providerName);
   const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
   if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
+  // Extensions always run in an OS sandbox; without one available they are not loaded.
+  const installed = values["no-extensions"] ? { extensions: [], skipped: [] }
+    : spec.kind ? installExtensions(join(runDir, "extensions"))
+    : { extensions: [], skipped: existsSync(extensionsDir()) ? [{ path: "all", reason: "extensions need the OS sandbox, which is unavailable here" }] : [] };
+  for (const s of installed.skipped) warnings.push(`extension ${s.path} not loaded: ${s.reason}`);
+  const extensions = installed.extensions.length ? new ExtensionHost(installed.extensions, spec) : undefined;
   const runtime = new ToolRuntime({
+    extensions,
     shell,
     approveEscape,
     workspace,
@@ -393,6 +425,10 @@ export async function run(values: Values, task: string, chat?: Chat,
     cut: values["no-cut"] ? "off" : { timing, turns_left: fixedTurnsLeft ?? "estimated" },
     drop_thinking: !!values["drop-thinking"],
     project_instructions: values["no-project-instructions"] ? "off" : project.files,
+    extensions: values["no-extensions"] ? "off" : installed.extensions.map((e) => ({
+      name: e.name, version: e.version, sha256: e.sha256, network: e.network,
+      tools: e.tools.map((t) => t.name), commands: e.commands.map((c) => c.name),
+    })),
     skills: values["no-skills"] ? "off" : skills.skills.map(({ name, source, sha256, files, bytes }) => ({ name, source, sha256, files, bytes })),
     cache: { ttl: cacheTtl, ...cacheCosts(model, cacheTtl, priceOverride) },
     warnings,
@@ -613,7 +649,7 @@ export async function run(values: Values, task: string, chat?: Chat,
           log.append({ event: "sandbox_change", mode: on ? spec.mode : "none", by: "user", turn });
           transcript.appendNotes([sandboxNote(on)]);
           return on ? "Sandbox on again." : "Sandbox off: commands now run with your full file and network access. Type /sandbox on to restore it.";
-        });
+        }, (text) => extensionCommand(text, extensions, log, turn));
         if (next !== null) {
           transcript.appendUser(next);
           log.append({ event: "user_message", text: next });

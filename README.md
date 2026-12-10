@@ -88,6 +88,32 @@ The model cannot write the transcript itself, so it cannot skip this rule. File 
 
 Why the rule: a deep cut invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25, while removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Replaying 30 days of real sessions, the best cut rules saved about 3–13% of the input bill ([FINDINGS.md](FINDINGS.md)).
 
+## Extensions
+
+An extension adds tools the model can call and commands you can type in chat (`/name args`). Put each one in its own folder under `~/.config/tack/extensions`, with an `extension.json`:
+
+```json
+{
+  "name": "shout",
+  "version": "0.1.0",
+  "command": ["bun", "./main.js"],
+  "network": false,
+  "tools": [{ "name": "shout", "description": "Return the text in capitals",
+              "input_schema": { "type": "object", "properties": { "text": { "type": "string" } } } }],
+  "commands": [{ "name": "ping", "description": "Replies pong" }]
+}
+```
+
+Each call starts `command` with one JSON request on stdin, `{"kind": "tool", "name", "arguments"}` or `{"kind": "command", "name", "args"}`, and reads one JSON line from stdout: `{"text": "...", "is_error": false}`. Arguments starting with `./` are files in the extension's folder; the working directory is the workspace.
+
+What an extension can and can't do:
+
+- Extensions load only from `~/.config/tack/extensions`, never from a repository. At the start of a run each is copied into the run folder and runs from that read-only copy; its name, version and content hash go in the log.
+- **Every call runs in its own OS sandbox, even when the run uses `--sandbox none`.** In it, every run's log and the receipts are read-only or hidden, `~/.config/tack` is hidden, and the workspace has the same access as the model's commands. The network is off unless the manifest says `"network": true`.
+- An extension gets a clean environment: `PATH`, `HOME`, the locale, a scratch `TMPDIR`, `TACK_EXTENSION_DIR` and `TACK_WORKSPACE`. No API keys and none of Tack's own variables.
+- The protocol has no way to change the sandbox, write the log or the transcript. Tool calls are logged like any other tool call; chat commands are logged as `extension_command` and their output is shown to you, not sent to the model.
+- Without an OS sandbox (no `sandbox-exec` or bubblewrap), extensions are not loaded. `--no-extensions` skips them.
+
 ## Resume or branch a run
 
 `tack runs` lists the runs in a workspace with their parent, how each ended, turns, cost and task.

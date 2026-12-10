@@ -1,3 +1,4 @@
+import type { ExtensionHost } from "./extensions.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import type { ExecutionLog } from "./log.ts";
@@ -38,6 +39,8 @@ export interface ToolRuntimeOptions {
    * otherwise filter with a shell. Default true.
    */
   shell?: boolean;
+  /** Tools from extensions, each call run by the host in the extension's own sandbox. */
+  extensions?: ExtensionHost;
 }
 
 export interface EscapeRequest { command: string; reason: string; cwd: string }
@@ -321,7 +324,7 @@ export class ToolRuntime extends FileTools {
   constructor(private readonly opts: ToolRuntimeOptions) {
     super(resolve(opts.workspace));
     this.sandbox = opts.sandbox;
-    this.definitions = buildToolDefinitions(opts);
+    this.definitions = [...buildToolDefinitions(opts), ...(opts.extensions?.definitions ?? [])];
     const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
     for (const k of SECRET_ENV) delete env[k];
     const bin = join(opts.log.dir, "bin");
@@ -397,8 +400,16 @@ export class ToolRuntime extends FileTools {
           extra = r.meta;
           break;
         }
-        default:
-          throw new Error(`Unknown tool "${call.name}". Tools: ${this.definitions.map(d => d.name).join(", ")}.`);
+        default: {
+          if (!this.opts.extensions?.hasTool(call.name)) {
+            throw new Error(`Unknown tool "${call.name}". Tools: ${this.definitions.map(d => d.name).join(", ")}.`);
+          }
+          // Always in the extension's own sandbox, whatever /sandbox says for the model's commands.
+          const r = await this.opts.extensions.callTool(call.name, call.arguments);
+          output = r.text;
+          isError = r.isError;
+          extra = r.meta;
+        }
       }
     } catch (err) {
       isError = true;

@@ -65,6 +65,8 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 
 ## 4. Extensions
 
+**Status:** done. Calls are one process each (stateless); a long-running extension process can come later if one needs it. See "Extensions" in the README.
+
 - Loaded **only** from `~/.config/tack/extensions`, never from the workspace. The model can't write there, because the config directory is hidden from the sandbox.
 - An extension can add **tools** (the model calls them) and **commands** (the person types `/name` in chat).
 - An extension runs as a **separate process** speaking JSON over stdin and stdout, not as code inside Tack, and that process runs **in its own sandbox**. A separate process alone is not enough: outside a sandbox it runs as you, so it could `chmod` and rewrite the log and the receipts in `~/.config/tack/receipts`.
