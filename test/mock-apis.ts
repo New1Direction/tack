@@ -69,6 +69,7 @@ export interface Recorded {
 export function anthropicServer(script: (turn: number, body: Json) => Json): { url: string; rec: Recorded; stop: () => void } {
   const rec: Recorded = { bodies: [], errors: [] };
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       if (req.headers.get("x-api-key") !== "test-key") return new Response("bad key", { status: 401 });
@@ -116,6 +117,7 @@ export function responsesServer(opts: {
   const rec = { bodies: [] as Json[], errors: [] as string[], unauthorized: 0 };
   let dropped = false;
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       if (!opts.token(req.headers.get("authorization"))) {
@@ -173,6 +175,7 @@ export function authServer() {
     return { at, rt };
   };
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       const u = new URL(req.url);

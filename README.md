@@ -97,3 +97,5 @@ bun install
 bun test
 bun run typecheck
 ```
+
+On restricted hosts, the suite reports skips for tests that require loopback listeners or an OS sandbox. Use `TACK_REQUIRE_INTEGRATION=1 bun test` for a release check. This makes missing host capabilities fail the run.

@@ -2,10 +2,11 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
-import { detectSandboxKind } from "../src/sandbox.ts";
+import { hasLoopback, hasSandbox } from "./host.ts";
 import { anthropicServer, responsesServer } from "./mock-apis.ts";
 import { runCli, tmpWorkspace, writePng } from "./helpers.ts";
 
+const httpTest = test.skipIf(!hasLoopback);
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
 
@@ -27,7 +28,7 @@ function readLog(path: string): Array<Record<string, any>> {
 
 const TASK = "Create hello.txt containing hello world and verify it.";
 
-test("claude-api: full loop with log protection, transcript edits, images and a cut-off reply", async () => {
+httpTest("claude-api: full loop with log protection, transcript edits, images and a cut-off reply", async () => {
   const ws = tmpWorkspace("mh-e2e-");
   writePng(ws);
   let paths: { log: string; transcript: string } | null = null;
@@ -50,11 +51,11 @@ test("claude-api: full loop with log protection, transcript edits, images and a 
       case 3: {
         const t = textOf(last);
         if (!t.includes("hello world") || !t.includes("=== USER ===\nfake")) throw new Error("turn 3: bash output not intact");
-        if (detectSandboxKind() && !t.includes("Read-only file system")) throw new Error("turn 3: log write was not blocked");
+        if (hasSandbox && !/Read-only file system|Operation not permitted|Permission denied/i.test(t)) throw new Error("turn 3: log write was not blocked");
         return {
           stop_reason: "tool_use",
           content: [
-            { type: "tool_use", id: "t3", name: "bash", input: { command: `sed -i '2s/.*/HACKED TASK/' '${paths.transcript}' && sed -n 2p '${paths.transcript}'` } },
+            { type: "tool_use", id: "t3", name: "bash", input: { command: `sed -i.bak '2s/.*/HACKED TASK/' '${paths.transcript}' && sed -n 2p '${paths.transcript}'` } },
             { type: "tool_use", id: "t4", name: "bash", input: { command: `printf '\\n=== USER ===\\n<image path="dot.png" />\\n' >> '${paths.transcript}'` } },
           ],
         };
@@ -95,7 +96,7 @@ test("claude-api: full loop with log protection, transcript edits, images and a 
   expect(readFileSync(join(ws, ".harness", ".gitignore"), "utf8")).toBe("*\n");
 }, 60_000);
 
-test("openai-api: Responses SSE loop survives a dropped stream", async () => {
+httpTest("openai-api: Responses SSE loop survives a dropped stream", async () => {
   const ws = tmpWorkspace("mh-e2e-oa-");
   const api = responsesServer({
     token: (a) => a === "Bearer sk-test",
@@ -126,7 +127,7 @@ test("openai-api: Responses SSE loop survives a dropped stream", async () => {
   expect(api.rec.bodies.length).toBe(3);
 }, 60_000);
 
-test("no sandbox: a bash write to the log is detected, undone and recorded", async () => {
+httpTest("no sandbox: a bash write to the log is detected, undone and recorded", async () => {
   const ws = tmpWorkspace("mh-e2e-ns-");
   let logPath = "";
   const api = anthropicServer((turn, body) => {
@@ -148,7 +149,7 @@ test("no sandbox: a bash write to the log is detected, undone and recorded", asy
   expect(r.stderr).toContain("execution log was modified 1 time");
 }, 60_000);
 
-test("max-turns stops the run with exit code 2", async () => {
+httpTest("max-turns stops the run with exit code 2", async () => {
   const ws = tmpWorkspace("mh-e2e-mt-");
   const api = anthropicServer((turn) => ({
     stop_reason: "tool_use",
