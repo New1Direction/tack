@@ -83,7 +83,7 @@ export function checkPath(spec: SandboxSpec, path: string, write = false): strin
   // The transcript and other run files are written only by Tack; the model asks through requests/.
   const run = dirname(canonical(spec.logDir));
   if (within(run, p) && !within(join(run, "tmp"), p) && !within(join(run, "requests"), p)) {
-    throw new Error("Permission denied: the transcript is written only by Tack; use tack cut to change it");
+    throw new Error("Permission denied: this run's files (transcript, skills) are written only by Tack; use tack cut to change the transcript");
   }
   if (spec.mode === "none") return p;
   if (p.split("/").some(part => part.toLowerCase() === ".git") ||

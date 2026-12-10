@@ -42,6 +42,8 @@ tack --provider chatgpt-sub -w ./my-project "Fix the failing tests and verify th
 
 If the workspace root has `AGENTS.md` or `CLAUDE.md`, Tack adds them to the model's instructions (up to 32 KiB, recorded in the log by hash). The runtime's limits still apply. A symlink cannot pull in a file from outside the workspace. Use `--no-project-instructions` to skip them.
 
+**Skills** are folders with a `SKILL.md` whose front matter has a `name` and a one-line `description`, the format pi and Claude Code use. Tack loads personal skills from `~/.config/tack/skills` and project skills from the workspace's `.tack/skills`; a personal skill wins a name clash. At the start of a run it copies each skill into the run folder, where the model can read it but not change it, and records each skill's hash in the log. The model sees only one line per skill (name and description, under 50 tokens) and reads the body with `read` when a skill fits. Skills can't be symbolic links or contain them. Use `--no-skills` to skip them.
+
 Use `--model` to select a model and `--effort` to set its reasoning effort. Tack recommends `--effort max` for demanding tasks when the model supports it. Use `xhigh` if the model offers that level, or omit the flag for the provider default.
 
 ## Inspect a run

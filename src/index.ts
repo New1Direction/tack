@@ -22,6 +22,7 @@ import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, defaultModel, PROVIDERS } from "./providers/index.ts";
 import { CATALOG, catalogRates } from "./providers/catalog.ts";
 import { runNote } from "./run-note.ts";
+import { installSkills, skillsSection } from "./skills.ts";
 import { formatRuns, listRuns, openSession, parentRecord, verifyChain, type Session } from "./session.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
@@ -82,6 +83,7 @@ Options
   --json                 For CI: print one JSON line with the outcome on stdout (other output goes to stderr)
   --no-cut               Disable the cut command and its prompt guidance
   --no-project-instructions  Do not read AGENTS.md and CLAUDE.md from the workspace root
+  --no-skills            Do not load skills from ~/.config/tack/skills or the workspace's .tack/skills
   --cut-timing <t>       auto (default): a cut applies once removed x turns left x read > tokens after it x (write - read),
                          else at the next task or once the cache expires. immediate | deferred: always now | always wait
   --cut-turns-left <n>   Turns left assumed by the cut check. Default: the lower of turns so far and the median left in earlier runs here
@@ -164,6 +166,7 @@ async function main(): Promise<number> {
       "no-cut": { type: "boolean" },
       json: { type: "boolean" },
       "no-project-instructions": { type: "boolean" },
+      "no-skills": { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
       "no-shell": { type: "boolean" },
@@ -323,7 +326,8 @@ export async function run(values: Values, task: string, chat?: Chat,
   if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
   const transcript = new Transcript(join(runDir, "transcript.md"), session ? session.parent.task : task, workspace, spec);
   if (session) transcript.seed(session.body);
-  transcript.appendNotes([runNote(runId, log.path, transcript.path)]);
+  const skills = values["no-skills"] ? { skills: [], skipped: [] } : installSkills(workspace, join(runDir, "skills"));
+  transcript.appendNotes([runNote(runId, log.path, transcript.path, skills.skills.length ? join(runDir, "skills") : undefined)]);
   if (session) transcript.appendUser(task);
   const warnings: string[] = [];
   if (values["no-cut"] && values["cut-nudge"]) throw new Error("--cut-nudge requires cut to be enabled");
@@ -369,7 +373,8 @@ export async function run(values: Values, task: string, chat?: Chat,
   });
   const project = values["no-project-instructions"] ? { text: "", files: [], skipped: [] } : loadProjectInstructions(workspace, spec);
   for (const s of project.skipped) warnings.push(`${s.path} not read: ${s.reason}`);
-  const systemPrompt = buildSystemPrompt(runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project);
+  for (const s of skills.skipped) warnings.push(`skill ${s.path} not loaded: ${s.reason}`);
+  const systemPrompt = buildSystemPrompt(runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project) + skillsSection(skills.skills);
   const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
@@ -388,6 +393,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     cut: values["no-cut"] ? "off" : { timing, turns_left: fixedTurnsLeft ?? "estimated" },
     drop_thinking: !!values["drop-thinking"],
     project_instructions: values["no-project-instructions"] ? "off" : project.files,
+    skills: values["no-skills"] ? "off" : skills.skills.map(({ name, source, sha256, files, bytes }) => ({ name, source, sha256, files, bytes })),
     cache: { ttl: cacheTtl, ...cacheCosts(model, cacheTtl, priceOverride) },
     warnings,
     system_prompt: systemPrompt,
