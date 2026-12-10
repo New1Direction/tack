@@ -4,15 +4,15 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { detectSandboxKind, probeSandbox, wrapCommand, type SandboxMode, type SandboxSpec } from "../src/sandbox.ts";
-import { ToolRuntime } from "../src/tools.ts";
+import { ToolRuntime, type EscapeRequest, type ToolRuntimeOptions } from "../src/tools.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { PNG_1X1, tmpWorkspace } from "./helpers.ts";
 
-function setup(mode: SandboxMode = "none", network = true) {
+function setup(mode: SandboxMode = "none", network = true, approveEscape?: ToolRuntimeOptions["approveEscape"]) {
   const ws = tmpWorkspace();
   const log = new ExecutionLog(join(ws, ".harness", "run", "log"));
   const spec: SandboxSpec = { mode, kind: mode === "none" ? null : detectSandboxKind(), workspace: ws, logDir: log.dir, network };
-  const rt = new ToolRuntime({ workspace: ws, log, sandbox: spec, bashTimeoutMs: 10_000, maxResultChars: 2000, maxCaptureBytes: 1 << 20 });
+  const rt = new ToolRuntime({ workspace: ws, log, sandbox: spec, bashTimeoutMs: 10_000, maxResultChars: 2000, maxCaptureBytes: 1 << 20, approveEscape });
   let n = 0;
   const call = (name: string, args: Record<string, unknown>) => rt.execute({ id: `c${++n}`, name, arguments: args });
   return { ws, log, rt, call, spec };
@@ -272,4 +272,74 @@ test("bwrap policy mounts earlier runs read-only, then the current run writable,
   expect(runsRo).toBeGreaterThan(-1);
   expect(currentRw).toBeGreaterThan(runsRo);
   expect(logRo).toBeGreaterThan(currentRw);
+});
+
+
+const entriesOf = (log: ExecutionLog) => readFileSync(log.path, "utf8").trim().split("\n").map(l => JSON.parse(l));
+
+test("bash_outside_sandbox is offered only while the sandbox is on", () => {
+  expect(setup("none").rt.definitions.map(d => d.name)).not.toContain("bash_outside_sandbox");
+  expect(setup("workspace").rt.definitions.map(d => d.name)).toContain("bash_outside_sandbox");
+});
+
+test("a denied request runs nothing, and the log records the request and who denied it", async () => {
+  // Arrange
+  const asked: EscapeRequest[] = [];
+  const { call, ws, log } = setup("workspace", false, async (r) => { asked.push(r); return { approved: false, by: "user" }; });
+
+  // Act
+  const r = await call("bash_outside_sandbox", { command: "touch marker", reason: "need it" });
+
+  // Assert
+  expect(asked).toEqual([{ command: "touch marker", reason: "need it", cwd: realpathSync(ws) }]);
+  expect(existsSync(join(ws, "marker"))).toBe(false);
+  expect(r.is_error).toBe(true);
+  expect(r.content).toContain("denied");
+  expect(r.content).toContain("sandbox stays on");
+  const escape = entriesOf(log).find(e => e.event === "sandbox_escape");
+  expect(escape).toMatchObject({ command: "touch marker", reason: "need it", decision: "denied", decided_by: "user" });
+});
+
+test("with nobody to ask, the answer is no", async () => {
+  const { call, ws, log } = setup("workspace", false);
+  const r = await call("bash_outside_sandbox", { command: "touch marker", reason: "need it" });
+  expect(existsSync(join(ws, "marker"))).toBe(false);
+  expect(r.content).toContain("--approve-unsandboxed");
+  expect(entriesOf(log).find(e => e.event === "sandbox_escape")).toMatchObject({ decision: "denied", decided_by: "unattended" });
+});
+
+test("a request without a reason is refused before anyone is asked", async () => {
+  let asked = 0;
+  const { call } = setup("workspace", false, async () => { asked++; return { approved: true, by: "user" }; });
+  const r = await call("bash_outside_sandbox", { command: "true", reason: "  " });
+  expect(r.is_error).toBe(true);
+  expect(r.content).toContain("reason");
+  expect(asked).toBe(0);
+});
+
+test.skipIf(!hasSandbox)("an approved command really runs outside the sandbox, logged before it runs", async () => {
+  // Arrange
+  const { call, log } = setup("workspace", false, async () => ({ approved: true, by: "user" }));
+  const outsideDir = mkdtempSync(join(homedir(), ".tack-test-"));
+  const outside = join(outsideDir, "outside.txt");
+  try {
+    // The same write is blocked inside the sandbox.
+    const blocked = await call("bash", { command: `touch '${outside}' && echo wrote` });
+    expect(blocked.content).not.toContain("wrote");
+
+    // Act
+    const r = await call("bash_outside_sandbox", { command: `touch '${outside}' && echo wrote`, reason: "write the shared config" });
+
+    // Assert
+    expect(r.content).toContain("wrote");
+    expect(existsSync(outside)).toBe(true);
+    const entries = entriesOf(log);
+    const escape = entries.find(e => e.event === "sandbox_escape")!;
+    const exec = entries.find(e => e.event === "tool_exec" && e.name === "bash_outside_sandbox")!;
+    expect(escape).toMatchObject({ decision: "approved", decided_by: "user", reason: "write the shared config" });
+    expect(escape.seq).toBeLessThan(exec.seq);
+    expect(exec.sandbox).toBe("none");
+  } finally {
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
 });

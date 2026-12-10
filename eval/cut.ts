@@ -20,7 +20,8 @@ const PRESSURE_TOKENS = 40_000;
 /**
  * Bumped whenever arms or the harness behaviour they measure change, so a resume
  * never mixes trials from two protocols. 2: concrete nudge, summary arm, scrubbed logs.
- * 3: evidence staged as files (no preload), smaller incident task, nudge at 40k/+30k, arms off/nudge/summary.
+ * 3: evidence staged as files (no preload), smaller incident task, nudge at 40k/+30k, arms off/nudge/summary,
+ *    bash_outside_sandbox offered and always denied (trials are unattended).
  */
 export const EVAL_PROTOCOL = 3;
 type Arm = typeof arms[number];
