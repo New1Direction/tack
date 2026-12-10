@@ -9,12 +9,14 @@
  * task, or once the cache has expired. Prices come per model from pricing.ts.
  */
 import { lookupRates, type Rates } from "./pricing.ts";
-import type { ProviderName } from "./types.ts";
+import type { BuiltinProvider, ProviderName } from "./types.ts";
 
-export type CacheTtl = "5m" | "1h" | "30m" | "12h";
+/** "auto": the provider caches on its own and offers no lifetime setting (Chat Completions providers). */
+export type CacheTtl = "5m" | "1h" | "30m" | "12h" | "auto";
 
 const MINUTE = 60_000;
-export const TTL_MS: Readonly<Record<CacheTtl, number>> = { "5m": 5 * MINUTE, "1h": 60 * MINUTE, "30m": 30 * MINUTE, "12h": 720 * MINUTE };
+// "auto" lifetimes are not documented; 5 minutes is the shortest any provider here uses.
+export const TTL_MS: Readonly<Record<CacheTtl, number>> = { "5m": 5 * MINUTE, "1h": 60 * MINUTE, "30m": 30 * MINUTE, "12h": 720 * MINUTE, auto: 5 * MINUTE };
 
 /**
  * Cache lifetimes each provider offers, default first.
@@ -22,11 +24,16 @@ export const TTL_MS: Readonly<Record<CacheTtl, number>> = { "5m": 5 * MINUTE, "1
  * OpenAI: https://developers.openai.com/api/docs/guides/prompt-caching ("30m" default, "12h" in the Responses API).
  * The ChatGPT subscription backend is not documented, so it keeps the default.
  */
-export const CACHE_TTLS: Readonly<Record<ProviderName, readonly CacheTtl[]>> = {
+export const CACHE_TTLS: Readonly<Record<BuiltinProvider, readonly CacheTtl[]>> = {
   "claude-api": ["5m", "1h"],
   "openai-api": ["30m", "12h"],
   "chatgpt-sub": ["30m"],
 };
+
+/** Cache lifetimes a provider offers, default first. Catalog and openai-compatible providers cache on their own. */
+export function cacheTtlsFor(provider: ProviderName): readonly CacheTtl[] {
+  return (CACHE_TTLS as Record<string, readonly CacheTtl[]>)[provider] ?? ["auto"];
+}
 
 const isExtended = (ttl: CacheTtl) => ttl === "1h" || ttl === "12h";
 
@@ -34,7 +41,7 @@ const isExtended = (ttl: CacheTtl) => ttl === "1h" || ttl === "12h";
  * Standard multipliers for a model with no price row: Anthropic's 0.1x read, 1.25x (5m) or 2x (1h) write,
  * and OpenAI's 1.25x (30m) or 2.5x (12h) write.
  */
-const FALLBACK_WRITE: Readonly<Record<CacheTtl, number>> = { "5m": 1.25, "1h": 2, "30m": 1.25, "12h": 2.5 };
+const FALLBACK_WRITE: Readonly<Record<CacheTtl, number>> = { "5m": 1.25, "1h": 2, "30m": 1.25, "12h": 2.5, auto: 1 };
 const FALLBACK_READ = 0.1;
 
 /** Cache prices as multiples of the model's uncached input price, and the cache lifetime. */

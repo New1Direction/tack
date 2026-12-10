@@ -1,4 +1,7 @@
-export type ProviderName = "claude-api" | "openai-api" | "chatgpt-sub";
+/** Providers with their own wire format and sign-in. */
+export type BuiltinProvider = "claude-api" | "openai-api" | "chatgpt-sub";
+/** A built-in provider, a catalog provider (see providers/catalog.ts) or "openai-compatible". */
+export type ProviderName = string;
 
 export type ToolName = "read" | "edit" | "search" | "bash" | "bash_outside_sandbox" | "cut";
 
@@ -72,7 +75,7 @@ export interface ModelResponse {
 }
 
 export interface Provider {
-  readonly name: ProviderName;
+  readonly name: string;
   readonly model: string;
   call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, onTokens?: (delta: number) => void): Promise<ModelResponse>;
 }

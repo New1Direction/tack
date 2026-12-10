@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -39,4 +39,9 @@ export async function runCli(
     proc.exited,
   ]);
   return { code, stdout, stderr };
+}
+
+/** The entries of an execution log, in order. */
+export function readLog(path: string): Array<Record<string, any>> {
+  return readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 }

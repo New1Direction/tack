@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { cacheCosts, CACHE_TTLS, cutPaysNow, decideCuts, type CacheCosts } from "../src/cache-policy.ts";
+import { cacheCosts, CACHE_TTLS, cutPaysNow, decideCuts, type CacheCosts, cacheTtlsFor } from "../src/cache-policy.ts";
 import { applyCuts, cutCommand, cutQueuePath, queuedCuts, setQueue } from "../src/cut.ts";
 import { ExecutionLog } from "../src/log.ts";
 import { estimateCostUsd } from "../src/pricing.ts";
@@ -136,4 +136,13 @@ test("the 12-hour TTL is sent as prompt_cache_options on the Responses API, and 
       .call("sys", messages, []);
     expect(sent[0]!.prompt_cache_options).toEqual(ttl === "12h" ? { ttl: "12h" } : undefined);
   }
+});
+
+test("catalog providers cache on their own: only the auto lifetime, and an unpriced write costs plain input", () => {
+  expect(cacheTtlsFor("groq")).toEqual(["auto"]);
+  expect(cacheTtlsFor("openai-compatible")).toEqual(["auto"]);
+  expect(cacheTtlsFor("claude-api")).toEqual(["5m", "1h"]);
+  const c = cacheCosts("no-price-model", "auto");
+  expect(c.write).toBe(1);
+  expect(c.ttlMs).toBe(5 * 60_000);
 });

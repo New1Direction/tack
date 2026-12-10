@@ -109,7 +109,7 @@ export interface ResponsesAuth {
  */
 export class ResponsesProvider implements Provider {
   constructor(
-    readonly name: ProviderName,
+    readonly name: string,
     readonly model: string,
     private readonly auth: ResponsesAuth,
     private readonly opts: Pick<RetryOptions, "onRetry"> & {

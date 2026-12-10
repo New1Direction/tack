@@ -234,3 +234,68 @@ export function authServer() {
   };
   return { url: base, st, validToken, stop: () => server.stop(true) };
 }
+
+/** What one Chat Completions turn returns; arguments are streamed in two pieces to test reassembly. */
+export interface ChatTurn {
+  content?: string;
+  reasoning?: string;
+  toolCalls?: Array<{ id: string; name: string; arguments: Json }>;
+  finish?: string;
+  usage?: Json;
+}
+
+/** Checks the request shape every Chat Completions provider expects. */
+export function validateChat(body: Json): string | null {
+  const msgs = body.messages as Json[] | undefined;
+  if (!Array.isArray(msgs) || msgs[0]?.role !== "system") return "messages must start with the system message";
+  if (body.stream !== true) return "stream must be true";
+  const open = new Set<string>();
+  for (const m of msgs) {
+    if (m.role === "assistant") for (const c of (m.tool_calls as Json[] | undefined) ?? []) open.add(c.id as string);
+    if (m.role === "tool") {
+      if (!open.delete(m.tool_call_id as string)) return `tool message for unknown call ${m.tool_call_id}`;
+    } else if (m.role !== "assistant" && open.size) return "every tool call needs its tool message before the next user message";
+  }
+  return null;
+}
+
+export function chatServer(script: (turn: number, body: Json) => ChatTurn, key = "test-key"): { url: string; rec: Recorded & { headers: Headers[] }; stop: () => void } {
+  const rec = { bodies: [] as Json[], errors: [] as string[], headers: [] as Headers[] };
+  const enc = new TextEncoder();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname !== "/v1/chat/completions") return new Response("not found", { status: 404 });
+      if (req.headers.get("authorization") !== `Bearer ${key}`) return new Response("bad key", { status: 401 });
+      const body = (await req.json()) as Json;
+      rec.bodies.push(body);
+      rec.headers.push(req.headers);
+      const problem = validateChat(body);
+      if (problem) {
+        rec.errors.push(problem);
+        return Response.json({ error: { message: problem } }, { status: 400 });
+      }
+      const t = script(rec.bodies.length, body);
+      const chunks: Json[] = [];
+      if (t.reasoning) chunks.push({ choices: [{ index: 0, delta: { reasoning_content: t.reasoning } }] });
+      if (t.content) for (const piece of [t.content.slice(0, 3), t.content.slice(3)]) if (piece) chunks.push({ choices: [{ index: 0, delta: { content: piece } }] });
+      (t.toolCalls ?? []).forEach((c, index) => {
+        const args = JSON.stringify(c.arguments);
+        chunks.push({ choices: [{ index: 0, delta: { tool_calls: [{ index, id: c.id, type: "function", function: { name: c.name, arguments: args.slice(0, 5) } }] } }] });
+        chunks.push({ choices: [{ index: 0, delta: { tool_calls: [{ index, function: { arguments: args.slice(5) } }] } }] });
+      });
+      chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: t.finish ?? (t.toolCalls?.length ? "tool_calls" : "stop") }] });
+      chunks.push({ choices: [], usage: t.usage ?? { prompt_tokens: 1000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 600 } } });
+      const stream = new ReadableStream({
+        start(ctrl) {
+          for (const c of chunks) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(c)}\n\n`));
+          ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+          ctrl.close();
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}/v1`, rec, stop: () => server.stop(true) };
+}

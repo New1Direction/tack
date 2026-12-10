@@ -6,6 +6,7 @@ import { ExecutionLog } from "../src/log.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { anthropicServer, responsesServer } from "./mock-apis.ts";
 import { runCli, TEST_CONFIG, tmpWorkspace, writePng } from "./helpers.ts";
+import { readLog } from "./helpers.ts";
 
 const httpTest = test.skipIf(!hasLoopback);
 const stops: Array<() => void> = [];
@@ -23,9 +24,6 @@ function textOf(msg: Record<string, any>): string {
   return msg.content.map((b: any) => (b.type === "text" ? b.text : b.type === "tool_result" ? b.content : `[${b.type}]`)).join("\n");
 }
 
-function readLog(path: string): Array<Record<string, any>> {
-  return readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-}
 
 const TASK = "Create hello.txt containing hello world and verify it.";
 
