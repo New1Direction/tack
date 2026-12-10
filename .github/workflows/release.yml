@@ -1,0 +1,36 @@
+name: Release
+
+# Builds single-file binaries when a version tag (v*) is pushed, and attaches them with checksums.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  binaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+      - name: Build
+        run: |
+          mkdir dist
+          for target in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            bun build --compile --target="bun-$target" src/index.ts --outfile "dist/tack-$target"
+          done
+          (cd dist && shasum -a 256 tack-* > SHA256SUMS)
+      - name: Smoke test the Linux binary
+        run: dist/tack-linux-x64 --help | head -1 | grep -qx Tack
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes

@@ -1,0 +1,117 @@
+name: Tack
+description: Run a Tack coding task in a sandbox and keep its sealed execution log as an artifact.
+branding:
+  icon: lock
+  color: gray-dark
+
+inputs:
+  task:
+    description: The task for the model.
+    required: true
+  provider:
+    description: claude-api, openai-api or chatgpt-sub. Pass the matching key (ANTHROPIC_API_KEY or OPENAI_API_KEY) as env on this step.
+    default: claude-api
+  model:
+    description: Model ID. Empty uses Tack's default for the provider.
+    default: ""
+  max-cost:
+    description: Stop the run at this many US dollars.
+    default: "3"
+  max-turns:
+    description: Stop the run after this many model turns.
+    default: "60"
+  args:
+    description: Extra Tack flags, split on spaces (for example "--network --cache-ttl 1h").
+    default: ""
+  working-directory:
+    description: The repository directory to work in.
+    default: "."
+  upload-log:
+    description: >-
+      Upload .harness/runs (transcript and sealed log) as an artifact, whatever the outcome. Off by default.
+      On a public repository, anyone with read access to the repository, which is everyone, can download
+      the artifacts; the log holds every command and its output (known secret patterns are scrubbed, but
+      not everything that might be private).
+    default: "false"
+
+outputs:
+  reason:
+    description: How the run ended (completed, max_turns, max_cost, max_time, provider_error, interrupted, fatal).
+    value: ${{ steps.run.outputs.reason }}
+  exit-code:
+    description: Tack's exit code (0 completed, 1 failed, 2 stopped by a limit, 130 interrupted).
+    value: ${{ steps.run.outputs.exit-code }}
+  result:
+    description: The model's final answer, if it finished.
+    value: ${{ steps.run.outputs.result }}
+  log:
+    description: Path of the run's execution log.
+    value: ${{ steps.run.outputs.log }}
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: 1.3.14
+    - name: Sandbox tools (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap ripgrep
+        # Ubuntu 24.04 blocks unprivileged user namespaces by default; bwrap needs them.
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+    - name: Install Tack
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: bun install --frozen-lockfile
+    - name: Run Tack
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TACK_TASK: ${{ inputs.task }}
+        TACK_PROVIDER: ${{ inputs.provider }}
+        TACK_MODEL: ${{ inputs.model }}
+        TACK_MAX_COST: ${{ inputs.max-cost }}
+        TACK_MAX_TURNS: ${{ inputs.max-turns }}
+        TACK_ARGS: ${{ inputs.args }}
+      run: |
+        set +e
+        model=(); [ -n "$TACK_MODEL" ] && model=(--model "$TACK_MODEL")
+        read -r -a extra <<< "$TACK_ARGS"
+        bun "$GITHUB_ACTION_PATH/src/index.ts" --json --provider "$TACK_PROVIDER" "${model[@]}" \
+          --max-cost "$TACK_MAX_COST" --max-turns "$TACK_MAX_TURNS" "${extra[@]}" -w . "$TACK_TASK" > "$RUNNER_TEMP/tack-outcome.json"
+        code=$?
+        set -e
+        outcome=$(tail -n 1 "$RUNNER_TEMP/tack-outcome.json")
+        echo "$outcome" | jq . || true
+        {
+          echo "exit-code=$code"
+          echo "reason=$(echo "$outcome" | jq -r '.reason // "unknown"')"
+          echo "log=$(echo "$outcome" | jq -r '.log // ""')"
+          delim="TACK_$(openssl rand -hex 8)"
+          echo "result<<$delim"
+          echo "$outcome" | jq -r '.result // ""'
+          echo "$delim"
+        } >> "$GITHUB_OUTPUT"
+        echo "$code" > "$RUNNER_TEMP/tack-exit-code"
+    - name: Warn about public artifacts
+      if: always() && inputs.upload-log == 'true' && github.event.repository.private == false
+      shell: bash
+      run: echo "::warning title=Tack run log is public::This repository is public, so anyone can download the uploaded Tack run log. It contains every command the agent ran and its output."
+    - name: Upload the run log
+      if: always() && inputs.upload-log == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: tack-runs-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ inputs.working-directory }}/.harness/runs
+        include-hidden-files: true
+        if-no-files-found: warn
+    - name: Fail if Tack did not complete
+      shell: bash
+      run: |
+        code=$(cat "$RUNNER_TEMP/tack-exit-code")
+        [ "$code" = 0 ] || { echo "Tack exited with $code"; exit "$code"; }
