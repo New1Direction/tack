@@ -183,7 +183,7 @@ test.skipIf(!hasSandbox)("workspace policy protects install directories, Git met
   const ws = tmpWorkspace();
   // Put the synthetic home *inside* the workspace so the explicit exceptions are exercised.
   const home = join(ws, "fixture-home");
-  const config = join(home, ".config", "minimal-harness");
+  const config = join(home, ".config", "tack");
   const paths = [".local/bin", ".cargo", ".bun"].map(p => join(home, p, "fixture"));
   paths.push(join(ws, ".git", "hooks", "fixture"), join(ws, ".git", "config"));
   const credential = join(config, "chatgpt.json");
@@ -191,10 +191,10 @@ test.skipIf(!hasSandbox)("workspace policy protects install directories, Git met
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, "private-fixture");
   }
-  const oldHome = process.env.HOME, oldConfig = process.env.MH_CONFIG_DIR;
+  const oldHome = process.env.HOME, oldConfig = process.env.TACK_CONFIG_DIR;
   try {
     process.env.HOME = home;
-    process.env.MH_CONFIG_DIR = config;
+    process.env.TACK_CONFIG_DIR = config;
     const log = new ExecutionLog(join(ws, "run", "log"));
     const sandbox: SandboxSpec = { workspace: ws, logDir: log.dir, mode: "workspace", kind: detectSandboxKind(), network: false };
     const runtime = new ToolRuntime({ workspace: ws, sandbox, log, bashTimeoutMs: 5000, maxResultChars: 4096, maxCaptureBytes: 16384 });
@@ -209,7 +209,7 @@ test.skipIf(!hasSandbox)("workspace policy protects install directories, Git met
     expect((await call("search", { path: home, pattern: "private-fixture", glob: "chatgpt.json" })).content).not.toContain("1:private-fixture");
   } finally {
     if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
-    if (oldConfig === undefined) delete process.env.MH_CONFIG_DIR; else process.env.MH_CONFIG_DIR = oldConfig;
+    if (oldConfig === undefined) delete process.env.TACK_CONFIG_DIR; else process.env.TACK_CONFIG_DIR = oldConfig;
   }
 });
 

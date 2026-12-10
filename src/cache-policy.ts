@@ -53,7 +53,6 @@ export function cacheCosts(model: string, ttl: CacheTtl, override?: Rates): Cach
 
 export const extendedTtl = isExtended;
 
-export const DEFAULT_TURNS_LEFT = 10;
 
 export interface CutSize {
   /** Tokens the cut removes. */

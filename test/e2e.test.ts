@@ -232,7 +232,7 @@ httpTest("with --cut-timing auto the nudge lists only cuts that would pay for th
   const nudges = entries.filter(e => e.event === "cut_nudge");
   expect(nudges.length).toBeGreaterThan(0);
   for (const n of nudges) expect(n.blocks.map((b: { id: string }) => b.id)).toEqual([`r${reads[3]!.seq}`]);
-  expect(entries[0]!.cut).toEqual({ timing: "auto", turns_left: 10 });
+  expect(entries[0]!.cut).toEqual({ timing: "auto", turns_left: "estimated" });
 }, 60_000);
 
 httpTest("below 40k there is no nudge", async () => {
@@ -342,7 +342,7 @@ for (const timing of ["auto", "deferred", "immediate"] as const) {
       { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
     expect(r.code).toBe(0);
     const events = readLog(paths!.log);
-    expect(events[0]!.cut).toEqual({ timing, turns_left: 10 });
+    expect(events[0]!.cut).toEqual({ timing, turns_left: "estimated" });
     expect(events[0]!.cache).toEqual({ ttl: "5m", read: 0.05, write: 1.25, ttlMs: 300_000 });
     const applied = events.find((e) => e.event === "cut_applied");
     const transcript = readFileSync(paths!.transcript, "utf8");
