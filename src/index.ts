@@ -24,6 +24,8 @@ import { CATALOG, catalogRates } from "./providers/catalog.ts";
 import { runNote } from "./run-note.ts";
 import { installSkills, skillsSection } from "./skills.ts";
 import { ExtensionHost, extensionsDir, installExtensions } from "./extensions.ts";
+import { loadMcpConfig, McpBroker, mcpClientCli, mcpConfigCli, mcpSection, type McpServerConfig } from "./mcp.ts";
+import { readSecrets, secretCli } from "./secrets.ts";
 import { formatRuns, listRuns, openSession, parentRecord, verifyChain, type Session } from "./session.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
@@ -63,6 +65,9 @@ const USAGE = `Tack
   tack --resume <run> [message]  Continue a past run in a new run (run: last, an ID, or the end of one)
   tack --branch <run> --at <id> [message]  New run from a past run, up to the turn of block c<id>/r<id>
   tack cut [--transcript FILE] --list | ID...
+  tack mcp add <name> [--policy allow|ask|deny] [--network] [--secret NAME]... -- <command> [args...]
+  tack mcp list | remove <name>  Manage MCP servers (each runs in its own sandbox)
+  tack secret set NAME | list | rm NAME   Secrets for extensions and MCP servers (value on stdin)
 
 Options
   --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt). Default claude-api
@@ -86,6 +91,7 @@ Options
   --no-project-instructions  Do not read AGENTS.md and CLAUDE.md from the workspace root
   --no-skills            Do not load skills from ~/.config/tack/skills or the workspace's .tack/skills
   --no-extensions        Do not load extensions from ~/.config/tack/extensions
+  --no-mcp               Do not offer the MCP servers from ~/.config/tack/mcp.json
   --cut-timing <t>       auto (default): a cut applies once removed x turns left x read > tokens after it x (write - read),
                          else at the next task or once the cache expires. immediate | deferred: always now | always wait
   --cut-turns-left <n>   Turns left assumed by the cut check. Default: the lower of turns so far and the median left in earlier runs here
@@ -129,6 +135,17 @@ async function main(): Promise<number> {
     process.stdout.write(cutCommand(Bun.argv.slice(3)));
     return 0;
   }
+  if (Bun.argv[2] === "mcp") {
+    const rest = Bun.argv.slice(3);
+    // Inside a run, the model calls servers through Tack; outside one, the person manages them.
+    if (process.env.TACK_LOG && !["add", "list", "remove"].includes(rest[0] ?? "")) return mcpClientCli(rest, process.env.TACK_LOG);
+    if (process.env.TACK_LOG) throw new Error("manage MCP servers outside a run");
+    return mcpConfigCli(rest);
+  }
+  if (Bun.argv[2] === "secret") {
+    if (process.env.TACK_LOG) throw new Error("manage secrets outside a run");
+    return secretCli(Bun.argv.slice(3));
+  }
   if (Bun.argv[2] === "__file-tool") {
     const { name, arguments: args } = JSON.parse(await Bun.stdin.text());
     process.stdout.write(await new FileTools(process.cwd()).fileCall(name, args));
@@ -170,6 +187,7 @@ async function main(): Promise<number> {
       "no-project-instructions": { type: "boolean" },
       "no-skills": { type: "boolean" },
       "no-extensions": { type: "boolean" },
+      "no-mcp": { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
       "no-shell": { type: "boolean" },
@@ -376,8 +394,10 @@ export async function run(values: Values, task: string, chat?: Chat,
     : { extensions: [], skipped: existsSync(extensionsDir()) ? [{ path: "all", reason: "extensions need the OS sandbox, which is unavailable here" }] : [] };
   for (const s of installed.skipped) warnings.push(`extension ${s.path} not loaded: ${s.reason}`);
   const extensions = installed.extensions.length ? new ExtensionHost(installed.extensions, spec) : undefined;
+  const mcpServers = loadMcpServers(values["no-mcp"] === true, !!spec.kind, shell, warnings);
   const runtime = new ToolRuntime({
     extensions,
+    hiddenEnv: [...installed.extensions.flatMap((e) => e.secrets), ...Object.values(mcpServers).flatMap((s) => s.secrets)],
     shell,
     approveEscape,
     workspace,
@@ -388,6 +408,9 @@ export async function run(values: Values, task: string, chat?: Chat,
     maxResultChars,
     maxCaptureBytes: 8 * 1024 * 1024,
   });
+  // The model's `tack mcp` requests are served from here, outside its sandbox; each server runs in its own.
+  const mcp = Object.keys(mcpServers).length ? new McpBroker(mcpServers, spec, log, approveEscape) : undefined;
+  mcp?.start();
   let progress: CommandProgress | undefined;
   const provider = createProvider(providerName, model, {
     maxTokens,
@@ -406,7 +429,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const project = values["no-project-instructions"] ? { text: "", files: [], skipped: [] } : loadProjectInstructions(workspace, spec);
   for (const s of project.skipped) warnings.push(`${s.path} not read: ${s.reason}`);
   for (const s of skills.skipped) warnings.push(`skill ${s.path} not loaded: ${s.reason}`);
-  const systemPrompt = buildSystemPrompt(runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project) + skillsSection(skills.skills);
+  const systemPrompt = buildSystemPrompt(runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project) + skillsSection(skills.skills) + mcpSection(mcpServers);
   const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
@@ -428,6 +451,9 @@ export async function run(values: Values, task: string, chat?: Chat,
     extensions: values["no-extensions"] ? "off" : installed.extensions.map((e) => ({
       name: e.name, version: e.version, sha256: e.sha256, network: e.network,
       tools: e.tools.map((t) => t.name), commands: e.commands.map((c) => c.name),
+    })),
+    mcp: values["no-mcp"] ? "off" : Object.entries(mcpServers).map(([name, s]) => ({
+      name, policy: s.policy, network: s.network, secrets: s.secrets, command: s.command,
     })),
     skills: values["no-skills"] ? "off" : skills.skills.map(({ name, source, sha256, files, bytes }) => ({ name, source, sha256, files, bytes })),
     cache: { ttl: cacheTtl, ...cacheCosts(model, cacheTtl, priceOverride) },
@@ -456,6 +482,7 @@ export async function run(values: Values, task: string, chat?: Chat,
 
   const finish = (reason: string, extra: Record<string, unknown> = {}) => {
     progress?.close();
+    mcp?.stop();
     const killed = runtime.cleanup();
     const intact = log.verifyNow();
     outcome = { run_id: runId, reason, turns: extra.turn ?? lastTurn, cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
@@ -754,4 +781,35 @@ if (import.meta.main) {
       printOutcome(1);
       process.exit(1);
     });
+}
+
+/** The MCP servers this run offers: none without an OS sandbox or a shell, and none whose secrets are missing. */
+function loadMcpServers(off: boolean, hasSandbox: boolean, shell: boolean, warnings: string[]): Record<string, McpServerConfig> {
+  if (off) return {};
+  let all: Record<string, McpServerConfig>;
+  try {
+    all = loadMcpConfig();
+  } catch (e) {
+    warnings.push(`MCP servers not loaded: ${e instanceof Error ? e.message : String(e)}`);
+    return {};
+  }
+  if (!Object.keys(all).length) return {};
+  if (!hasSandbox) {
+    warnings.push("MCP servers not loaded: they need the OS sandbox, which is unavailable here");
+    return {};
+  }
+  if (!shell) {
+    warnings.push("MCP servers not loaded: the model calls them from bash, and --no-shell removes it");
+    return {};
+  }
+  const ok: Record<string, McpServerConfig> = {};
+  for (const [name, server] of Object.entries(all)) {
+    try {
+      readSecrets(server.secrets);
+      ok[name] = server;
+    } catch (e) {
+      warnings.push(`MCP server ${name} not loaded: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return ok;
 }

@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { configDir } from "./paths.ts";
+import { readSecrets, SECRET_NAME_RE } from "./secrets.ts";
 import { runProcess } from "./proc.ts";
 import { scratchDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolDefinition } from "./types.ts";
@@ -31,6 +32,8 @@ interface Manifest {
   /** argv to run. Entries starting with "./" are files in the extension's folder. */
   command: string[];
   network: boolean;
+  /** Names of secrets (tack secret set NAME) given to this extension, and only to it, through its environment. */
+  secrets: string[];
   tools: ExtensionTool[];
   commands: ExtensionCommand[];
 }
@@ -72,6 +75,7 @@ export function parseManifest(raw: unknown): Manifest {
   const command = m.command;
   if (!Array.isArray(command) || !command.length || !command.every((c) => typeof c === "string" && c)) throw new Error("command must be a non-empty list of strings");
   if (m.network !== undefined && typeof m.network !== "boolean") throw new Error("network must be true or false");
+  const secrets = parseSecretNames(m.secrets);
   const tools = (Array.isArray(m.tools) ? m.tools : []).map((t, i) => {
     const o = (t ?? {}) as Record<string, unknown>;
     const tn = str(o.name, `tools[${i}].name`);
@@ -87,7 +91,33 @@ export function parseManifest(raw: unknown): Manifest {
     return { name: cn, description: str(o.description, `commands[${i}].description`) };
   });
   if (!tools.length && !commands.length) throw new Error("an extension needs at least one tool or command");
-  return { name, version: typeof m.version === "string" ? m.version : "0.0.0", command: command as string[], network: m.network === true, tools, commands };
+  return { name, version: typeof m.version === "string" ? m.version : "0.0.0", command: command as string[], network: m.network === true, secrets, tools, commands };
+}
+
+/** Validates a list of secret names from a manifest or the MCP config. */
+export function parseSecretNames(v: unknown): string[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v) || !v.every((n) => typeof n === "string" && SECRET_NAME_RE.test(n))) {
+    throw new Error("secrets must be a list of names like GITHUB_TOKEN");
+  }
+  return [...new Set(v as string[])];
+}
+
+/**
+ * The sandbox every extension and MCP server runs in: the run's sandbox, switched on even under
+ * --sandbox none, with its own network setting. Logs and receipts are read-only or hidden and the
+ * config directory (secrets, receipts, keys) is hidden, as for the model's commands.
+ */
+export function isolatedSpec(run: SandboxSpec, network: boolean): SandboxSpec {
+  return { ...run, mode: run.mode === "none" ? "workspace" : run.mode, network };
+}
+
+/** A clean environment: no API keys, no Tack variables, nothing from the person's shell but PATH, HOME and locale; plus its own secrets. */
+export function isolatedEnv(spec: SandboxSpec, extra: Record<string, string>): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME, LANG: process.env.LANG ?? "C.UTF-8",
+    TMPDIR: scratchDir(spec), TACK_WORKSPACE: spec.workspace, ...extra,
+  };
 }
 
 function listFiles(dir: string): string[] {
@@ -118,6 +148,7 @@ export function installExtensions(dest: string, source = extensionsDir()): Exten
       if (lstatSync(dir).isSymbolicLink()) throw new Error("the extension folder is a symbolic link");
       if (!lstatSync(dir).isDirectory()) continue;
       const manifest = parseManifest(JSON.parse(readFileSync(join(dir, "extension.json"), "utf8")));
+      readSecrets(manifest.secrets); // every named secret must be set
       for (const t of manifest.tools) if (tools.has(t.name)) throw new Error(`tool ${t.name} is already provided by another extension`);
       for (const c of manifest.commands) if (commands.has(c.name)) throw new Error(`command /${c.name} is already provided by another extension`);
       const files = listFiles(dir);
@@ -166,9 +197,9 @@ export class ExtensionHost {
     return this.extensions.flatMap((e) => e.commands.map((c) => ({ ...c, extension: e.name })));
   }
 
-  /** The sandbox an extension always runs in: the run's, switched on even under --sandbox none, with its own network setting. */
+  /** The sandbox an extension always runs in. */
   specFor(e: Extension): SandboxSpec {
-    return { ...this.sandbox, mode: this.sandbox.mode === "none" ? "workspace" : this.sandbox.mode, network: e.network };
+    return isolatedSpec(this.sandbox, e.network);
   }
 
   callTool(name: string, args: Record<string, unknown>): Promise<ExtensionReply> {
@@ -182,11 +213,7 @@ export class ExtensionHost {
   private async call(e: Extension, request: Record<string, unknown>): Promise<ExtensionReply> {
     const spec = this.specFor(e);
     const argv = e.command.map((a) => (a.startsWith("./") ? join(e.dir, a.slice(2)) : a));
-    // A clean environment: no API keys, no Tack variables, nothing from the person's shell but PATH and locale.
-    const env: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME, LANG: process.env.LANG ?? "C.UTF-8",
-      TMPDIR: scratchDir(spec), TACK_EXTENSION_DIR: e.dir, TACK_WORKSPACE: spec.workspace,
-    };
+    const env = isolatedEnv(spec, { ...readSecrets(e.secrets), TACK_EXTENSION_DIR: e.dir });
     const r = await runProcess(wrapCommand(spec, argv), {
       cwd: spec.workspace, env, input: JSON.stringify(request), timeoutMs: CALL_TIMEOUT_MS, maxCaptureBytes: MAX_REPLY_BYTES,
     });

@@ -132,13 +132,15 @@ export class TerminalChat {
   /** Asks the person to approve one command outside the sandbox. Only typing "yes" and Enter approves. */
   approve(request: EscapeRequest): Promise<boolean> {
     if (this.closed) return Promise.resolve(false);
-    this.entries.push({ label: "⚠ ", text: plain(`Run outside the sandbox: ${request.command}\nReason: ${request.reason}\nIn: ${request.cwd}`), style: accent + bold });
-    this.status = "Run this outside the sandbox?  Type yes and press Enter to approve   Enter or Esc denies";
+    const mcp = request.kind === "mcp";
+    this.entries.push({ label: "⚠ ", text: plain(mcp ? `Call ${request.command}\nReason: ${request.reason}`
+      : `Run outside the sandbox: ${request.command}\nReason: ${request.reason}\nIn: ${request.cwd}`), style: accent + bold });
+    this.status = `${mcp ? "Allow this MCP call?" : "Run this outside the sandbox?"}  Type yes and press Enter to approve   Enter or Esc denies`;
     this.setInput("");
     return new Promise(resolve => {
       this.approval = (approved) => {
         this.approval = undefined;
-        this.entries.push({ label: approved ? "  ✓ " : "  ✗ ", text: approved ? "Approved: runs once, outside the sandbox" : "Denied: the sandbox stays on", style: muted });
+        this.entries.push({ label: approved ? "  ✓ " : "  ✗ ", text: approved ? (mcp ? "Approved: this call only" : "Approved: runs once, outside the sandbox") : (mcp ? "Denied: not called" : "Denied: the sandbox stays on"), style: muted });
         this.status = "Working…";
         this.refresh();
         resolve(approved);
