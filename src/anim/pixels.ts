@@ -107,6 +107,22 @@ export class CellDiff {
   }
 }
 
+/** The whole grid as one string per terminal row (two pixel rows each), for line-based renderers. */
+export function gridLines(grid: PixelGrid, color: Color, failed: boolean): string[] {
+  const palette = styles(failed ? fail : cyan, color);
+  const lines: string[] = [];
+  for (let y = 0; y < grid.h; y += 2) {
+    let line = "", pair = -1;
+    for (let x = 0; x < grid.w; x++) {
+      const next = step(grid.data[y * grid.w + x]!) * 9 + step(grid.data[(y + 1) * grid.w + x] ?? 0);
+      if (next !== pair) { line += palette[next]!; pair = next; }
+      line += next ? "▀" : " ";
+    }
+    lines.push(line + "\x1b[0m");
+  }
+  return lines;
+}
+
 // Status/header text contains only single-column glyphs and foreground SGR.
 // Keep both value and style so a phase change can recolor an unchanged digit.
 export class TextDiff {

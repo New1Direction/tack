@@ -1,0 +1,357 @@
+/**
+ * The terminal chat, built on pi-tui (MIT, https://github.com/earendil-works/pi). Loaded only when a chat
+ * opens; headless runs, --json, the GitHub Action and `tack verify` never load it.
+ *
+ * Everything shown from the model or a tool goes through sanitize() first, so it can't move the cursor,
+ * write the clipboard, set hyperlinks or paint a fake prompt. Markdown links print their address instead of
+ * becoming hyperlinks.
+ */
+import { homedir } from "node:os";
+import {
+  Container, Editor, Markdown, ProcessTerminal, setCapabilityOverrides, Spacer, TuiMainScreen,
+  matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type OverlayHandle, type Terminal, type TUI,
+} from "@earendil-works/pi-tui";
+import { frameClock } from "../anim/clock.ts";
+import { config, firstLaunch } from "../anim/config.ts";
+import { SceneLines, Status, terminalColor } from "../anim/display.ts";
+import { atTime, initialState, logo, reduce, type AnimEvent, type Scene } from "../anim/state.ts";
+import type { ChatView } from "../chat-view.ts";
+import { sanitize } from "../sanitize.ts";
+import type { EscapeRequest } from "../tools.ts";
+import type { ToolCall, ToolResult } from "../types.ts";
+import { ApprovalGate, RawReads } from "./approval.ts";
+
+const reset = "\x1b[0m";
+const color = terminalColor();
+const style = (code: string) => (s: string) => (color === "plain" ? s : `${code}${s}${reset}`);
+const accent = style("\x1b[36m"), muted = style("\x1b[2m"), bold = style("\x1b[1m"), warn = style("\x1b[33;1m");
+const accentBold = (s: string) => accent(bold(s));
+
+const selectTheme = { selectedPrefix: accent, selectedText: bold, description: muted, scrollInfo: muted, noMatch: muted };
+const markdownTheme = {
+  heading: bold, link: accent, linkUrl: muted, code: style("\x1b[33m"), codeBlock: (s: string) => s, codeBlockBorder: muted,
+  quote: muted, quoteBorder: muted, hr: muted, listBullet: accent, bold, italic: style("\x1b[3m"),
+  strikethrough: style("\x1b[9m"), underline: style("\x1b[4m"),
+};
+
+/** One line or paragraph of the conversation, wrapped to the width. */
+class Line implements Component {
+  constructor(private readonly label: string, private readonly text: string, private readonly paint: (s: string) => string = (s) => s) {}
+  render(width: number): string[] {
+    return wrapTextWithAnsi(this.label + this.text, Math.max(1, width - 2)).map((l) => "  " + this.paint(l));
+  }
+  invalidate(): void {}
+}
+
+/** A tool result: one summary line; with Ctrl+O, the output under it. */
+class ToolEntry implements Component {
+  constructor(private readonly summary: string, private readonly output: string, private readonly failed: boolean, private readonly expanded: () => boolean) {}
+  render(width: number): string[] {
+    const lines = ["  " + muted(truncateToWidth((this.failed ? "  ✗ " : "  ↳ ") + this.summary, Math.max(1, width - 2)))];
+    if (this.expanded() && this.output) {
+      for (const l of wrapTextWithAnsi(this.output, Math.max(1, width - 6))) lines.push("      " + l);
+    }
+    return lines;
+  }
+  invalidate(): void {}
+}
+
+function toolSummary(result: ToolResult, output: string): string {
+  const lines = output.split("\n");
+  let status = "";
+  if (result.name === "bash" && lines[0]?.startsWith("exit_code: ")) {
+    status = lines.shift()!.slice("exit_code: ".length);
+    const counts = /^ *(\d+) pass\n(?: *\d+ (?:skip|todo)\n)* *(\d+) fail$/m.exec(output);
+    if (counts) {
+      const summary = `${counts[1]} passed, ${counts[2]} failed`;
+      return status === "0" ? summary : `exit ${status} · ${summary}`;
+    }
+  }
+  const detail = lines.map((line) => line.trim()).find((line) => line && line !== "--- stdout ---" && line !== "--- stderr ---");
+  if (status) return detail ? `exit ${status} · ${detail}` : `exit ${status}`;
+  return detail || (result.is_error ? "Tool failed" : "No output");
+}
+
+/** The approval box. Keys reach the gate through the view's input listener, not through focus. */
+class ApprovalBox implements Component {
+  constructor(private readonly request: EscapeRequest, private readonly gate: ApprovalGate) {}
+  render(width: number): string[] {
+    const w = Math.max(10, width - 4);
+    const mcp = this.request.kind === "mcp";
+    const body = [
+      warn(mcp ? "⚠ Allow this MCP call?" : "⚠ Run outside the sandbox?"),
+      ...wrapTextWithAnsi((mcp ? "Call " : "Command: ") + sanitize(this.request.command), w),
+      ...wrapTextWithAnsi("Reason: " + sanitize(this.request.reason), w).map(muted),
+      ...(this.request.cwd ? [muted(truncateToWidth("In: " + sanitize(this.request.cwd), w))] : []),
+      "",
+      "Type " + bold("yes") + " and press Enter to approve. Enter on anything else, or Esc, denies. Pasted text is ignored.",
+      accent("❯ ") + this.gate.text,
+    ];
+    const rule = muted("─".repeat(Math.max(1, width)));
+    return [rule, ...body.flatMap((l) => wrapTextWithAnsi(l, w).map((x) => "  " + x)), rule];
+  }
+  invalidate(): void {}
+}
+
+export class TuiChat implements ChatView {
+  private readonly tui: TUI;
+  private readonly conversation = new Container();
+  private readonly editor: Editor;
+  private readonly raw = new RawReads();
+  private readonly settings = config();
+  private intro = this.settings.mode === "full" && color !== "plain" && firstLaunch(this.settings.dir);
+  private state = initialState("", performance.now());
+  private readonly scenes = new SceneLines();
+  private indicator = new Status(color);
+  private stopClock?: () => void;
+  private period = 0;
+  private pending?: (text: string | null) => void;
+  private approval?: { gate: ApprovalGate; handle: OverlayHandle; done: (approved: boolean) => void };
+  private streaming?: { md: Markdown; raw: string };
+  private expanded = false;
+  private usage = "";
+  private status = "Ready";
+  private closed = false;
+  private readonly location: string;
+
+  /** `terminal` is for tests; a chat uses the process's own terminal. */
+  constructor(workspace: string, private readonly model: string, private readonly effort?: string,
+    private readonly terminal: Terminal = new ProcessTerminal()) {
+    this.tui = new TuiMainScreen(terminal);
+    const home = homedir();
+    this.location = workspace === home || workspace.startsWith(home + "/") ? "~" + workspace.slice(home.length) : workspace;
+    // Links print their address; no hyperlinks or inline images from text the model wrote.
+    setCapabilityOverrides({ hyperlinks: false, images: null });
+    this.editor = new Editor(this.tui, { borderColor: muted, selectList: selectTheme }, { paddingX: 1 });
+    this.editor.disableSubmit = true;
+    this.editor.onSubmit = (text) => this.submit(text);
+    const header: Component = { render: (w) => ["  " + bold(truncateToWidth("Tack  ·  " + sanitize(this.location), Math.max(1, w - 2)))], invalidate() {} };
+    this.tui.addChild(header);
+    this.tui.addChild(new Spacer(1));
+    this.tui.addChild(this.conversation);
+    this.tui.addChild({ render: (w) => this.sceneLines(w), invalidate() {} });
+    this.tui.addChild(this.editor);
+    this.tui.addChild({ render: (w) => [this.footer(w)], invalidate() {} });
+    this.tui.addInputListener((data) => this.onInput(data));
+    this.tui.setFocus(this.editor);
+    this.tui.start();
+    this.raw.attach(process.stdin);
+    process.stdin.once("end", this.endInput);
+    process.once("exit", this.close);
+    process.once("SIGTERM", this.onSignal);
+  }
+
+  read(): Promise<string | null> {
+    if (this.closed) return Promise.resolve(null);
+    this.status = "Ready";
+    this.editor.disableSubmit = false;
+    return new Promise((resolve) => {
+      this.pending = resolve;
+      this.refresh();
+    });
+  }
+
+  approve(request: EscapeRequest): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    const gate = new ApprovalGate();
+    return new Promise((resolve) => {
+      const handle = this.tui.showOverlay(new ApprovalBox(request, gate), { anchor: "bottom-center", width: "100%", nonCapturing: true });
+      this.approval = {
+        gate, handle,
+        done: (approved) => {
+          handle.hide();
+          this.approval = undefined;
+          const mcp = request.kind === "mcp";
+          this.conversation.addChild(new Line(approved ? "  ✓ " : "  ✗ ",
+            approved ? (mcp ? "Approved: this call only" : "Approved: runs once, outside the sandbox") : (mcp ? "Denied: not called" : "Denied: the sandbox stays on"), muted));
+          this.refresh();
+          resolve(approved);
+        },
+      };
+      this.refresh();
+    });
+  }
+
+  event(event: AnimEvent): void {
+    this.state = reduce(this.state, event, performance.now());
+    this.refresh();
+  }
+
+  activity(text: string): void {
+    this.add(new Line("◆ ", sanitize(text), muted), true);
+  }
+
+  toolCall(call: ToolCall): void {
+    this.endStream();
+    const target = call.arguments.command ?? call.arguments.pattern ?? call.arguments.path ?? "";
+    const line = sanitize(`${call.name}  ${String(target)}`).replace(/\n/g, " ").slice(0, 200);
+    this.conversation.addChild({ render: (w) => ["  " + muted(truncateToWidth("◆ " + line, Math.max(1, w - 2)))], invalidate() {} });
+    this.refresh();
+  }
+
+  toolResult(result: ToolResult): void {
+    const output = sanitize(result.content);
+    this.add(new ToolEntry(toolSummary(result, output), output, result.is_error, () => this.expanded), true);
+  }
+
+  replyDelta(delta: string): void {
+    if (!this.streaming) {
+      const md = new Markdown("", 2, 0, markdownTheme);
+      this.conversation.addChild(md);
+      this.streaming = { md, raw: "" };
+    }
+    this.streaming.raw += delta;
+    this.streaming.md.setText(sanitize(this.streaming.raw));
+    this.refresh();
+  }
+
+  replyReset(): void {
+    if (!this.streaming) return;
+    this.conversation.removeChild(this.streaming.md);
+    this.streaming = undefined;
+    this.refresh();
+  }
+
+  reply(text: string): void {
+    const clean = sanitize(text);
+    if (this.streaming) {
+      this.streaming.md.setText(clean);
+      this.streaming = undefined;
+      this.conversation.addChild(new Spacer(1));
+      this.refresh();
+      return;
+    }
+    this.add(new Markdown(clean, 2, 0, markdownTheme), true);
+  }
+
+  meter(tokens: string, cost: string): void {
+    this.usage = tokens + " tokens" + (cost ? "  ·  " + cost : "");
+    this.refresh();
+  }
+
+  close = (): void => {
+    if (this.closed) return;
+    this.closed = true;
+    this.approval?.done(false);
+    this.ticking(0);
+    this.raw.detach(process.stdin);
+    process.stdin.off("end", this.endInput);
+    process.off("exit", this.close);
+    process.off("SIGTERM", this.onSignal);
+    this.tui.stop();
+  };
+
+  /** Text streamed before a tool call stays as it is, with a blank line after it. */
+  private endStream(): void {
+    if (!this.streaming) return;
+    this.streaming = undefined;
+    this.conversation.addChild(new Spacer(1));
+  }
+
+  private add(component: Component, spaced: boolean): void {
+    this.endStream();
+    this.conversation.addChild(component);
+    if (spaced) this.conversation.addChild(new Spacer(1));
+    this.refresh();
+  }
+
+  private refresh = (): void => {
+    if (!this.closed) this.tui.requestRender();
+  };
+
+  private submit(text: string): void {
+    const message = text.trim();
+    if (!this.pending || !message) return;
+    this.editor.setText("");
+    if (message === "/exit") { this.endInput(); return; }
+    this.editor.addToHistory(message);
+    this.editor.disableSubmit = true;
+    this.intro = false;
+    this.state = initialState(message, performance.now());
+    this.indicator = new Status(color);
+    this.conversation.addChild(new Line("❯ ", sanitize(message), accentBold));
+    this.status = "Working…";
+    const resolve = this.pending;
+    this.pending = undefined;
+    resolve(message);
+    this.refresh();
+  }
+
+  private onInput(data: string): { consume: true } | undefined {
+    if (this.approval) {
+      const r = this.approval.gate.key(data, this.raw.last);
+      if (r === "approve" || r === "deny") this.approval.done(r === "approve");
+      else this.refresh();
+      return { consume: true };
+    }
+    if (matchesKey(data, "ctrl+c")) { this.endInput(); return { consume: true }; }
+    if (matchesKey(data, "ctrl+d") && !this.editor.getText()) { this.endInput(); return { consume: true }; }
+    if (matchesKey(data, "ctrl+o")) {
+      this.expanded = !this.expanded;
+      this.tui.requestRender(true);
+      return { consume: true };
+    }
+    return undefined;
+  }
+
+  private endInput = (): void => {
+    this.approval?.done(false);
+    if (this.pending) {
+      const resolve = this.pending;
+      this.pending = undefined;
+      resolve(null);
+    } else process.kill(process.pid, "SIGINT");
+    this.close();
+  };
+
+  private onSignal = (signal: NodeJS.Signals): void => {
+    this.close();
+    if (!process.listenerCount(signal)) process.exit(signal === "SIGTERM" ? 143 : 130);
+  };
+
+  /** The animation band above the input: the intro, the chosen scene while working, or the landed pin. */
+  private sceneLines(width: number): string[] {
+    const now = performance.now();
+    const state = atTime(this.state, now);
+    const active = !!state.prompt;
+    const done = state.phase === "Done";
+    const slam = done && state.elapsed > 30_000;
+    const rows = this.terminal.rows || 24;
+    const rich = width >= 60 && rows >= 20 && this.settings.mode === "full" && color !== "plain";
+    const still = this.settings.reducedMotion || this.settings.mode === "off" || color === "plain";
+    let scene: Scene | undefined;
+    if (rich) {
+      if (this.intro || slam) scene = "tack";
+      else if (active && this.settings.scene && this.settings.scene !== "status") scene = this.settings.scene;
+    }
+    const moving = !!scene && !still && (!done || now - state.phase_started_at < 3400);
+    this.ticking(moving || (active && !done && !still) ? 1000 / 30 : active && !done ? 1000 : 0);
+    if (!scene) {
+      if (this.conversation.children.length || this.intro) return [];
+      // An empty chat shows the logo instead.
+      const pad = " ".repeat(Math.max(0, Math.floor((width - 23) / 2)));
+      return width >= 25 ? ["", ...logo.map((l) => pad + accentBold(l)), ""] : [];
+    }
+    const bandRows = this.intro ? Math.max(4, rows - 8) : Math.max(4, Math.floor(rows / 3));
+    return this.scenes.draw(scene, state, now, width, bandRows, color, still, slam);
+  }
+
+  private footer(width: number): string {
+    const state = atTime(this.state, performance.now());
+    if (state.prompt) {
+      const still = this.settings.reducedMotion || this.settings.mode === "off" || color === "plain";
+      const line = this.indicator.draw(state, Math.floor((performance.now() - state.run_started_at) * 0.03), still || state.phase === "Done");
+      if (visibleWidth(line) <= width) return line;
+    }
+    const details = [sanitize(this.model), this.effort && sanitize(this.effort), this.usage].filter(Boolean).join("  ·  ");
+    const keys = this.pending ? "Enter send · Shift+Enter newline · ↑ history · Ctrl+O output · /exit" : "Ctrl+O output · Ctrl+C quit";
+    return " " + muted(truncateToWidth(`${this.status}  ·  ${details}  ·  ${keys}`, Math.max(1, width - 1)));
+  }
+
+  private ticking(period: number): void {
+    if (period === this.period) return;
+    this.stopClock?.();
+    this.period = period;
+    this.stopClock = period ? frameClock(this.refresh, period) : undefined;
+  }
+}

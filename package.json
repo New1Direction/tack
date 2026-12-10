@@ -1,12 +1,17 @@
 {
   "name": "tack",
   "description": "A minimal terminal coding harness for frontier models.",
-  "repository": { "type": "git", "url": "https://github.com/New1Direction/tack.git" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/New1Direction/tack.git"
+  },
   "version": "0.3.0",
   "type": "module",
   "private": true,
   "license": "MIT",
-  "bin": { "tack": "src/index.ts" },
+  "bin": {
+    "tack": "src/index.ts"
+  },
   "scripts": {
     "start": "bun run src/index.ts",
     "test": "bun test",
@@ -15,5 +20,8 @@
   "devDependencies": {
     "@types/bun": "latest",
     "typescript": "^5.6.0"
+  },
+  "dependencies": {
+    "@earendil-works/pi-tui": "1.9.1"
   }
 }

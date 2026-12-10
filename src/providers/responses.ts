@@ -1,4 +1,4 @@
-import type { Message, ModelResponse, Provider, ProviderName, ToolCall, ToolDefinition } from "../types.ts";
+import type { Message, ModelResponse, Provider, ProviderName, StreamHandlers, ToolCall, ToolDefinition } from "../types.ts";
 import type { CacheTtl } from "../cache-policy.ts";
 import { fetchWithRetry, HttpError, readSse, type RetryOptions } from "./http.ts";
 
@@ -121,7 +121,7 @@ export class ResponsesProvider implements Provider {
     private readonly baseUrl = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
   ) {}
 
-  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, onTokens?: (delta: number) => void): Promise<ModelResponse> {
+  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse> {
     const body = JSON.stringify({
       model: this.model,
       reasoning: effort === undefined ? undefined : { effort },
@@ -173,9 +173,10 @@ export class ResponsesProvider implements Provider {
             continue;
           }
           const type = payload.type ?? ev.event;
-          if (onTokens && (type === "response.output_text.delta" || type === "response.function_call_arguments.delta") && payload.delta) {
+          if ((type === "response.output_text.delta" || type === "response.function_call_arguments.delta") && payload.delta) {
             // SSE text chunks can span token boundaries. Exact billing stays in response.usage.
-            onTokens(payload.logprobs?.length || Buffer.byteLength(payload.delta) / 4);
+            stream?.onTokens?.(payload.logprobs?.length || Buffer.byteLength(payload.delta) / 4);
+            if (type === "response.output_text.delta") stream?.onText?.(payload.delta);
           }
           if (type === "response.completed" || type === "response.incomplete") final = payload.response ?? null;
           else if (type === "response.failed") {
@@ -191,6 +192,7 @@ export class ResponsesProvider implements Provider {
       if (final) return parseResponse(final);
       if (streamAttempt >= 2) throw new Error(`${this.name}: stream ended without response.completed (3 attempts)`);
       this.opts.onRetry?.({ attempt: streamAttempt + 1, waitMs: 1000, reason: "stream ended early" });
+      stream?.onRestart?.();
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
