@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { emitKeypressEvents, type Key } from "node:readline";
+import type { ToolCall, ToolResult } from "./types.ts";
 
 const { stdin, stdout } = process;
 const reset = "\x1b[0m";
@@ -37,13 +38,30 @@ function clip(text: string, width: number, keepEnd = false): string {
   return keepEnd ? "…" + kept.reverse().join("") : kept.join("") + "…";
 }
 
-type Entry = { label: string; text: string; style: string };
+type Entry = { label: string; text: string; style: string; toolCall?: boolean; output?: string };
+
+function toolSummary(result: ToolResult, output: string): string {
+  const lines = output.split("\n");
+  let status = "";
+  if (result.name === "bash" && lines[0]?.startsWith("exit_code: ")) {
+    status = lines.shift()!.slice("exit_code: ".length);
+    const counts = /^ *(\d+) pass\n(?: *\d+ (?:skip|todo)\n)* *(\d+) fail$/m.exec(output);
+    if (counts) {
+      const summary = `${counts[1]} passed, ${counts[2]} failed`;
+      return status === "0" ? summary : `exit ${status} · ${summary}`;
+    }
+  }
+  const detail = lines.map(line => line.trim()).find(line => line && line !== "--- stdout ---" && line !== "--- stderr ---");
+  if (status) return detail ? `exit ${status} · ${detail}` : `exit ${status}`;
+  return detail || (result.is_error ? "Tool failed" : "No output");
+}
 
 export class TerminalChat {
   private entries: Entry[] = [];
   private wrapped: string[] = [];
   private wrappedCount = 0;
   private wrappedWidth = 0;
+  private showToolOutput = false;
   private history: string[] = [];
   private historyIndex = 0;
   private draft = "";
@@ -85,6 +103,18 @@ export class TerminalChat {
 
   activity(text: string): void {
     this.entries.push({ label: "◆ ", text: plain(text), style: muted });
+    this.refresh();
+  }
+
+  toolCall(call: ToolCall): void {
+    const target = call.arguments.command ?? call.arguments.pattern ?? call.arguments.path ?? "";
+    this.entries.push({ label: "◆ ", text: plain(`${call.name}  ${String(target).slice(0, 140)}`), style: muted, toolCall: true });
+    this.refresh();
+  }
+
+  toolResult(result: ToolResult): void {
+    const output = plain(result.content);
+    this.entries.push({ label: result.is_error ? "  ✗ " : "  ↳ ", text: toolSummary(result, output), style: muted, output });
     this.refresh();
   }
 
@@ -134,6 +164,12 @@ export class TerminalChat {
     if (key.name === "paste-start") { this.pasting = true; return; }
     if (key.name === "paste-end") { this.pasting = false; return; }
     if (key.ctrl && key.name === "c" && !this.pasting) { this.endInput(); return; }
+    if (key.ctrl && key.name === "o" && !this.pasting) {
+      this.showToolOutput = !this.showToolOutput;
+      this.wrappedWidth = 0;
+      this.refresh();
+      return;
+    }
     if (key.name === "pageup" || key.name === "pagedown") {
       const step = Math.max(1, (stdout.rows || 24) - 8);
       this.scroll = Math.max(0, this.scroll + (key.name === "pageup" ? step : -step));
@@ -192,10 +228,15 @@ export class TerminalChat {
     }
     while (this.wrappedCount < this.entries.length) {
       const entry = this.entries[this.wrappedCount++]!;
-      for (const line of wrap(entry.label + entry.text, width)) {
+      const summary = entry.label + entry.text;
+      const lines = entry.output === undefined ? wrap(summary, width) : [clip(summary, width)];
+      for (const line of lines) {
         this.wrapped.push("  " + entry.style + line + reset);
       }
-      this.wrapped.push("");
+      if (this.showToolOutput && entry.output) {
+        for (const line of wrap(entry.output, Math.max(1, width - 4))) this.wrapped.push("      " + line);
+      }
+      if (!entry.toolCall) this.wrapped.push("");
     }
     return this.wrapped;
   }
@@ -238,7 +279,8 @@ export class TerminalChat {
       const placeholder = !this.input.length && this.pending ? muted + clip("Ask Tack…", inner) + reset : "";
       rows.push((i ? "   " : " " + accent + "❯" + reset + " ") + value + placeholder);
     }
-    rows.push(rule, " " + muted + clip(this.status + (this.pending ? "  ·  Enter send   Esc clear   ↑ history   PgUp/PgDn scroll   /exit quit" : "  ·  Ctrl+C quit"), width - 1) + reset);
+    const outputHint = this.showToolOutput ? "Ctrl+O collapse" : "Ctrl+O expand";
+    rows.push(rule, " " + muted + clip(this.status + "  ·  " + outputHint + (this.pending ? "   Enter send   Esc clear   ↑ history   PgUp/PgDn scroll   /exit quit" : "   Ctrl+C quit"), width - 1) + reset);
     stdout.write("\x1b[?25l\x1b[H" + rows.slice(0, height).map(line => line + "\x1b[K").join("\r\n")
       + (this.pending ? `\x1b[${Math.min(height, inputAt + cursorRow - firstInput + 1)};${Math.min(width, cursorCol + 4)}H\x1b[?25h` : ""));
   }
