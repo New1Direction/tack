@@ -7,6 +7,7 @@ import { atTime, initialState, logo, reduce, type AnimEvent, type Scene } from "
 import { homedir } from "node:os";
 import { emitKeypressEvents, type Key } from "node:readline";
 import type { ToolCall, ToolResult } from "./types.ts";
+import type { EscapeRequest } from "./tools.ts";
 
 const { stdin, stdout } = process;
 const reset = "\x1b[0m";
@@ -72,6 +73,8 @@ export class TerminalChat {
   private status = "Ready";
   private usage = "";
   private pending?: (text: string | null) => void;
+  /** Set while a request to run a command outside the sandbox waits for y or n. */
+  private approval?: (approved: boolean) => void;
   private closed = false;
   private frame?: ReturnType<typeof setImmediate>;
   private readonly wasRaw = stdin.isRaw;
@@ -126,6 +129,24 @@ export class TerminalChat {
     });
   }
 
+  /** Asks the person to approve one command outside the sandbox. Only typing "yes" and Enter approves. */
+  approve(request: EscapeRequest): Promise<boolean> {
+    if (this.closed) return Promise.resolve(false);
+    this.entries.push({ label: "⚠ ", text: plain(`Run outside the sandbox: ${request.command}\nReason: ${request.reason}\nIn: ${request.cwd}`), style: accent + bold });
+    this.status = "Run this outside the sandbox?  Type yes and press Enter to approve   Enter or Esc denies";
+    this.setInput("");
+    return new Promise(resolve => {
+      this.approval = (approved) => {
+        this.approval = undefined;
+        this.entries.push({ label: approved ? "  ✓ " : "  ✗ ", text: approved ? "Approved: runs once, outside the sandbox" : "Denied: the sandbox stays on", style: muted });
+        this.status = "Working…";
+        this.refresh();
+        resolve(approved);
+      };
+      this.refresh();
+    });
+  }
+
   activity(text: string): void {
     this.entries.push({ label: "◆ ", text: plain(text), style: muted });
     this.refresh();
@@ -154,6 +175,7 @@ export class TerminalChat {
   }
 
   private endInput = () => {
+    this.approval?.(false);
     if (this.pending) this.pending(null);
     else process.kill(process.pid, "SIGINT");
     this.close();
@@ -167,6 +189,7 @@ export class TerminalChat {
 
   close = () => {
     if (this.closed) return;
+    this.approval?.(false);
     this.closed = true;
     this.ticking(0);
     if (this.frame) clearImmediate(this.frame);
@@ -190,6 +213,20 @@ export class TerminalChat {
     if (key.name === "paste-start") { this.pasting = true; return; }
     if (key.name === "paste-end") { this.pasting = false; return; }
     if (key.ctrl && key.name === "c" && !this.pasting) { this.endInput(); return; }
+    // While an approval waits, only typing "yes" then Enter approves. Pasted text is ignored.
+    if (this.approval) {
+      if (this.pasting) return;
+      if (key.name === "return" || key.name === "enter" || key.name === "escape") {
+        const approved = key.name !== "escape" && this.input.join("").trim().toLowerCase() === "yes";
+        this.setInput("");
+        this.approval(approved);
+        return;
+      }
+      if (key.name === "backspace" && this.cursor) this.input.splice(--this.cursor, 1);
+      else if (value && !key.ctrl && !key.meta && plain(value)) this.input.splice(this.cursor++, 0, plain(value));
+      this.refresh();
+      return;
+    }
     if (key.ctrl && key.name === "o" && !this.pasting) {
       this.showToolOutput = !this.showToolOutput;
       this.wrappedWidth = 0;

@@ -55,6 +55,8 @@ The transcript supports local images through references such as `<image path="sc
 tack verify ".harness/runs/<id>/log/execution.log.jsonl"
 ```
 
+Before an entry is hashed, Tack replaces known secret formats (API keys, tokens, private keys, seed phrases) with a `[REDACTED:kind]` marker. The entry records the kind and a short fingerprint, never the secret. A secret that a command prints still reaches the model during that run; scrubbing keeps it out of the stored log. Earlier runs under `.harness/runs` are read-only to the model, so it can search them but not rewrite them. [Patterns](src/redact.ts)
+
 Tack writes a receipt in its private config directory when the run finishes. Verification binds the exact log bytes to their original location. For a copied, older, or unfinished log, `verify --chain-only` checks internal consistency. Anyone who controls both the log and the host receipt store controls this local check.
 
 ### Trim working context
@@ -68,11 +70,17 @@ jq 'select(.seq == 12) | {arguments, output}' "$TACK_LOG"
 
 `c12` shortens long string arguments, including both sides of a whole-file edit. `r12` replaces the result body with a log pointer. The command validates every ID and atomically replaces the transcript. From another terminal, supply `--transcript FILE`. Use `--no-cut` for a run without the command or its prompt guidance.
 
+`--cut-nudge` reminds the model once context reaches 40,000 tokens, listing the three largest blocks it has already seen and the exact command to cut them. It repeats after each further 30,000 tokens, at most three times. `--compact-at <tokens>` takes the other approach: past that size, Tack has the model summarize older turns and keeps the last ~20,000 tokens as they were.
+
 Cut for context space or focus. A deep edit invalidates the cached prefix from that block onward. At $2.50 per million cache-write tokens, rebuilding a 100k-token suffix costs about $0.25. Removing 5k cached tokens at $0.10 per million saves about $0.0005 per later turn. Batch recent blocks while the suffix is short.
 
 ## Sandbox and run limits
 
 Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata, home tool installations and the execution log are read-only. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](src/sandbox.ts)
+
+While the sandbox is on, the model can ask to run one command outside it with the `bash_outside_sandbox` tool, giving a reason. In a chat, Tack shows the command and reason and waits: type `yes` and press Enter to approve that one command. Anything else denies it, including Enter alone, Esc or pasted text. Unattended runs deny every request unless started with `--approve-unsandboxed`. The log records each request and decision before anything runs.
+
+In a chat you can also type `/sandbox off` to run without the sandbox for a while, `/sandbox on` to restore it, and `/sandbox` to see which is in force. Tack handles these itself and logs each change; the model is told, but never sees the command and cannot send it. Nothing the model does can turn the sandbox off.
 
 Use `--network` to allow tool networking for a run. The legacy `--sandbox log` setting now uses workspace restrictions. Explicitly passing `--sandbox none --network` gives shell commands the host user's filesystem and network access.
 
@@ -117,6 +125,14 @@ bun run typecheck
 
 On restricted hosts, the suite reports skips for tests that require loopback listeners or an OS sandbox. Use `TACK_REQUIRE_INTEGRATION=1 bun test` for a release check. This makes missing host capabilities fail the run.
 
-Run `bun eval/cut.ts` on a sandbox-capable host signed in to ChatGPT to compare cut disabled, cut enabled, and cut enabled with a one-time meter nudge at 60,000 input tokens. Five matched trials per task and arm give 30 subscription runs. Each session starts with a reproducible handoff of real tool outputs and a whole-file edit. One task repairs a migration program. The other releases 32 incident investigations in sequence. The staged workload measures behavior under sustained context pressure.
+### Context evaluation
 
-The runner records per-run peak input context, turns that shortened blocks, nudge delivery, cache counters, graded outputs, and API-equivalent cost. It reports median, quartiles, and range separately for each task and arm. Completed trial results can be reused with `bun eval/cut.ts --resume DIR`. Responses journals preserve an omitted cache counter as `null` in `model_turn.reported_cache`. An explicit zero means the endpoint reported zero for that request.
+`bun eval/cut.ts` compares three ways of handling a growing context on a sandbox-capable host: no cutting (`off`), cutting with the nudge (`nudge`), and automatic summarizing at 40,000 tokens (`summary`). Each trial gets the same seeded workspace in every arm. The evidence is staged as files, so context grows from what the model chooses to read. One task releases 16 incident investigations in sequence; the other repairs a migration program.
+
+The defaults are a small pilot: one `incidents` trial per arm on `chatgpt-sub`, with `--max-cost 3` per trial. Use `--trials`, `--tasks`, `--provider`, `--model` and `--max-cost` to change them. The `--max-cost` limit is enforced for API-key providers only. Each result records outcome, peak context, cut blocks, nudge turns, summaries, cache-hit turns and API-equivalent cost; the summary reports pass rate per task and arm. Trials stopped by a turn, time or cost limit are counted as `limit`, and interrupted trials as `aborted`. Neither counts toward the pass rate.
+
+Rerun with `--resume DIR` to reuse finished trials, for example to add trials with `--trials 3`. Resume refuses a directory started with a different provider, model, cost limit or eval protocol. Responses journals preserve an omitted cache counter as `null` in `model_turn.reported_cache`. An explicit zero means the endpoint reported zero for that request.
+
+## License
+
+[MIT](LICENSE)
