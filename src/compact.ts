@@ -7,8 +7,17 @@
 import { HEADER_RE, PIN_END } from "./transcript.ts";
 import { readTranscript, replaceTranscript, withTranscriptLock } from "./transcript-file.ts";
 
-/** Recent context kept verbatim, as in pi's default (keepRecentTokens 20k). */
+/** Recent context kept verbatim at most, as in pi's default (keepRecentTokens 20k). */
 export const KEEP_RECENT_TOKENS = 20_000;
+/**
+ * Tokens to keep verbatim when summarizing at `compactAt`. Pi summarizes near a full
+ * window, where 20k is small. At a low threshold, keeping 20k leaves almost no room,
+ * so it summarized again every few turns (seen live: 5 summaries in 17 turns at 40k).
+ * A quarter of the threshold leaves about three quarters of it to grow into.
+ */
+export function keepRecentTokens(compactAt: number): number {
+  return Math.min(KEEP_RECENT_TOKENS, Math.floor(compactAt / 4));
+}
 /** The same four-bytes-per-token estimate the cut command uses. */
 export const BYTES_PER_TOKEN = 4;
 

@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { join, resolve } from "node:path";
 import { cutCommand, largestBlocks } from "./cut.ts";
 import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
-import { BYTES_PER_TOKEN, compactTranscript, KEEP_RECENT_TOKENS, SUMMARY_PROMPT } from "./compact.ts";
+import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } from "./compact.ts";
 import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
@@ -21,13 +21,15 @@ import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
 
-export function buildSystemPrompt(logPath: string, transcriptPath: string, tools: ToolDefinition[], interactive = false, cutEnabled = true): string {
+export function buildSystemPrompt(logPath: string, transcriptPath: string, tools: ToolDefinition[], interactive = false, cutEnabled = true, shell = true): string {
   const toolsList = tools.map((t) => t.name).join(", ");
   return `You are a coding agent in a minimal runtime. A loop sends you this context, executes your tool calls, and appends their results. You choose the approach.
 Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enforces permissions and resource limits.
 The execution log at ${logPath} is read-only and records every tool call and its full result. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
 Your editable context lives at ${transcriptPath}. Your version is sent next turn. The task block at the top is pinned. The execution log remains independent of context edits. To view an image, add ${IMAGE_PART_SYNTAX} to the transcript.
-${cutEnabled ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Recover originals with jq from "$TACK_LOG".' : ''}
+${!cutEnabled ? '' : shell
+    ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Recover originals with jq from "$TACK_LOG".'
+    : 'For room or focus, use the cut tool: {"list": true} shows blocks (chars, estimated suffix tokens), {"blocks": ["r8", "c12"]} cuts them. Batch recent large results. Deep cuts rebuild any cached suffix. Recover originals by reading the execution log.'}
 After each turn, a meter reports turn, context size, tokens, cost and elapsed time.
 ${interactive
     ? "You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
@@ -60,8 +62,9 @@ Options
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
   --cut-nudge            From 40k tokens, suggest cutting the 3 largest older blocks (again every +30k, at most 3 times)
   --no-cut               Disable the cut command and its prompt guidance
-  --compact-at <tokens>  Once context reaches this, summarize older turns and keep the last ~20k tokens
+  --compact-at <tokens>  Once context reaches this, summarize older turns and keep the last quarter of it (at most 20k tokens)
   --network              Enable tool network access (default off)
+  --no-shell             Only read and edit (plus a cut tool): no bash, search or commands outside the sandbox
   --approve-unsandboxed  Unattended runs only: approve every request to run a command outside the sandbox.
                          Without it they are denied. In a terminal chat you are always asked.
   --no-network           Explicitly disable tool network access
@@ -122,6 +125,7 @@ async function main(): Promise<number> {
       "no-cut": { type: "boolean" },
       "compact-at": { type: "string" },
       network: { type: "boolean" },
+      "no-shell": { type: "boolean" },
       "approve-unsandboxed": { type: "boolean" },
       "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
@@ -253,7 +257,9 @@ export async function run(values: Values, task: string, chat?: Chat,
   const approveEscape: ToolRuntimeOptions["approveEscape"] = chat?.approve
     ? async (request) => ({ approved: await chat.approve!(request), by: "user" })
     : values["approve-unsandboxed"] ? async () => ({ approved: true, by: "flag" }) : undefined;
+  const shell = !values["no-shell"];
   const runtime = new ToolRuntime({
+    shell,
     approveEscape,
     workspace,
     log,
@@ -276,7 +282,7 @@ export async function run(values: Values, task: string, chat?: Chat,
       }
     },
   });
-  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat, !values["no-cut"]);
+  const systemPrompt = buildSystemPrompt(log.path, transcript.path, runtime.definitions, !!chat, !values["no-cut"], shell);
   const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
@@ -289,7 +295,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     workspace,
     task,
     sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network,
-      escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny" },
+      escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny", shell },
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
     warnings,
     system_prompt: systemPrompt,
@@ -367,9 +373,9 @@ export async function run(values: Values, task: string, chat?: Chat,
     cost += estimateCostUsd(model, u, priceOverride) ?? 0;
   };
   /** Summarizes older turns when context passes --compact-at. A failed summary is logged and the run goes on. */
-  const compact = async (turn: number, contextNow: number) => {
+  const compact = async (turn: number, contextNow: number, threshold: number) => {
     try {
-      const done = await compactTranscript(transcript.path, KEEP_RECENT_TOKENS * BYTES_PER_TOKEN, async (head) => {
+      const done = await compactTranscript(transcript.path, keepRecentTokens(threshold) * BYTES_PER_TOKEN, async (head) => {
         const r = await provider.call(SUMMARY_PROMPT, [{ role: "user", content: [{ type: "text", text: head }] }], [], effort);
         addUsage(r.usage);
         log.append({ event: "compaction_call", turn, usage: r.usage });
@@ -508,12 +514,12 @@ export async function run(values: Values, task: string, chat?: Chat,
       // Only blocks the model has already seen: not this turn's results.
       const biggest = largestBlocks(transcript.path, NUDGE_BLOCKS, seq => turnOf(seq) < turn);
       if (biggest.length) {
-        transcript.appendNotes([cutNudge(contextNow, biggest)]);
+        transcript.appendNotes([cutNudge(contextNow, biggest, shell)]);
         log.append({ event: "cut_nudge", turn, context_tokens: contextNow, blocks: biggest });
         nudgedAt.push(contextNow);
       }
     }
-    if (compactAt !== undefined && contextTokens(resp.usage) >= compactAt) await compact(turn, contextTokens(resp.usage));
+    if (compactAt !== undefined && contextTokens(resp.usage) >= compactAt) await compact(turn, contextTokens(resp.usage), compactAt);
     if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
     else progress!.message(`[meter] ${meter}`);
 
