@@ -114,7 +114,33 @@ What an extension can and can't do:
 - **Every call runs in its own OS sandbox, even when the run uses `--sandbox none`.** In it, every run's log and the receipts are read-only or hidden, `~/.config/tack` is hidden, and the workspace has the same access as the model's commands. The network is off unless the manifest says `"network": true`.
 - An extension gets a clean environment: `PATH`, `HOME`, the locale, a scratch `TMPDIR`, `TACK_EXTENSION_DIR` and `TACK_WORKSPACE`. No API keys and none of Tack's own variables.
 - The protocol has no way to change the sandbox, write the log or the transcript. Tool calls are logged like any other tool call; chat commands are logged as `extension_command` and their output is shown to you, not sent to the model.
+- An extension that needs a credential names it: `"secrets": ["GITHUB_TOKEN"]`. Store it once with `tack secret set GITHUB_TOKEN` (the value is read from stdin into `~/.config/tack/secrets`, mode 600). Only extensions and MCP servers that name a secret get it, in their environment; the model's commands never do, and its value is scrubbed from the log. An extension whose secret isn't set is not loaded.
 - Without an OS sandbox (no `sandbox-exec` or bubblewrap), extensions are not loaded. `--no-extensions` skips them.
+
+## MCP servers
+
+```sh
+tack mcp add github --policy ask --network --secret GITHUB_TOKEN --description "GitHub issues and PRs" -- github-mcp-server stdio
+printf %s "$TOKEN" | tack secret set GITHUB_TOKEN
+tack mcp list            # tack mcp remove <name>
+```
+
+The model uses MCP tools as commands in its own sandbox, not as tool schemas in every request. The prompt lists only the servers' names and descriptions:
+
+```sh
+tack mcp                                         # list servers
+tack mcp github                                  # list github's tools and their arguments
+tack mcp github list_issues --json '{"repo": "o/r"}'   # call one (or give the JSON on stdin)
+```
+
+How a call works and what a server can reach:
+
+- The command hands its request to Tack through the run folder. Tack, outside the sandbox, checks the server's policy, calls the server, records the call in the sealed log as `mcp_call`, and returns the result.
+- **Policy:** `allow` runs the call; `ask` asks you to type `yes` for each call, as for a command outside the sandbox (unattended runs deny unless started with `--approve-unsandboxed`); `deny` refuses without starting the server.
+- **Every server runs in its own OS sandbox,** with the extension profile: logs and receipts read-only or hidden, `~/.config/tack` hidden, the workspace as for the model's commands, network only with `--network`. Keep server programs outside `~/.config/tack`, which servers can't read either.
+- A server gets a clean environment with only the secrets it names. Servers can't see each other's secrets, and the model's commands see none.
+- Servers start on first use and stop when the run ends. Requests from a server back to the client (sampling, roots, elicitation) are refused.
+- MCP needs the OS sandbox and the shell: without either, servers are not offered. `--no-mcp` skips them.
 
 ## Resume or branch a run
 

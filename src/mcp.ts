@@ -1,0 +1,415 @@
+/**
+ * MCP servers, dogu-style. The model calls a server's tools as a command inside its own sandbox:
+ *
+ *   tack mcp                       list servers
+ *   tack mcp <server>              list the server's tools and their arguments
+ *   tack mcp <server> <tool> --json '<arguments>'   (or the JSON on stdin)
+ *
+ * The command writes a request into the run's requests/mcp folder and waits for the reply. Tack, outside
+ * the sandbox, checks the server's policy (allow, ask, deny), talks to the server, logs the call in the
+ * sealed log and writes the reply. The model never talks to a server directly.
+ *
+ * Every server runs in its own sandbox (as an extension does: logs and receipts read-only or hidden,
+ * ~/.config/tack hidden, network only if allowed) with a clean environment holding only its own secrets.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isolatedEnv, isolatedSpec, parseSecretNames } from "./extensions.ts";
+import type { ExecutionLog } from "./log.ts";
+import { configDir } from "./paths.ts";
+import { killGroup } from "./proc.ts";
+import { requestsDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
+import { readSecrets } from "./secrets.ts";
+import type { EscapeDecision, EscapeRequest } from "./tools.ts";
+
+export type McpPolicy = "allow" | "ask" | "deny";
+const POLICIES: readonly McpPolicy[] = ["allow", "ask", "deny"];
+
+export interface McpServerConfig {
+  command: string[];
+  description: string;
+  network: boolean;
+  policy: McpPolicy;
+  secrets: string[];
+}
+
+const SERVER_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
+const RESERVED_NAMES = new Set(["add", "list", "remove"]);
+const PROTOCOL_VERSION = "2025-06-18";
+const START_TIMEOUT_MS = 30_000;
+const CALL_TIMEOUT_MS = 120_000;
+/** How long the model's command waits for a reply; covers an approval the person has to type. */
+const REPLY_WAIT_MS = 15 * 60_000;
+const POLL_MS = 100;
+const MAX_STDERR = 4096;
+
+export const mcpConfigPath = (): string => join(configDir(), "mcp.json");
+const mcpRequests = (logDir: string) => join(requestsDir(logDir), "mcp");
+
+/** Validates one server entry from mcp.json. */
+export function parseServer(name: string, raw: unknown): McpServerConfig {
+  if (!SERVER_NAME_RE.test(name) || RESERVED_NAMES.has(name)) throw new Error(`server name ${name} must be lowercase letters, digits and dashes, and not add, list or remove`);
+  const o = (raw ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(o.command) || !o.command.length || !o.command.every((c) => typeof c === "string" && c)) throw new Error(`${name}: command must be a non-empty list of strings`);
+  const policy = (o.policy ?? "ask") as McpPolicy;
+  if (!POLICIES.includes(policy)) throw new Error(`${name}: policy must be allow, ask or deny`);
+  if (o.network !== undefined && typeof o.network !== "boolean") throw new Error(`${name}: network must be true or false`);
+  return {
+    command: o.command as string[],
+    description: typeof o.description === "string" ? o.description.slice(0, 160) : "",
+    network: o.network === true,
+    policy,
+    secrets: parseSecretNames(o.secrets),
+  };
+}
+
+export function loadMcpConfig(path = mcpConfigPath()): Record<string, McpServerConfig> {
+  if (!existsSync(path)) return {};
+  const raw = JSON.parse(readFileSync(path, "utf8")) as { servers?: Record<string, unknown> };
+  return Object.fromEntries(Object.entries(raw.servers ?? {}).map(([n, v]) => [n, parseServer(n, v)]));
+}
+
+function saveMcpConfig(servers: Record<string, McpServerConfig>): void {
+  mkdirSync(configDir(), { recursive: true, mode: 0o700 });
+  writeFileSync(mcpConfigPath(), JSON.stringify({ servers }, null, 2) + "\n", { mode: 0o600 });
+  chmodSync(mcpConfigPath(), 0o600);
+}
+
+const MCP_USAGE = `usage:
+  tack mcp add <name> [--policy allow|ask|deny] [--network] [--secret NAME]... [--description TEXT] -- <command> [args...]
+  tack mcp list
+  tack mcp remove <name>
+`;
+
+/** Server management, run by the person outside a run. */
+export function mcpConfigCli(args: string[]): number {
+  const [op, name] = args;
+  const servers = loadMcpConfig();
+  if (op === "list" && args.length === 1) {
+    const lines = Object.entries(servers).map(([n, s]) =>
+      `${n}  policy=${s.policy}  network=${s.network ? "on" : "off"}${s.secrets.length ? `  secrets=${s.secrets.join(",")}` : ""}\n  ${s.command.join(" ")}${s.description ? `\n  ${s.description}` : ""}\n`);
+    process.stdout.write(lines.join("") || "no MCP servers (tack mcp add <name> -- <command>)\n");
+    return 0;
+  }
+  if (op === "remove" && name && args.length === 2) {
+    if (!servers[name]) throw new Error(`no MCP server named ${name}`);
+    const { [name]: _, ...rest } = servers;
+    saveMcpConfig(rest);
+    process.stdout.write(`removed ${name}\n`);
+    return 0;
+  }
+  if (op === "add" && name) {
+    const dash = args.indexOf("--");
+    if (dash < 0 || dash === args.length - 1) throw new Error("give the server's command after --");
+    const opts = args.slice(2, dash);
+    const entry: Record<string, unknown> = { command: args.slice(dash + 1), secrets: [] as string[] };
+    for (let i = 0; i < opts.length; i++) {
+      const o = opts[i];
+      if (o === "--network") entry.network = true;
+      else if (o === "--policy") entry.policy = opts[++i];
+      else if (o === "--secret") (entry.secrets as string[]).push(opts[++i] ?? "");
+      else if (o === "--description") entry.description = opts[++i];
+      else throw new Error(`unknown option ${o}\n${MCP_USAGE}`);
+    }
+    const server = parseServer(name, entry);
+    saveMcpConfig({ ...servers, [name]: server });
+    process.stdout.write(`added ${name} (policy ${server.policy}, network ${server.network ? "on" : "off"})\n`);
+    const missing = server.secrets.filter((s) => { try { readSecrets([s]); return false; } catch { return true; } });
+    if (missing.length) process.stdout.write(`set its secrets before use: ${missing.map((s) => `tack secret set ${s}`).join("; ")}\n`);
+    return 0;
+  }
+  process.stderr.write(MCP_USAGE);
+  return 2;
+}
+
+interface McpTool { name: string; description?: string; inputSchema?: unknown }
+
+/** One running MCP server: a long-lived stdio process in its own sandbox, speaking JSON-RPC lines. */
+class McpServer {
+  private proc?: ChildProcess;
+  private starting?: Promise<void>;
+  private nextId = 1;
+  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: Timer }>();
+  private buf = "";
+  private stderr = "";
+  private tools?: McpTool[];
+
+  constructor(readonly name: string, readonly config: McpServerConfig, private readonly run: SandboxSpec) {}
+
+  get started(): boolean { return !!this.proc; }
+
+  private start(): Promise<void> {
+    this.starting ??= this.spawnAndInit();
+    return this.starting;
+  }
+
+  private async spawnAndInit(): Promise<void> {
+    const spec = isolatedSpec(this.run, this.config.network);
+    const argv = wrapCommand(spec, this.config.command);
+    const proc = spawn(argv[0]!, argv.slice(1), {
+      cwd: spec.workspace, env: isolatedEnv(spec, readSecrets(this.config.secrets)), stdio: ["pipe", "pipe", "pipe"], detached: true,
+    });
+    this.proc = proc;
+    proc.stdout!.setEncoding("utf8").on("data", (chunk: string) => this.onData(chunk));
+    proc.stderr!.setEncoding("utf8").on("data", (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_STDERR); });
+    proc.stdin!.on("error", () => { /* reported through the exit handler */ });
+    proc.on("exit", (code, signal) => this.failAll(new Error(`server ${this.name} exited (${signal ?? code})${this.stderr.trim() ? `: ${this.stderr.trim().slice(-800)}` : ""}`)));
+    proc.on("error", (e) => this.failAll(new Error(`server ${this.name} could not start: ${e.message}`)));
+    await this.request("initialize", {
+      protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "tack", version: "0" },
+    }, START_TIMEOUT_MS);
+    this.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  }
+
+  private onData(chunk: string): void {
+    this.buf += chunk;
+    let nl: number;
+    while ((nl = this.buf.indexOf("\n")) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (!line) continue;
+      let msg: { id?: unknown; result?: unknown; error?: { message?: string }; method?: string };
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (typeof msg.id === "number" && this.pending.has(msg.id) && !msg.method) {
+        const p = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.error) p.reject(new Error(msg.error.message ?? "server error"));
+        else p.resolve(msg.result);
+      } else if (msg.method && msg.id !== undefined) {
+        // Requests from the server (sampling, roots, elicitation) are not offered.
+        this.send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "not supported by this client" } });
+      }
+    }
+  }
+
+  private send(msg: unknown): void {
+    this.proc?.stdin?.write(JSON.stringify(msg) + "\n");
+  }
+
+  private request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`server ${this.name} did not answer ${method} within ${timeoutMs / 1000}s`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.send({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  private failAll(e: Error): void {
+    for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(e); }
+    this.pending.clear();
+    this.proc = undefined;
+    this.starting = undefined;
+    this.tools = undefined;
+  }
+
+  async listTools(): Promise<McpTool[]> {
+    await this.start();
+    if (this.tools) return this.tools;
+    const tools: McpTool[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = (await this.request("tools/list", cursor ? { cursor } : {}, CALL_TIMEOUT_MS)) as { tools?: McpTool[]; nextCursor?: string };
+      tools.push(...(r.tools ?? []));
+      cursor = r.nextCursor;
+    } while (cursor);
+    this.tools = tools;
+    return tools;
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+    await this.start();
+    const r = (await this.request("tools/call", { name, arguments: args }, CALL_TIMEOUT_MS)) as {
+      content?: Array<Record<string, unknown>>; structuredContent?: unknown; isError?: boolean;
+    };
+    const parts = (r.content ?? []).map((c) => {
+      if (c.type === "text") return String(c.text ?? "");
+      if (c.type === "resource") {
+        const res = (c.resource ?? {}) as Record<string, unknown>;
+        return typeof res.text === "string" ? res.text : `[resource ${String(res.uri ?? "")}]`;
+      }
+      if (c.type === "resource_link") return `[resource ${String(c.uri ?? "")}]`;
+      return `[${String(c.type)} ${String(c.mimeType ?? "")} omitted]`;
+    });
+    if (!parts.length && r.structuredContent !== undefined) parts.push(JSON.stringify(r.structuredContent));
+    return { text: parts.join("\n"), isError: r.isError === true };
+  }
+
+  stop(): void {
+    const pid = this.proc?.pid;
+    this.failAll(new Error(`server ${this.name} stopped`));
+    if (pid) killGroup(pid);
+  }
+}
+
+interface McpRequest { op: "servers" | "tools" | "call"; server?: string; tool?: string; arguments?: Record<string, unknown> }
+interface McpReply { text: string; is_error: boolean }
+
+/**
+ * Serves the model's `tack mcp` requests for one run. Requests arrive as files in requests/mcp; each is
+ * handled once, in order, logged as an mcp_call event, and answered with a reply file.
+ */
+export class McpBroker {
+  private readonly servers = new Map<string, McpServer>();
+  private timer?: Timer;
+  private busy = false;
+  private readonly dir: string;
+
+  constructor(
+    configs: Record<string, McpServerConfig>,
+    run: SandboxSpec,
+    private readonly log: ExecutionLog,
+    private readonly approve?: (request: EscapeRequest) => Promise<EscapeDecision>,
+  ) {
+    for (const [name, config] of Object.entries(configs)) this.servers.set(name, new McpServer(name, config, run));
+    this.dir = mcpRequests(log.dir);
+  }
+
+  get names(): string[] { return [...this.servers.keys()]; }
+  isStarted(name: string): boolean { return !!this.servers.get(name)?.started; }
+
+  start(): void {
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    this.timer = setInterval(() => void this.poll(), POLL_MS);
+    this.timer.unref?.();
+    // Servers run in their own process groups; never leave one behind, even if Tack crashes.
+    process.once("exit", () => this.stop());
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    for (const s of this.servers.values()) s.stop();
+  }
+
+  /** Handles every waiting request. Exposed for tests. */
+  async poll(): Promise<void> {
+    if (this.busy || !existsSync(this.dir)) return;
+    this.busy = true;
+    try {
+      for (const file of readdirSync(this.dir).filter((f) => f.endsWith(".req.json")).sort()) {
+        const id = file.slice(0, -".req.json".length);
+        const path = join(this.dir, file);
+        let request: McpRequest;
+        try {
+          request = JSON.parse(readFileSync(path, "utf8"));
+        } catch {
+          continue; // still being written
+        } finally {
+          rmSync(path, { force: true });
+        }
+        const reply = await this.handle(request);
+        const out = join(this.dir, `${id}.reply.json`);
+        writeFileSync(out + ".part", JSON.stringify(reply));
+        renameSync(out + ".part", out);
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async handle(req: McpRequest): Promise<McpReply> {
+    const entry: Record<string, unknown> = { event: "mcp_call", op: req.op, server: req.server, tool: req.tool, arguments: req.arguments };
+    const finish = (text: string, isError: boolean, extra: Record<string, unknown> = {}): McpReply => {
+      this.log.append({ ...entry, ...extra, is_error: isError, output: text });
+      return { text, is_error: isError };
+    };
+    if (req.op === "servers") {
+      return finish(this.names.map((n) => {
+        const c = this.servers.get(n)!.config;
+        return `${n}: ${c.description || "(no description)"} [policy ${c.policy}]`;
+      }).join("\n") || "no MCP servers are configured", false);
+    }
+    const server = req.server ? this.servers.get(req.server) : undefined;
+    if (!server) return finish(`no MCP server named ${req.server ?? ""}. Servers: ${this.names.join(", ") || "none"}`, true);
+    const policy = server.config.policy;
+    if (policy === "deny") return finish(`MCP server ${server.name} is set to deny; its tools can't be used in this run`, true, { decision: "denied", decided_by: "policy" });
+    try {
+      if (req.op === "tools") {
+        const tools = await server.listTools();
+        return finish(tools.map((t) => `${t.name}: ${t.description ?? ""}\n  arguments: ${JSON.stringify(t.inputSchema ?? {})}`).join("\n") || "this server has no tools", false);
+      }
+      if (req.op !== "call" || !req.tool) return finish("unknown request", true);
+      const args = req.arguments ?? {};
+      if (policy === "ask") {
+        const decision = this.approve
+          ? await this.approve({ command: `MCP ${server.name} ${req.tool} ${JSON.stringify(args)}`, reason: `MCP server ${server.name} asks before each call`, cwd: "", kind: "mcp" })
+          : { approved: false, by: "unattended" as const };
+        if (!decision.approved) {
+          return finish(decision.by === "unattended"
+            ? `denied: MCP server ${server.name} needs approval for each call, and this run is unattended`
+            : `denied by the person: ${server.name} ${req.tool} was not called`, true, { decision: "denied", decided_by: decision.by });
+        }
+        entry.decision = "approved";
+        entry.decided_by = decision.by;
+      }
+      const r = await server.callTool(req.tool, args);
+      return finish(r.text, r.isError);
+    } catch (e) {
+      return finish(`MCP ${server.name}: ${e instanceof Error ? e.message : String(e)}`, true);
+    }
+  }
+}
+
+/** The prompt section listing configured servers. Stable across runs with the same config, so caching holds. */
+export function mcpSection(configs: Record<string, McpServerConfig>): string {
+  const names = Object.keys(configs);
+  if (!names.length) return "";
+  const lines = names.map((n) => `- ${n}: ${configs[n]!.description || "(no description)"}${configs[n]!.policy === "ask" ? " (the person approves each call)" : ""}`);
+  return `\n\nMCP servers. Use their tools from bash: \`tack mcp ${"<server>"}\` lists a server's tools and arguments; \`tack mcp <server> <tool> --json '<arguments>'\` calls one (or give the JSON on stdin). Calls go through Tack and are logged.\n${lines.join("\n")}`;
+}
+
+/** The model's side: `tack mcp ...` inside a run. Writes a request and prints the reply. */
+export async function mcpClientCli(args: string[], logPath: string): Promise<number> {
+  const [server, tool, ...rest] = args;
+  let request: McpRequest;
+  if (!server) request = { op: "servers" };
+  else if (!tool) request = { op: "tools", server };
+  else {
+    let json = "";
+    if (rest[0] === "--json" && rest.length === 2) json = rest[1]!;
+    else if (rest.length === 0) json = process.stdin.isTTY ? "" : await Bun.stdin.text();
+    else {
+      process.stderr.write("usage: tack mcp <server> <tool> --json '<arguments>'   (or the JSON on stdin)\n");
+      return 2;
+    }
+    let parsed: unknown = {};
+    if (json.trim()) {
+      try { parsed = JSON.parse(json); } catch (e) {
+        process.stderr.write(`the arguments are not valid JSON: ${e instanceof Error ? e.message : String(e)}\n`);
+        return 2;
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      process.stderr.write("the arguments must be a JSON object\n");
+      return 2;
+    }
+    request = { op: "call", server, tool, arguments: parsed as Record<string, unknown> };
+  }
+  const dir = mcpRequests(dirname(logPath));
+  if (!existsSync(dir)) {
+    process.stderr.write("MCP is not available in this run\n");
+    return 1;
+  }
+  const id = `${Date.now()}-${randomUUID()}`;
+  const req = join(dir, `${id}.req.json`), reply = join(dir, `${id}.reply.json`);
+  writeFileSync(req + ".part", JSON.stringify(request));
+  renameSync(req + ".part", req);
+  const deadline = Date.now() + REPLY_WAIT_MS;
+  while (!existsSync(reply)) {
+    if (Date.now() > deadline) {
+      process.stderr.write("no reply from Tack\n");
+      return 1;
+    }
+    await Bun.sleep(POLL_MS);
+  }
+  const r = JSON.parse(readFileSync(reply, "utf8")) as McpReply;
+  rmSync(reply, { force: true });
+  (r.is_error ? process.stderr : process.stdout).write(r.text.endsWith("\n") ? r.text : r.text + "\n");
+  return r.is_error ? 1 : 0;
+}

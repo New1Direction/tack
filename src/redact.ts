@@ -99,9 +99,27 @@ function redactSeedPhrases(text: string, field: string, hits: RedactionHit[]): s
   return out + text.slice(last);
 }
 
+/** Exact values of secrets given to extensions and MCP servers in this process; scrubbed wherever they appear. */
+const configuredSecrets = new Set<string>();
+const MIN_SECRET_CHARS = 6;
+
+export function addSecretValues(values: readonly string[]): void {
+  for (const v of values) if (v.length >= MIN_SECRET_CHARS) configuredSecrets.add(v);
+}
+
+function redactConfigured(text: string, field: string, hits: RedactionHit[]): string {
+  let out = text;
+  for (const secret of configuredSecrets) {
+    if (!out.includes(secret)) continue;
+    hits.push(hit("configured_secret", field, secret));
+    out = out.split(secret).join("[REDACTED:configured_secret]");
+  }
+  return out;
+}
+
 export function redactText(text: string, field: string): { text: string; hits: RedactionHit[] } {
   const hits: RedactionHit[] = [];
-  return { text: redactSeedPhrases(redactPatterns(text, field, hits), field, hits), hits };
+  return { text: redactSeedPhrases(redactPatterns(redactConfigured(text, field, hits), field, hits), field, hits), hits };
 }
 
 /** Returns a scrubbed copy of every string inside value; field paths are dot-separated keys. */

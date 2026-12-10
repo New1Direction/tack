@@ -41,9 +41,12 @@ export interface ToolRuntimeOptions {
   shell?: boolean;
   /** Tools from extensions, each call run by the host in the extension's own sandbox. */
   extensions?: ExtensionHost;
+  /** More variables to keep out of the model's commands: the secrets named by extensions and MCP servers. */
+  hiddenEnv?: string[];
 }
 
-export interface EscapeRequest { command: string; reason: string; cwd: string }
+/** kind "mcp" is a call to an MCP server whose policy is ask; the default is one command outside the sandbox. */
+export interface EscapeRequest { command: string; reason: string; cwd: string; kind?: "escape" | "mcp" }
 /** Who decided: the person at the terminal, the --approve-unsandboxed start flag, or nobody (unattended). */
 export interface EscapeDecision { approved: boolean; by: "user" | "flag" | "unattended" }
 
@@ -326,7 +329,7 @@ export class ToolRuntime extends FileTools {
     this.sandbox = opts.sandbox;
     this.definitions = [...buildToolDefinitions(opts), ...(opts.extensions?.definitions ?? [])];
     const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
-    for (const k of SECRET_ENV) delete env[k];
+    for (const k of [...SECRET_ENV, ...(opts.hiddenEnv ?? [])]) delete env[k];
     const bin = join(opts.log.dir, "bin");
     mkdirSync(bin, { recursive: true });
     const executable = join(bin, "tack");
