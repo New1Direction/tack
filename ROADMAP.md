@@ -12,6 +12,8 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 
 ## 1. Providers
 
+**Status:** Chat Completions and 17 catalog providers done. Still to do: Anthropic-compatible third parties (OpenRouter, Fireworks, MiniMax, Vercel) and Gemini.
+
 **Today:** Anthropic Messages, OpenAI Responses and the ChatGPT subscription, in about 1,000 lines with no runtime dependencies.
 
 **What pi has:** `@earendil-works/pi-ai` (MIT, Copyright (c) 2026 Earendil Inc.) covers 44 provider catalogs over about 12 wire formats. Measured on version 1.9.0:
@@ -37,6 +39,8 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 **Done when:** `tack --provider openai-compatible --base-url … --model …` and `--provider gemini` pass the same mock-API end-to-end tests as the existing providers, prices come from the copied catalog, and `bun.lock` still has no runtime packages.
 
 ## 2. Sessions: resume and branch
+
+**Status:** done. See "Resume or branch a run" in the README.
 
 **Today:** each run has its own folder with a transcript and a sealed log. A finished run can't be continued.
 

@@ -4,6 +4,7 @@
  * summary and the most recent turns are kept as they are. Tack offers it as an
  * alternative to letting the model cut its own context, so the two can be compared.
  */
+import { isRunNoteBlock } from "./run-note.ts";
 import { HEADER_RE, PIN_END } from "./transcript.ts";
 import { readTranscript, replaceTranscript, withTranscriptLock } from "./transcript-file.ts";
 
@@ -33,6 +34,8 @@ export interface Split {
   head: string;
   /** Recent rounds kept verbatim; always starts at a model turn. */
   tail: string;
+  /** The latest run note from the head, kept word for word so the run's file paths survive. */
+  note: string;
 }
 
 /**
@@ -46,13 +49,21 @@ export function splitForCompaction(text: string, keepBytes: number): Split | nul
   const bodyStart = text.indexOf("\n", pinEnd) + 1;
   const start = bodyStart + (/^\n*/.exec(text.slice(bodyStart))?.[0].length ?? 0);
   const headers = [...text.matchAll(new RegExp(HEADER_RE.source, "gm"))].filter(m => m.index! >= start);
+  const blockEnd = (i: number) => headers[i + 1]?.index ?? text.length;
+  const isNote = (i: number) => headers[i]![1] === "METER" && isRunNoteBlock(text.slice(headers[i]!.index!, blockEnd(i)));
   const boundaries: number[] = [];
+  let work = false;
   for (let i = 1; i < headers.length; i++) {
-    if (headers[i - 1]![1] === "METER" && headers[i]![1] !== "METER") boundaries.push(headers[i]!.index!);
+    if (!isNote(i - 1)) work = true;
+    // A round starts after a METER, but there must be real work before it to summarize.
+    if (work && headers[i - 1]![1] === "METER" && headers[i]![1] !== "METER") boundaries.push(headers[i]!.index!);
   }
   if (!boundaries.length) return null;
   const cut = boundaries.find(b => Buffer.byteLength(text.slice(b)) <= keepBytes) ?? boundaries.at(-1)!;
-  return { pinned: text.slice(0, start), head: text.slice(start, cut), tail: text.slice(cut) };
+  const notes = headers.map((_, i) => i).filter((i) => headers[i]!.index! < cut && isNote(i));
+  const last = notes.at(-1);
+  const note = last === undefined ? "" : text.slice(headers[last]!.index!, Math.min(blockEnd(last), cut));
+  return { pinned: text.slice(0, start), head: text.slice(start, cut), tail: text.slice(cut), note };
 }
 
 export interface CompactionResult {
@@ -75,7 +86,7 @@ export async function compactTranscript(path: string, keepBytes: number,
   if (!summary) throw new Error("summary was empty");
   return withTranscriptLock(path, () => {
     if (readTranscript(path) !== before) return null;
-    replaceTranscript(path, `${split.pinned}${SUMMARY_HEADER}${summary}\n\n${split.tail}`);
+    replaceTranscript(path, `${split.pinned}${SUMMARY_HEADER}${summary}\n\n${split.note}${split.tail}`);
     return { removedChars: split.head.length, keptChars: split.tail.length, summary };
   });
 }

@@ -26,7 +26,8 @@ const PRESSURE_TOKENS = 40_000;
  * 4: postmortem task (prose evidence that must be read) is the default; summarizing keeps a quarter of its threshold.
  * 5: postmortem runs with --no-shell (read, edit and a cut tool), because with a shell the model filtered the templated chat.
  */
-export const EVAL_PROTOCOL = 5;
+// 6: run paths moved from the system prompt to an opening run note.
+export const EVAL_PROTOCOL = 6;
 /** Tasks run without a shell, so the evidence has to be read rather than filtered. */
 const NO_SHELL_TASKS: readonly Task[] = ["postmortem"];
 const TASKS: readonly Task[] = ["postmortem", "incidents", "migration"];

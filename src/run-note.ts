@@ -1,0 +1,12 @@
+/**
+ * The note that opens each run's own part of the context: where this run's log and transcript are.
+ * It is not in the system prompt, so a resumed or branched run shares its parent's cached prefix.
+ */
+export function runNote(runId: string, logPath: string, transcriptPath: string): string {
+  return `run ${runId}: execution log ${logPath}; transcript ${transcriptPath}`;
+}
+
+/** True for a METER block body that holds a run note. */
+export function isRunNoteBlock(body: string): boolean {
+  return /^note: run \S+: execution log \S+; transcript \S+$/m.test(body);
+}
