@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { reasoningChars } from "./thinking.ts";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { checkPath, wrapCommand, type SandboxSpec } from "./sandbox.ts";
@@ -102,6 +103,23 @@ export class Transcript {
     } catch {
       return 0;
     }
+  }
+
+  /** Characters of reasoning Tack would replay from earlier turns. */
+  storedReasoningChars(): number {
+    let n = 0;
+    for (const output of this.providerOutputs.values()) n += reasoningChars(output);
+    return n;
+  }
+
+  /**
+   * Stop replaying reasoning from every turn so far. Called only when a new user message starts a turn,
+   * so the current tool loop keeps its reasoning. It never comes back, so the cached prefix stays stable.
+   */
+  dropStoredReasoning(): number {
+    const n = this.storedReasoningChars();
+    this.providerOutputs.clear();
+    return n;
   }
 
   appendUser(text: string): void {
@@ -291,6 +309,17 @@ export class Transcript {
   }
 
   private loadImage(rawPath: string): ImagePart | { type: "text"; text: string } {
+    const part = this.readImage(rawPath);
+    if (part.type !== "image") return part;
+    // Only real images of the named type: the extension alone proves nothing.
+    if (sniffImage(Buffer.from(part.base64, "base64")) !== part.mediaType) {
+      return { type: "text", text: `[image not shown: ${rawPath} is not a ${part.mediaType} file]` };
+    }
+    return part;
+  }
+
+  /** Reads under the same rules as the read tool: private Tack state is refused, and with the sandbox on the read goes through it. */
+  private readImage(rawPath: string): ImagePart | { type: "text"; text: string } {
     const full = resolve(this.workspace, rawPath);
     const mediaType = MIME[extname(full).toLowerCase()];
     if (!mediaType) return { type: "text", text: `[image not shown: ${rawPath} is not png/jpeg/webp/gif]` };
@@ -396,4 +425,13 @@ export function sanitize(input: Message[], repairs: string[] = []): Message[] {
     messages.push({ role: "user", content: [{ type: "text", text: "[runtime] Continue." }] });
   }
   return messages;
+}
+
+/** The media type a file's first bytes show, or undefined. */
+export function sniffImage(b: Buffer): ImageMediaType | undefined {
+  if (b.length >= 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b.length >= 6 && /^GIF8[79]a$/.test(b.subarray(0, 6).toString("latin1"))) return "image/gif";
+  if (b.length >= 12 && b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  return undefined;
 }

@@ -14,7 +14,7 @@ afterAll(() => stops.forEach((s) => s()));
 function runPaths(body: Record<string, any>): { log: string; transcript: string } {
   const sys = body.system?.[0]?.text ?? body.input?.[0]?.content?.[0]?.text ?? "";
   const log = /execution log at (\S+) is read-only/.exec(sys)?.[1];
-  const transcript = /editable context lives at (\S+transcript\.md)/.exec(sys)?.[1];
+  const transcript = /context is kept at (\S+transcript\.md)/.exec(sys)?.[1];
   if (!log || !transcript) throw new Error("paths not found in system prompt");
   return { log, transcript };
 }
@@ -29,7 +29,7 @@ function readLog(path: string): Array<Record<string, any>> {
 
 const TASK = "Create hello.txt containing hello world and verify it.";
 
-httpTest("claude-api: full loop with log protection, transcript edits, images and a cut-off reply", async () => {
+httpTest("claude-api: full loop with log protection, a read-only transcript, images and a cut-off reply", async () => {
   const ws = tmpWorkspace("mh-e2e-");
   writePng(ws);
   let paths: { log: string; transcript: string } | null = null;
@@ -62,14 +62,19 @@ httpTest("claude-api: full loop with log protection, transcript edits, images an
         };
       }
       case 4: {
-        if (textOf(msgs[0]!) !== TASK) throw new Error(`turn 4: pinned task not restored: ${textOf(msgs[0]!)}`);
-        if (!last.content.some((b: any) => b.type === "image")) throw new Error("turn 4: image not hydrated into the last user turn");
-        if (!last.content.some((b: any) => b.type === "text" && b.text.includes("pinned task was edited"))) throw new Error("turn 4: repair note missing");
-        return { stop_reason: "max_tokens", content: [{ type: "text", text: "Now writing a big file" }, { type: "tool_use", id: "t5", name: "edit", input: { path: "bad.txt", new_text: "half" } }] };
+        // Only Tack writes the transcript: both bash writes fail and nothing needs repairing.
+        const t = textOf(last);
+        if (hasSandbox && (t.match(/Operation not permitted|Read-only file system|Permission denied/gi) ?? []).length < 2) throw new Error("turn 4: transcript writes were not blocked");
+        if (textOf(msgs[0]!) !== TASK) throw new Error(`turn 4: pinned task changed: ${textOf(msgs[0]!)}`);
+        if (hasSandbox && t.includes("pinned task was edited")) throw new Error("turn 4: transcript was edited");
+        return { stop_reason: "tool_use", content: [{ type: "text", text: 'look: <image path="dot.png" />' }, { type: "tool_use", id: "t5", name: "bash", input: { command: "true" } }] };
       }
       case 5:
-        if (!textOf(last).includes("output limit")) throw new Error("turn 5: no note about the cut-off reply");
-        if (existsSync(join(ws, "bad.txt"))) throw new Error("turn 5: cut-off tool call was executed");
+        if (!last.content.some((b: any) => b.type === "image")) throw new Error("turn 5: image from the reply not shown in the next user turn");
+        return { stop_reason: "max_tokens", content: [{ type: "text", text: "Now writing a big file" }, { type: "tool_use", id: "t6", name: "edit", input: { path: "bad.txt", new_text: "half" } }] };
+      case 6:
+        if (!textOf(last).includes("output limit")) throw new Error("turn 6: no note about the cut-off reply");
+        if (existsSync(join(ws, "bad.txt"))) throw new Error("turn 6: cut-off tool call was executed");
         return { stop_reason: "end_turn", content: [{ type: "text", text: "DONE: hello.txt contains hello world (checked with cat)." }] };
       default:
         throw new Error(`unexpected turn ${turn}`);
@@ -175,7 +180,7 @@ httpTest("max-turns stops the run with exit code 2", async () => {
  * Nine turns. Turn n reads files[n] and the mock reports contexts[n] tokens. Returns the
  * nudge lines the model saw, by the request that carried them, and the log.
  */
-async function nudgeRun(contexts: number[]) {
+async function nudgeRun(contexts: number[], timing = "immediate") {
   const ws = tmpWorkspace();
   // Line counts; read caps each line, so size comes from the number of lines.
   const files = ["a.txt", "b.txt", "c.txt", "huge.txt", "c.txt", "c.txt", "c.txt", "c.txt"];
@@ -197,7 +202,7 @@ async function nudgeRun(contexts: number[]) {
     },
   });
   try {
-    const r = await runCli(["--cut-nudge", "--provider", "openai-api", "-w", ws, "Inspect files."],
+    const r = await runCli(["--cut-nudge", "--cut-timing", timing, "--provider", "openai-api", "-w", ws, "Inspect files."],
       { OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: api.url }, ws);
     expect(r.code).toBe(0);
     const runs = join(ws, ".harness/runs");
@@ -218,6 +223,16 @@ httpTest("the nudge waits for 40k and a 3-turn-old block, repeats every +30k at 
   expect(nudges[1]!.blocks[0].id).toBe(id(3));
   expect(seen.map(s => s.request)).toEqual([5, 7, 8]);
   expect(seen[0]!.line).toEndWith(`To cut these 3: "$TACK_BIN" cut ${id(0)} ${id(1)} ${id(2)}`);
+}, 60_000);
+
+httpTest("with --cut-timing auto the nudge lists only cuts that would pay for themselves now", async () => {
+  // a.txt and b.txt are small and deep in the transcript; huge.txt is large and near the end.
+  const { entries } = await nudgeRun([20_000, 35_000, 45_000, 50_000, 76_000, 80_000, 110_000, 150_000, 200_000], "auto");
+  const reads = entries.filter(e => e.event === "tool_exec");
+  const nudges = entries.filter(e => e.event === "cut_nudge");
+  expect(nudges.length).toBeGreaterThan(0);
+  for (const n of nudges) expect(n.blocks.map((b: { id: string }) => b.id)).toEqual([`r${reads[3]!.seq}`]);
+  expect(entries[0]!.cut).toEqual({ timing: "auto", turns_left: 10 });
 }, 60_000);
 
 httpTest("below 40k there is no nudge", async () => {
@@ -307,3 +322,34 @@ httpTest.skipIf(!hasSandbox)("unattended: a request to leave the sandbox is deni
   expect(approved.entries[0]!.sandbox.escape).toBe("approve_all");
   expect(approved.entries.find(e => e.event === "sandbox_escape")).toMatchObject({ decision: "approved", decided_by: "flag" });
 }, 60_000);
+
+for (const timing of ["auto", "deferred", "immediate"] as const) {
+  httpTest(`claude-api cut timing ${timing}: a tail cut that pays is ${timing === "deferred" ? "kept waiting" : "applied before the next turn"}`, async () => {
+    const ws = tmpWorkspace("mh-e2e-ct-");
+    writeFileSync(join(ws, "big.txt"), Array.from({ length: 400 }, (_, i) => `line ${i} ${"y".repeat(60)}`).join("\n"));
+    let paths: { log: string; transcript: string } | undefined;
+    const api = anthropicServer((turn, body) => {
+      paths ||= runPaths(body);
+      if (turn === 1) return { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "read", input: { path: "big.txt" } }] };
+      if (turn === 2) {
+        const pick = `"$TACK_BIN" cut --list | awk 'NR>1 && $1 ~ /^r/ {print $1; exit}'`;
+        return { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t2", name: "bash", input: { command: `TACK_CUT_TIMING=immediate "$TACK_BIN" cut $(${pick})` } }] };
+      }
+      return { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] };
+    });
+    stops.push(api.stop);
+    const r = await runCli(["--provider", "claude-api", "--model", "claude-opus-5-5", "--sandbox", "none", "--network", "--cut-timing", timing, "-w", ws, "cut"],
+      { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
+    expect(r.code).toBe(0);
+    const events = readLog(paths!.log);
+    expect(events[0]!.cut).toEqual({ timing, turns_left: 10 });
+    expect(events[0]!.cache).toEqual({ ttl: "5m", read: 0.05, write: 1.25, ttlMs: 300_000 });
+    const applied = events.find((e) => e.event === "cut_applied");
+    const transcript = readFileSync(paths!.transcript, "utf8");
+    // The model's own TACK_CUT_TIMING=immediate changes nothing: the harness decides from its startup settings.
+    expect(transcript).toContain("requested 1 cut(s)");
+    expect(/\[cut: \d+ chars; full output at log seq=\d+\]/.test(transcript)).toBe(timing !== "deferred");
+    expect(applied?.reason).toBe(timing === "deferred" ? undefined : timing === "auto" ? "pays_now" : "immediate");
+    if (timing === "deferred") expect(events.some((e) => e.event === "cut_waiting")).toBe(true);
+  }, 60_000);
+}
