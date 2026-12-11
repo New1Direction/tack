@@ -1,8 +1,15 @@
 # <img src="docs/assets/tack-wordmark.svg" alt="Tack" width="162">
 
-**A minimal terminal coding harness for frontier models.**
+**A terminal coding agent, in the spirit of [pi](https://github.com/earendil-works/pi), that can't escape, can't lie about what it did, and can forget without losing anything.**
 
-Tack gives a model four tools for working in your repository (`read`, `edit`, `search`, and `bash`). Use it for an interactive coding session or give it a single task from the command line. The model can ask Tack to trim its working transcript; Tack, not the model, decides when a trim pays for itself. Your original task stays pinned, and a separate hash-chained log records tool calls and their results.
+Tack works in your repository in a chat or on a single task. Every command it runs is in an OS sandbox that's on by default (`sandbox-exec` on macOS, bubblewrap on Linux), so it can write only to the workspace and reaches the network only if you allow it. Everything it does goes into a sealed, hash-chained log that the model can't change and that you check with `tack verify`. And Tack manages the model's context itself: old tool output can be cut down to a pointer into the log, and the harness, not the model, decides when a cut pays for itself.
+
+- **Providers:** the Anthropic and OpenAI APIs, a ChatGPT subscription, and 17 Chat Completions providers (Groq, DeepSeek, Together, Cerebras and more) with per-model prices and prompt caching.
+- **Sessions:** resume or branch any past run in a new run; the parent's log stays sealed and `tack verify` checks the whole chain.
+- **Skills:** `SKILL.md` folders in the format pi and Claude Code use, listed in one line each and read on demand from read-only copies.
+- **Extensions:** your own tools and `/commands`, each call in its own sandbox with no access to the log, receipts or your config.
+- **MCP:** servers run in their own sandboxes, called with allow, ask or deny per server, with secrets given only to the server that names them.
+- **Terminal chat:** streaming Markdown replies, a multi-line editor and a run browser. Text from the model can't drive your terminal, and approvals need `yes` typed key by key.
 
 ![Tack running bun test and showing the result above the next prompt](docs/assets/terminal.png)
 
@@ -166,7 +173,7 @@ tack --branch 6834b259 --at c12 "Try the other approach instead."
 The repository is also a GitHub Action. It installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed:
 
 ```yaml
-- uses: New1Direction/tack@v0.3.0
+- uses: New1Direction/tack@v0.4.0
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:

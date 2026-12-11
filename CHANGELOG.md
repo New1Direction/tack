@@ -1,0 +1,37 @@
+# Changelog
+
+## v0.4.0
+
+Tack grows from a minimal harness into a general coding agent: more providers, sessions, skills, extensions, MCP and a new terminal chat, all inside the same sandbox, sealed log and harness-managed context.
+
+### Added
+
+- **Providers.** A Chat Completions wire format and 17 providers with 198 models (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others), with context windows, prices and request quirks from [pi](https://github.com/earendil-works/pi)'s catalog. `--provider openai-compatible --base-url <url>` works with any other endpoint. `tack providers` lists them.
+- **Sessions.** `tack --resume <run>` and `tack --branch <run> --at <block>` continue a past run in a new run. The parent's log is never changed; the child records the parent's hash, and `tack verify` checks the whole chain. A resumed run reuses the parent's prompt cache.
+- **Skills.** `SKILL.md` folders from `~/.config/tack/skills` and the workspace's `.tack/skills`, listed one line each in the prompt and read on demand from read-only copies whose hashes go in the log. `--no-skills` turns them off.
+- **Extensions.** Tools and `/commands` from `~/.config/tack/extensions`. Every call runs in its own sandbox, even under `--sandbox none`: the log and receipts are read-only or hidden, `~/.config/tack` is hidden, and the network is off unless the extension asks for it. `--no-extensions` turns them off.
+- **MCP.** Servers configured with `tack mcp add`, each in its own sandbox, called with `tack mcp <server> <tool>` under an allow, ask or deny policy. Every call is logged.
+- **Named secrets.** `tack secret set NAME` stores a secret that only the extensions and MCP servers naming it receive. It never reaches the model's commands and is scrubbed from the log.
+- **Terminal chat** on [pi-tui](https://github.com/earendil-works/pi) (pinned, loaded only for the chat and the run browser): streaming Markdown replies, a multi-line editor, history and a run browser (`tack runs`; Enter resumes a run). Headless runs, `--json`, the GitHub Action and `tack verify` still need no packages.
+- **Streaming on the Anthropic API**, with retries for a dropped or failed stream.
+- `tack --version`.
+
+### Security
+
+- Text from the model and tools is sanitized before display: escape sequences, control characters and text-direction overrides are removed, so a reply can't write your clipboard, paint a fake prompt or hide a link target.
+- Approvals take typed keys only. A paste, with or without bracketed paste, never approves.
+
+### Changed
+
+- `tack runs` opens the run browser in a terminal. `tack runs --plain` prints the table.
+- Animation settings live in the config directory, so `TACK_CONFIG_DIR` applies to them.
+- The system prompt no longer includes run-specific paths; they're in a note at the start of each run's context. The context eval protocol is now 6.
+
+### Tests and CI
+
+- The test suite runs in a temporary home and fails if anything in the real Tack config changes.
+- CI cancels superseded runs and runs the macOS self-check only on `main` and tags.
+
+## v0.3.0
+
+One-line install with `bun add -g`, `AGENTS.md` and `CLAUDE.md` loading, `--json` output for scripts, a GitHub Action, and release binaries for macOS and Linux. Earlier work: the sandbox and sealed log, approvals for one command outside the sandbox, `/sandbox off`, log scrubbing, break-even context cuts, `--drop-thinking`, and the context evaluation with its findings in [FINDINGS.md](FINDINGS.md).

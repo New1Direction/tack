@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
+import { VERSION } from "./version.ts";
 import { instructionsSection, loadProjectInstructions } from "./project-instructions.ts";
 import { migrateConfig } from "./config-migrate.ts";
 import { decideDropThinking } from "./thinking.ts";
@@ -55,6 +56,7 @@ ${interactive
 const USAGE = `Tack
 
   tack [options]                 Open a terminal chat
+  tack --version                 Print the version
   tack [options] "<task>"
   tack --demo [tack|fire|status]  Preview animations (q or Esc exits)
   tack login chatgpt [--port 1455] [--no-browser]
@@ -203,6 +205,7 @@ async function main(): Promise<number> {
       port: { type: "string" },
       "no-browser": { type: "boolean" },
       help: { type: "boolean", short: "h" },
+      version: { type: "boolean", short: "v" },
     },
     allowPositionals: true,
   });
@@ -210,6 +213,10 @@ async function main(): Promise<number> {
 
   if (values.help) {
     process.stdout.write(USAGE);
+    return 0;
+  }
+  if (values.version) {
+    process.stdout.write(`${VERSION}\n`);
     return 0;
   }
 

@@ -28,9 +28,19 @@ jobs:
           done
           (cd dist && shasum -a 256 tack-* > SHA256SUMS)
       - name: Smoke test the Linux binary
-        run: dist/tack-linux-x64 --help | head -1 | grep -qx Tack
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          dist/tack-linux-x64 --help | head -1 | grep -qx Tack
+          test "v$(dist/tack-linux-x64 --version)" = "$TAG"
+      - name: Release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          awk -v tag="## $TAG" '$0 == tag { found = 1; next } found && /^## / { exit } found' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no '## $TAG' entry"; exit 1; }
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md
