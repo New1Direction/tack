@@ -1,11 +1,19 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
+
+Runs survive crashes: kill Tack at any point and `tack recover` continues the same run, or stops and says exactly why continuing would be unsafe. Also a network allow-list for the sandbox.
 
 ### Added
 
+- **Crash recovery: `tack recover <run>`.** Tack journals each model call, tool call and compaction before acting and its result before anything depends on it, in `~/.config/tack/recovery/` (hidden from the model, extensions and MCP). Recovery replays the interrupted turn from its checkpoint, reuses saved answers and results, checks edits by file hash, and runs bash behind a start gate, so a command that never started runs and one that did halts with **outcome unknown** until you `--resolve` it. One process owns a run at a time (a kernel lock); tampered or missing recovery state halts. Permissions are never restored. SIGTERM and SIGHUP leave a run recoverable; Ctrl-C still seals it. `tack runs` shows recoverable runs; `tack recover <run> --discard` seals and deletes one; journals expire after 7 days. See `DURABILITY.md`.
+- **`--on-unknown halt|skip|retry`** (default `halt`): what recovery does with a bash or MCP call whose outcome is unknown, chosen when the run starts and recorded in the log.
 - `--allow-host HOST` (repeatable): network only to the hosts you list, such as a package registry. The sandbox reaches only a proxy Tack runs outside it, which allows listed hosts (`*.example.com` for subdomains, `host:port` for other ports), refuses names that resolve to local or cloud-metadata addresses, and logs every connection in the sealed log. Commands get the proxy through `HTTPS_PROXY` and `HTTP_PROXY`; anything that ignores them has no network. On Linux, a relay inside the sandbox (`tack net-bridge`) carries connections to the proxy.
 - Inside the sandbox, package-manager caches go to the run's scratch folder, so npm, pip, Yarn, Bun, Go and uv work there instead of failing to write to the home folder.
+
+### Tested
+
+- A crash sweep (`bun scripts/durable-sweep.ts`) kills Tack at each of the 186 crash points of a 5-turn run plus 60 seeded kills during recovery: 246 scenarios with 0 duplicate effects, lost operations, repeated saved model calls, ordering or accounting errors; every completed run matches an uninterrupted one, including the final answer. CI runs a fixed-seed sample on macOS and Linux.
 
 ## v0.4.1
 

@@ -6,6 +6,7 @@ Tack works in your repository in a chat or on a single task. Every command it ru
 
 - **Providers:** the Anthropic and OpenAI APIs, a ChatGPT subscription, and 17 Chat Completions providers (Groq, DeepSeek, Together, Cerebras and more) with per-model prices and prompt caching.
 - **Sessions:** resume or branch any past run in a new run; the parent's log stays sealed and `tack verify` checks the whole chain.
+- **Crash recovery:** kill Tack at any point and `tack recover` continues the same run, or stops and says which call has an unknown outcome. A command that may have run is never repeated on its own.
 - **Skills:** `SKILL.md` folders in the format pi and Claude Code use, listed in one line each and read on demand from read-only copies.
 - **Extensions:** your own tools and `/commands`, each call in its own sandbox with no access to the log, receipts or your config.
 - **MCP:** servers run in their own sandboxes, called with allow, ask or deny per server, with secrets given only to the server that names them.
@@ -166,6 +167,24 @@ tack --branch 6834b259 --at c12 "Try the other approach instead."
 - With no message, `--resume` and `--branch` open a chat that continues the run.
 - The system prompt holds nothing specific to one run (each run's file paths are in a note at the start of its part of the context), so a resumed run reuses the parent's prompt cache. In a live check on Claude Sonnet 5.5, a resumed run's first request read the parent's whole 2,971-token prompt from the cache.
 
+## Recover a run after a crash
+
+A run whose process died (a crash, `kill -9`, a shutdown, a closed terminal) can continue as the **same** run:
+
+```sh
+tack recover            # list runs that can be recovered or are waiting on you
+tack recover last
+```
+
+- Before each model call and tool call, Tack writes what it's about to do to a recovery journal, and the result before anything depends on it. Recovery restores the transcript as the interrupted request saw it, reuses saved model answers and tool results, and continues.
+- **Nothing that may have run is repeated automatically.** Reads and searches run again; an edit is checked against the file's hash before and after; a command that never started runs; a command that started but whose result wasn't saved stops recovery with **outcome unknown**, naming the call. You decide: `--resolve t3.c0=skip` (continue; the model is told the outcome is unknown) or `--resolve t3.c0=rerun` (run it again, accepting a possible duplicate).
+- `--on-unknown halt|skip|retry` at the start of a run sets that answer for bash and MCP calls in advance (default `halt`). It's recorded in the log and can't be changed by `tack recover`.
+- Permissions are never carried over: `--network`, `--allow-host`, `--keep-env`, `--approve-unsandboxed` and `--sandbox` must be passed to `tack recover` again, and approvals are asked again. A run started with `--sandbox none` needs `--recover-unsandboxed`.
+- Only one process can own a run. A command still running from the crashed process stops recovery; `--kill-orphans` stops it (its outcome stays unknown).
+- Ctrl-C ends a run and seals it. SIGTERM and SIGHUP (shutdown, closed terminal) leave it recoverable.
+- The journal holds raw model answers and tool output, so it lives in `~/.config/tack/recovery/`, hidden from the model, extensions and MCP servers. It's deleted when the run seals, by `tack recover <run> --discard`, or after 7 days untouched.
+- Chats and runs with extensions can't be recovered yet. Guarantees, limits and the crash tests: [DURABILITY.md](DURABILITY.md).
+
 ## Run in CI
 
 `--json` prints exactly one line on stdout when the run ends: `reason`, `exit_code`, `result` (the final answer), `turns`, `cost_usd`, `log_intact`, and the transcript and log paths. Everything else goes to stderr. Exit codes: 0 completed, 1 failed, 2 stopped by a limit, 130 interrupted.
@@ -173,7 +192,7 @@ tack --branch 6834b259 --at c12 "Try the other approach instead."
 The repository is also a GitHub Action. It installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed:
 
 ```yaml
-- uses: New1Direction/tack@v0.4.1
+- uses: New1Direction/tack@v0.5.0
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:
