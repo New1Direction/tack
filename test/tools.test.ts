@@ -96,6 +96,20 @@ test("bash: exit code, stderr, secrets removed from env", async () => {
   expect(r.is_error).toBe(false);
 });
 
+test("bash: every provider's key variable is removed from the model's commands", async () => {
+  const { CATALOG, OPENAI_COMPATIBLE_KEY_ENV } = await import("../src/providers/catalog.ts");
+  const names = [...new Set([...Object.values(CATALOG).map((p) => p.keyEnv), OPENAI_COMPATIBLE_KEY_ENV, "OPENAI_API_KEY"])];
+  expect(names).toContain("DEEPSEEK_API_KEY");
+  for (const n of names) process.env[n] = `secret-${n}`;
+  try {
+    const { call } = setup();
+    const r = await call("bash", { command: "env" });
+    for (const n of names) expect(r.content).not.toContain(`secret-${n}`);
+  } finally {
+    for (const n of names) delete process.env[n];
+  }
+});
+
 test("bash: timeout kills the whole process group, including children holding the pipe", async () => {
   const { call, ws } = setup();
   const t0 = performance.now();

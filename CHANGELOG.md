@@ -18,6 +18,7 @@ Tack grows from a minimal harness into a general coding agent: more providers, s
 
 ### Security
 
+- The model's commands receive no provider's key: alongside the Anthropic and OpenAI variables, every Chat Completions provider's key variable (such as `DEEPSEEK_API_KEY`, `GROQ_API_KEY` and `OPENAI_COMPATIBLE_API_KEY`) is removed from their environment.
 - Text from the model and tools is sanitized before display: escape sequences, control characters and text-direction overrides are removed, so a reply can't write your clipboard, paint a fake prompt or hide a link target.
 - Approvals take typed keys only. A paste, with or without bracketed paste, never approves.
 

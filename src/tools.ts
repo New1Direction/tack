@@ -1,4 +1,5 @@
 import type { ExtensionHost } from "./extensions.ts";
+import { CATALOG, OPENAI_COMPATIBLE_KEY_ENV } from "./providers/catalog.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import type { ExecutionLog } from "./log.ts";
@@ -11,12 +12,15 @@ import type { ToolCall, ToolDefinition, ToolResult } from "./types.ts";
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_READ_BYTES = 25 * 1024 * 1024;
 const MAX_LINE_CHARS = 2000;
-const SECRET_ENV = [
+/** Provider credentials Tack itself reads; none of them reaches the model's commands. */
+const SECRET_ENV = [...new Set([
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
   "OPENAI_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
-];
+  OPENAI_COMPATIBLE_KEY_ENV,
+  ...Object.values(CATALOG).map((p) => p.keyEnv),
+])];
 
 export interface ToolRuntimeOptions {
   workspace: string;
