@@ -173,7 +173,7 @@ tack --branch 6834b259 --at c12 "Try the other approach instead."
 The repository is also a GitHub Action. It installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed:
 
 ```yaml
-- uses: New1Direction/tack@v0.4.0
+- uses: New1Direction/tack@v0.4.1
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:

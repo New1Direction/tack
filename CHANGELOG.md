@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.4.1
+
+Security hardening: the model can no longer read credential files or credential variables from your environment, and provider keys can live in Tack's secret store instead of your shell.
 
 ### Security
 
