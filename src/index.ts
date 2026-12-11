@@ -27,9 +27,11 @@ import { installSkills, skillsSection } from "./skills.ts";
 import { ExtensionHost, extensionsDir, installExtensions } from "./extensions.ts";
 import { loadMcpConfig, McpBroker, mcpClientCli, mcpConfigCli, mcpSection, type McpServerConfig } from "./mcp.ts";
 import { readSecrets, secretCli } from "./secrets.ts";
+import { netBridge } from "./net-bridge.ts";
+import { NetProxy, parseHostRule, type HostRule } from "./net-proxy.ts";
 import { formatRuns, listRuns, openSession, parentRecord, verifyChain, type Session } from "./session.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
-import { FileTools, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
+import { FileTools, TACK_CLI, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
 import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
@@ -103,6 +105,8 @@ Options
   --network              Enable tool network access (default off)
   --no-shell             Only read and edit (plus a cut tool): no bash, search or commands outside the sandbox
   --approve-unsandboxed  Unattended runs only: approve every request to run a command outside the sandbox.
+  --allow-host HOST      Network only to these hosts, through a proxy Tack runs (repeatable): registry.npmjs.org,
+                         *.pypi.org (subdomains), host:port. Ports 80 and 443 unless given. Every connection is logged.
   --keep-env NAME        Pass a credential-looking variable to the model's commands anyway (repeatable;
                          never a provider key). Others like GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY are removed.
                          Without it they are denied. In a terminal chat you are always asked.
@@ -146,6 +150,7 @@ async function main(): Promise<number> {
     if (process.env.TACK_LOG) throw new Error("manage MCP servers outside a run");
     return mcpConfigCli(rest);
   }
+  if (Bun.argv[2] === "net-bridge") return netBridge(Bun.argv.slice(3));
   if (Bun.argv[2] === "secret") {
     if (process.env.TACK_LOG) throw new Error("manage secrets outside a run");
     return secretCli(Bun.argv.slice(3));
@@ -198,6 +203,7 @@ async function main(): Promise<number> {
       "no-shell": { type: "boolean" },
       "approve-unsandboxed": { type: "boolean" },
       "keep-env": { type: "string", multiple: true },
+      "allow-host": { type: "string", multiple: true },
       "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
       price: { type: "string" },
@@ -369,6 +375,10 @@ export async function run(values: Values, task: string, chat?: Chat,
   if (values.network && values["no-network"]) throw new Error("Conflicting network options");
   if (requested === "none" && !values.network) throw new Error("--sandbox none requires --network");
   if (requested === "none" && values["approve-unsandboxed"]) throw new Error("--approve-unsandboxed has no effect with --sandbox none");
+  const allowHosts = (values["allow-host"] as string[] | undefined) ?? [];
+  const hostRules: HostRule[] = allowHosts.map(parseHostRule);
+  if (hostRules.length && values.network) throw new Error("--allow-host limits the network to those hosts; leave out --network");
+  if (hostRules.length && requested === "none") throw new Error("--allow-host needs the sandbox to enforce it; it can't be used with --sandbox none");
   if (requested !== "none") assertWorkspace(workspace);
   if (privateDirs().some(p => within(p, workspace))) throw new Error("Choose a workspace outside Tack's private config");
   // The Linux sandbox masks this directory before the first tool runs.
@@ -386,7 +396,16 @@ export async function run(values: Values, task: string, chat?: Chat,
   const runDir = join(runs, runId);
   mkdirSync(runDir, { mode: 0o700 });
   const log = new ExecutionLog(join(runDir, "log"));
-  const spec: SandboxSpec = { mode: requested, kind: detectSandboxKind(), workspace, logDir: log.dir, network: !!values.network };
+  const kind = detectSandboxKind();
+  // The allow-list: a proxy outside the sandbox, the only network the model's commands can reach.
+  let proxy: NetProxy | undefined;
+  let proxySpec: SandboxSpec["proxy"];
+  if (hostRules.length && kind) {
+    proxy = new NetProxy(hostRules, (e) => log.append({ event: "network", ...e }));
+    const endpoint = await proxy.start(kind === "bwrap");
+    proxySpec = { ...endpoint, hosts: allowHosts, ...(endpoint.socket ? { bridge: [...TACK_CLI, "net-bridge"] } : {}) };
+  }
+  const spec: SandboxSpec = { mode: requested, kind, workspace, logDir: log.dir, network: !!values.network, proxy: proxySpec };
   const problem = probeSandbox(spec);
   if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
   const transcript = new Transcript(join(runDir, "transcript.md"), session ? session.parent.task : task, workspace, spec);
@@ -466,7 +485,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     workspace,
     task: session ? session.parent.task : task,
     ...(session ? { message: task, parent: parentRecord(session) } : {}),
-    sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network,
+    sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network, allowed_hosts: allowHosts,
       escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny", shell },
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
     cut: values["no-cut"] ? "off" : { timing, turns_left: fixedTurnsLeft ?? "estimated" },
@@ -507,6 +526,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const finish = (reason: string, extra: Record<string, unknown> = {}) => {
     progress?.close();
     mcp?.stop();
+    proxy?.stop();
     const killed = runtime.cleanup();
     const intact = log.verifyNow();
     outcome = { run_id: runId, reason, turns: extra.turn ?? lastTurn, cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,

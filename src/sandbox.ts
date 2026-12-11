@@ -11,7 +11,40 @@ export interface SandboxSpec {
   kind: SandboxKind;
   workspace: string;
   logDir: string;
+  /** Full network. With `proxy`, this is false and only the proxy's allowed hosts are reachable. */
   network: boolean;
+  proxy?: SandboxProxy;
+}
+
+/** The network allow-list's proxy, as the sandbox reaches it (see net-proxy.ts). */
+export interface SandboxProxy {
+  port: number;
+  /** Linux: the proxy's socket file, relayed inside the sandbox by `bridge`. */
+  socket?: string;
+  bridge?: string[];
+  hosts: string[];
+}
+
+/**
+ * Package managers write caches in the home folder, which the sandbox doesn't allow. Inside the sandbox
+ * their caches go to the run's scratch folder instead (fresh each run).
+ */
+export function cacheEnv(spec: SandboxSpec): Record<string, string> {
+  const dir = join(scratchDir(spec), "cache");
+  return {
+    XDG_CACHE_HOME: dir, npm_config_cache: join(dir, "npm"), PIP_CACHE_DIR: join(dir, "pip"), YARN_CACHE_FOLDER: join(dir, "yarn"),
+    BUN_INSTALL_CACHE_DIR: join(dir, "bun"), GOCACHE: join(dir, "go-build"), GOMODCACHE: join(dir, "go-mod"),
+    UV_CACHE_DIR: join(dir, "uv"), npm_config_update_notifier: "false",
+  };
+}
+
+/** Environment that points the model's tools at the proxy. Tools that ignore it get no network. */
+export function proxyEnv(proxy: SandboxProxy): Record<string, string> {
+  const url = `http://127.0.0.1:${proxy.port}`;
+  return {
+    HTTP_PROXY: url, HTTPS_PROXY: url, http_proxy: url, https_proxy: url, ALL_PROXY: url, all_proxy: url,
+    NO_PROXY: "", no_proxy: "", npm_config_proxy: url, npm_config_https_proxy: url, NODE_USE_ENV_PROXY: "1",
+  };
 }
 
 export function detectSandboxKind(): SandboxKind {
@@ -132,6 +165,7 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
     }
     for (const dir of ancestors) rules.push(`(deny file-write-unlink (literal ${quote(dir)}))`);
     if (!spec.network) rules.push("(deny network*)");
+    if (!spec.network && spec.proxy) rules.push(`(allow network-outbound (remote ip ${quote(`localhost:${spec.proxy.port}`)}))`);
     return ["/usr/bin/sandbox-exec", "-p", rules.join("\n"), ...command];
   }
 
@@ -163,7 +197,11 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
     if (st?.isDirectory()) args.push("--tmpfs", p, "--remount-ro", p);
     else if (st) args.push("--ro-bind", "/dev/null", p);
   }
-  return [...args, "--", ...command];
+  // In its own network namespace, the command reaches the proxy through a relay on the same port.
+  const proxied = !spec.network && spec.proxy?.socket && spec.proxy.bridge
+    ? [...spec.proxy.bridge, spec.proxy.socket, String(spec.proxy.port), "--", ...command]
+    : command;
+  return [...args, "--", ...proxied];
 }
 
 export const wrapBash = (spec: SandboxSpec, command: string) =>

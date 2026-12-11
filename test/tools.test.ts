@@ -491,3 +491,10 @@ test("file tools refuse credential files, even with --sandbox none", async () =>
     expect(r.content).not.toContain("PLANTED");
   }
 });
+
+test.skipIf(!hasSandbox)("sandbox: package caches go to the run's scratch folder, where they can be written", async () => {
+  const { call, spec } = setup("workspace", false);
+  const r = await call("bash", { command: 'mkdir -p "$npm_config_cache" "$PIP_CACHE_DIR" && touch "$npm_config_cache/x" && echo "cache=$npm_config_cache"' });
+  expect(r.content).toContain(`cache=${join(dirname(spec.logDir), "tmp", "cache", "npm")}`);
+  expect(r.content).toContain("exit_code: 0");
+});

@@ -7,7 +7,7 @@ import type { ExecutionLog } from "./log.ts";
 import { canonical } from "./paths.ts";
 import { cutCommand, cutQueuePath } from "./cut.ts";
 import { killGroup, runProcess } from "./proc.ts";
-import { checkPath, scratchDir, wrapBash, wrapCommand, type SandboxSpec } from "./sandbox.ts";
+import { cacheEnv, checkPath, proxyEnv, scratchDir, wrapBash, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolCall, ToolDefinition, ToolResult } from "./types.ts";
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
@@ -58,6 +58,8 @@ export interface EscapeRequest { command: string; reason: string; cwd: string; k
 export interface EscapeDecision { approved: boolean; by: "user" | "flag" | "unattended" }
 
 const cli = import.meta.dir.startsWith("/$bunfs/") ? [process.execPath] : [process.execPath, join(import.meta.dir, "index.ts")];
+/** How to run Tack itself, from source or from the compiled binary. */
+export const TACK_CLI: readonly string[] = cli;
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 const ESCAPE_TOOL: ToolDefinition = {
@@ -92,10 +94,16 @@ const CUT_TOOL: ToolDefinition = {
   },
 };
 
+function networkNote(sandbox: SandboxSpec): string {
+  if (sandbox.network) return "Network is enabled.";
+  if (!sandbox.proxy) return "Network is disabled.";
+  return `Network reaches only these hosts, through the proxy set in HTTPS_PROXY and HTTP_PROXY: ${sandbox.proxy.hosts.join(", ")}. Tools that ignore those variables have no network; anything else is refused with 403.`;
+}
+
 export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[] {
   const { sandbox } = opts;
   const writeScope = sandbox.mode === "none" ? "OS sandbox disabled." : "Writes are limited to workspace files and run scratch.";
-  const bashSandbox = sandbox.mode === "none" ? writeScope : `${writeScope} Git metadata, tool installations and the log are read-only. Private Tack state is hidden. Network is ${sandbox.network ? "enabled" : "disabled"}.`;
+  const bashSandbox = sandbox.mode === "none" ? writeScope : `${writeScope} Git metadata, tool installations and the log are read-only. Private Tack state and credential files are hidden. ${networkNote(sandbox)}`;
 
   const tools: ToolDefinition[] = [
     {
@@ -367,6 +375,12 @@ export class ToolRuntime extends FileTools {
    * "On" restores the sandbox the run started with. Tool definitions never change, so
    * the prompt cache survives; the caller tells the model.
    */
+  /** The model's command environment: caches in scratch inside the sandbox, and the proxy with an allow-list. */
+  private commandEnv(sandbox: SandboxSpec): NodeJS.ProcessEnv {
+    if (sandbox.mode === "none") return this.env;
+    return { ...this.env, ...cacheEnv(sandbox), ...(sandbox.proxy && !sandbox.network ? proxyEnv(sandbox.proxy) : {}) };
+  }
+
   setSandbox(on: boolean): boolean {
     if (on && this.opts.sandbox.mode === "none") throw new Error("this run was started without a sandbox (--sandbox none), so there is none to switch on");
     if (on === this.sandboxOn) return false;
@@ -500,7 +514,7 @@ export class ToolRuntime extends FileTools {
     const argv = wrapBash(sandbox, command);
     const r = await runProcess(argv, {
       cwd,
-      env: this.env,
+      env: this.commandEnv(sandbox),
       timeoutMs,
       maxCaptureBytes: this.opts.maxCaptureBytes,
       onSpawn: (pid) => this.groups.add(pid),

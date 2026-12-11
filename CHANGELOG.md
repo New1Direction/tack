@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `--allow-host HOST` (repeatable): network only to the hosts you list, such as a package registry. The sandbox reaches only a proxy Tack runs outside it, which allows listed hosts (`*.example.com` for subdomains, `host:port` for other ports), refuses names that resolve to local or cloud-metadata addresses, and logs every connection in the sealed log. Commands get the proxy through `HTTPS_PROXY` and `HTTP_PROXY`; anything that ignores them has no network. On Linux, a relay inside the sandbox (`tack net-bridge`) carries connections to the proxy.
+- Inside the sandbox, package-manager caches go to the run's scratch folder, so npm, pip, Yarn, Bun, Go and uv work there instead of failing to write to the home folder.
+
 ## v0.4.1
 
 Security hardening: the model can no longer read credential files or credential variables from your environment, and provider keys can live in Tack's secret store instead of your shell.
