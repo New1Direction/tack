@@ -76,6 +76,10 @@ export async function recoverCli(values: Values, ref: string | undefined, versio
   const runDir = resolveRun(workspace, ref);
   const runId = runDir.split("/").at(-1)!;
   if (values.discard) return discard(runDir, runId);
+  if (values["on-unknown"] !== undefined) {
+    err("[tack] --on-unknown is chosen when a run starts and can't change on recovery; use --resolve <op>=skip|rerun for one operation.");
+    return HALTED;
+  }
   const sealedLog = join(runDir, "log", "execution.log.jsonl");
   if (ExecutionLog.isSealed(sealedLog) && existsSync(recoveryDir(runId))) {
     // Killed after sealing, before the raw journal was deleted: the run is finished; finish the clean-up.

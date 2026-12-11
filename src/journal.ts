@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { configDir } from "./paths.ts";
-import { fullSync } from "./libc.ts";
+import { syncFd, type SyncLevel } from "./libc.ts";
 import { crashPoint } from "./crash.ts";
 
 const GENESIS = "0".repeat(64);
@@ -62,13 +62,17 @@ export class Journal {
     const droppedBytes = Buffer.byteLength(tail);
     if (droppedBytes) {
       ftruncateSync(fd, Buffer.byteLength(text) - droppedBytes);
-      fullSync(fd);
+      syncFd(fd, "data");
     }
     return { journal, droppedBytes };
   }
 
-  /** Appends a record and syncs it to disk. Only after this returns may Tack act on it. */
-  append(op: string, state: string, data: Record<string, unknown> = {}): JournalRecord {
+  /**
+   * Appends a record and syncs it. Only after this returns may Tack act on it. "full" (F_FULLFSYNC on macOS) is
+   * for records that release an effect outside Tack (a bash gate, an MCP call); it also flushes everything
+   * written before it. Other records use fsync: enough for a process kill, the fault that matters most.
+   */
+  append(op: string, state: string, data: Record<string, unknown> = {}, sync: SyncLevel = "data"): JournalRecord {
     const body = { n: this.records.length + 1, op, state, ts: new Date().toISOString(), ...data } as JournalRecord;
     const json = JSON.stringify(body);
     const hash = hashOf(this.head, json);
@@ -76,7 +80,7 @@ export class Journal {
     crashPoint("journal.before-write");
     writeSync(this.fd, line, null, "utf8");
     crashPoint("journal.before-sync");
-    fullSync(this.fd);
+    syncFd(this.fd, sync);
     this.records.push(body);
     this.head = hash;
     return body;

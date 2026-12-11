@@ -226,9 +226,12 @@ Guaranteed, if the assumptions below hold:
 Assumptions:
 - **Same host and the same user account.** A process running as you outside the sandbox can rewrite the journal,
   log and receipts consistently. That's the same limit SECURITY.md states for receipts.
-- **Process crashes** (SIGKILL, OOM, panic) are the main fault, and the only one tested. For power loss the
-  journal and checkpoints use `F_FULLFSYNC` on macOS (plain `fsync` only reaches the drive's cache there) and
-  `fsync` on Linux, so they should survive it; that is designed, not tested. The log and transcript are not
+- **Process crashes** (SIGKILL, OOM, panic) are the main fault, and the only one tested. Every journal record
+  and checkpoint is fsynced, which is enough for them. For power loss, only the records that release an effect
+  outside Tack, a bash gate's `released` and an MCP call's `sent`, use `F_FULLFSYNC` on macOS (plain `fsync`
+  only reaches the drive's cache there); that also flushes everything written before them. So after a power
+  cut the journal is complete up to the last released effect, and later records may be lost: recovery then
+  redoes pure work and may re-request a model call (counted). That is designed, not tested. The log and transcript are not
   fsynced on every append: after an OS crash they may be behind the journal. A log behind a checkpoint's
   anchor halts the run; the transcript is always restored from the checkpoint.
 - **With `--sandbox none`,** the model's commands could have rewritten the recovery files, so recovery refuses
@@ -282,6 +285,13 @@ As built: 743 lines in six new source files (`libc`, `crash`, `journal`, `durabl
 
 ## 10. Decisions taken
 
+- **`--on-unknown halt|skip|retry`** (default halt), chosen when the run starts, recorded as `on_unknown` in
+  `run_start` and never changed by `tack recover` (it refuses the flag; `--resolve` still decides one
+  operation). It applies only to bash calls, which include `tack mcp` calls, whose outcome is unknown and whose
+  process is gone: a command still running always halts. `skip` tells the model the outcome is unknown;
+  `retry` runs it again and accepts the possible duplicate.
+
+
 1. SIGTERM and SIGHUP leave the run recoverable; Ctrl-C seals.
 2. The bash start barrier is built: a `/bin/sh` gate on fd 3; end of file aborts with exit 125; Tack journals
    `released` (with the process group and time) before writing `go`.
@@ -306,14 +316,17 @@ compactions; sealing), plus 60 seeded runs with a second kill inside recovery. 2
 | Completed with the reference's final files, verified log | 232 |
 | Halted, outcome unknown (bash had started) | 10 |
 | Halted, killed before the run record existed (nothing ran) | 4 |
-| Recovery time (process start to end), median / p95 / max | 214 / 447 / 1177 ms |
+| Recovery time (process start to end), median / p95 / max | 149 / 336 / 780 ms |
+| Final answer identical to the reference (completed runs) | 232 of 232 |
 
 Every kill around model calls, read, search, edit and compaction recovered with no human. Every halt names the
 operation and why.
 
-Cost of durability on the same mock run (12 runs each): median 594 ms on `main`, 1323 ms with the journal,
-about +145 ms per turn, mostly `F_FULLFSYNC` (34 synced records for 5 turns). Against real model calls of
-seconds per turn that's a few percent. Peak extra storage, just before sealing: 23 KB of journal and
+Cost of durability on the same mock run (12 runs each, three repeats). With `F_FULLFSYNC` on every record it
+was 594 ms on `main` against 1323 ms, about +145 ms per turn. With `F_FULLFSYNC` only on the two bash releases
+and plain `fsync` elsewhere: 287/303, 273/329 and 366/335 ms (`main`/durable), a difference within run-to-run
+noise. The sweep's final-answer check: every completed run's last model text and printed answer match the
+reference. Peak extra storage, just before sealing: 23 KB of journal and
 checkpoints for a 2.3 KB transcript and 15 KB log; deleted after sealing.
 
 ## 12. Known limits and counterexamples
@@ -331,3 +344,6 @@ checkpoints for a 2.3 KB transcript and 15 KB log; deleted after sealing.
 - **Not tested:** power loss, Linux beyond CI, chats and extensions (refused), the re-asked approval for
   `bash_outside_sandbox` on recovery, and the time limit's active-time arithmetic.
 - **Same user, same host.** Anything running as you outside the sandbox can rewrite the journal consistently.
+- **Power loss and the start marker:** the gate's `started` marker is not synced. After a power cut (not a
+  process kill) a command that did start could look as if it never started, and recovery would run it again.
+  Syncing the marker would close this at the cost of a sync per bash call; it is left open and documented.

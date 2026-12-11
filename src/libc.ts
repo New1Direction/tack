@@ -27,6 +27,14 @@ export const tryLockExclusive = (fd: number): boolean => libc().symbols.flock(fd
 
 export const unlock = (fd: number): void => { libc().symbols.flock(fd, LOCK_UN); };
 
+/** How hard a write is pushed to disk: "full" survives power loss on macOS; "data" survives a process kill. */
+export type SyncLevel = "full" | "data";
+
+export function syncFd(fd: number, level: SyncLevel): void {
+  if (level === "full") fullSync(fd);
+  else fsyncSync(fd);
+}
+
 /** Durable to the disk itself: F_FULLFSYNC on macOS (falling back to fsync if the filesystem refuses), fsync elsewhere. */
 export function fullSync(fd: number): void {
   if (process.platform === "darwin" && libc().symbols.fcntl(fd, F_FULLFSYNC) === 0) return;

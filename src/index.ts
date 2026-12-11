@@ -69,6 +69,7 @@ const USAGE = `Tack
   tack verify [--chain-only] <path/to/execution.log.jsonl>
   tack providers [name]          List providers, or one provider's models and prices
   tack runs [--plain]            Browse runs in the workspace (Enter resumes one in a chat); --plain prints a table
+  tack ... --on-unknown halt|skip|retry   What recovery does with a bash or MCP call whose outcome is unknown (default halt)
   tack recover [<run>] [--resolve t3.c0=skip|rerun]... [--kill-orphans] [--discard] [--recover-unsandboxed]
                                  Continue a run whose process died (same run), or say why that is unsafe;
                                  with no run, list unsealed runs. Elevations are never restored: pass them again
@@ -187,6 +188,7 @@ async function main(): Promise<number> {
       "task-file": { type: "string" },
       "max-turns": { type: "string" },
       "max-cost": { type: "string" },
+      "on-unknown": { type: "string" },
       "max-time": { type: "string" },
       "bash-timeout": { type: "string" },
       "max-tokens": { type: "string" },
@@ -378,6 +380,9 @@ export async function run(values: Values, task: string, chat?: Chat,
 
   const maxTurns = Math.floor(num(values["max-turns"] as string, "max-turns", 100));
   const maxCost = num(values["max-cost"] as string, "max-cost", 5);
+  // What tack recover does with a bash or MCP call whose outcome is unknown. Fixed for the run, so it's in the log.
+  const onUnknown = (values["on-unknown"] as string | undefined) ?? "halt";
+  if (!["halt", "skip", "retry"].includes(onUnknown)) throw new Error(`--on-unknown must be halt, skip or retry, got "${onUnknown}"`);
   const maxTimeMs = num(values["max-time"] as string, "max-time", 120) * 60_000;
   const bashTimeoutMs = Math.floor(num(values["bash-timeout"] as string, "bash-timeout", 120_000));
   const maxTokens = Math.floor(num(values["max-tokens"] as string, "max-tokens", 32_000));
@@ -507,6 +512,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   if (!recovered) log.append({
     event: "run_start",
     run_id: runId,
+    on_unknown: onUnknown,
     env_removed: runtime.removedEnv,
     provider: providerName,
     model,
@@ -726,7 +732,15 @@ export async function run(values: Values, task: string, chat?: Chat,
    * recovery decision; otherwise intent is saved, the call runs (bash behind its start gate) and its result is
    * saved before anything that depends on it.
    */
+  // MCP calls are made by Tack while the model's `tack mcp` command runs: each is journaled, fully synced,
+  // before it reaches the server, as evidence for recovery.
+  let currentOp: string | undefined, mcpSent = 0;
+  if (mcp) mcp.beforeCall = (server, tool, args) => {
+    rj.record(`${currentOp ?? "run"}.mcp${++mcpSent}`, "sent", { server, tool, arguments: args }, "full");
+    crashPoint("mcp.after-sent");
+  };
   const durableTool = async (op: string, turn: number, index: number, call: ToolCall): Promise<ToolResult> => {
+    currentOp = op;
     const saved = rj.journal.find(op, "done");
     if (saved) return runtime.record(call, saved.raw as Parameters<typeof runtime.record>[1], op, "reused");
     const decision = recovered?.decisions.get(op);
@@ -742,7 +756,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     const gated = cls === "effect" || cls === "escape";
     const raw = await runtime.perform(call, gated ? {
       marker: rj.markerPath(op),
-      release: (pgid) => { rj.record(op, "released", { pgid, at: Date.now() }); crashPoint("tool.after-release"); },
+      release: (pgid) => { rj.record(op, "released", { pgid, at: Date.now() }, "full"); crashPoint("tool.after-release"); },
     } : undefined);
     crashPoint(`tool.before-done`);
     rj.record(op, "done", { raw });

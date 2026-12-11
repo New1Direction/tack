@@ -271,6 +271,9 @@ export class McpBroker {
     this.dir = mcpRequests(log.dir);
   }
 
+  /** Called just before a tool call is sent to a server; a throw stops the call. Set by the run for its journal. */
+  beforeCall?: (server: string, tool: string, args: Record<string, unknown>) => void;
+
   get names(): string[] { return [...this.servers.keys()]; }
   isStarted(name: string): boolean { return !!this.servers.get(name)?.started; }
 
@@ -348,6 +351,7 @@ export class McpBroker {
         entry.decision = "approved";
         entry.decided_by = decision.by;
       }
+      this.beforeCall?.(server.name, req.tool, args);
       const r = await server.callTool(req.tool, args);
       return finish(r.text, r.isError);
     } catch (e) {
