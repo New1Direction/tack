@@ -192,7 +192,7 @@ tack recover last
 The repository is also a GitHub Action. It installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed:
 
 ```yaml
-- uses: New1Direction/tack@v0.5.0
+- uses: New1Direction/tack@v0.6.0
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:
