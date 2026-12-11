@@ -138,6 +138,31 @@ function listFiles(dir: string): string[] {
 }
 
 /** Copies every valid extension into `dest` (in the run folder). Tool and command names must be unique across extensions. */
+/** The digest of an extension's files: each relative path and its bytes, in order. */
+function hashExtension(dir: string, files: readonly string[]): string {
+  const hash = createHash("sha256");
+  for (const f of files) hash.update(f).update("\0").update(readFileSync(join(dir, f))).update("\0");
+  return hash.digest("hex");
+}
+
+/**
+ * For recovery: the extensions a run used, from the read-only copies in its run folder, never from the live
+ * config, so an extension changed or removed since the crash can't run in its place. Throws when a copy is
+ * missing, its files no longer match the digest the run recorded, or a secret it names is no longer set.
+ */
+export function reloadExtensions(runExtensions: string, recorded: readonly { name: string; sha256: string }[]): Extension[] {
+  return recorded.map(({ name, sha256 }) => {
+    const dir = join(runExtensions, name);
+    if (!existsSync(join(dir, "extension.json"))) throw new Error(`extension ${name}: its copy in the run folder is missing`);
+    const manifest = parseManifest(JSON.parse(readFileSync(join(dir, "extension.json"), "utf8")));
+    if (manifest.name !== name) throw new Error(`extension ${name}: the copy in the run folder is named ${manifest.name}`);
+    const now = hashExtension(dir, listFiles(dir));
+    if (now !== sha256) throw new Error(`extension ${name}: its files changed since the run started`);
+    readSecrets(manifest.secrets);
+    return { ...manifest, dir, sha256 };
+  });
+}
+
 export function installExtensions(dest: string, source = extensionsDir()): ExtensionsResult {
   const out: ExtensionsResult = { extensions: [], skipped: [] };
   if (!existsSync(source)) return out;
@@ -155,17 +180,15 @@ export function installExtensions(dest: string, source = extensionsDir()): Exten
       if (files.reduce((n, f) => n + statSync(join(dir, f)).size, 0) > MAX_BYTES) throw new Error(`larger than ${MAX_BYTES} bytes`);
       const target = join(dest, manifest.name);
       if (existsSync(target)) throw new Error(`another extension is already named ${manifest.name}`);
-      const hash = createHash("sha256");
       for (const f of files) {
         mkdirSync(join(target, f, ".."), { recursive: true, mode: 0o700 });
         cpSync(join(dir, f), join(target, f));
         // Read-only, keeping the execute bit for scripts.
         chmodSync(join(target, f), statSync(join(dir, f)).mode & 0o111 ? 0o555 : 0o444);
-        hash.update(f).update("\0").update(readFileSync(join(target, f))).update("\0");
       }
       manifest.tools.forEach((t) => tools.add(t.name));
       manifest.commands.forEach((c) => commands.add(c.name));
-      out.extensions.push({ ...manifest, dir: target, sha256: hash.digest("hex") });
+      out.extensions.push({ ...manifest, dir: target, sha256: hashExtension(target, files) });
     } catch (e) {
       out.skipped.push({ path: entry, reason: e instanceof Error ? e.message : String(e) });
     }

@@ -7,6 +7,10 @@
 - **Google Gemini** (`--provider gemini`, `GEMINI_API_KEY` from Google AI Studio) through Google's own API, with thought signatures echoed back across tool calls and prices from the catalog. There is no Gemini subscription login: Google's terms forbid using Gemini CLI or Antigravity sign-ins in other tools.
 - **OpenRouter, Fireworks, MiniMax (and MiniMax CN) and Vercel AI Gateway.** Each model records whether it speaks Chat Completions or Anthropic Messages, and Tack picks the format per model. 23 providers, 886 models.
 - `scripts/sync-pi-catalog.ts --only id,...` updates just those providers and keeps the rest of the catalog as it is.
+- **Recovering chats and runs with extensions.** `tack recover` continues a chat in a terminal (it refuses
+  without one) and never restores a `/sandbox off` from before the crash. A run with extensions recovers with
+  the read-only copies from its run folder, checked against their recorded digests; an extension call with
+  no saved result halts as unknown until `--resolve` settles it.
 
 ## v0.5.0
 

@@ -4,6 +4,7 @@
  *
  * Nothing irreversible happens before every check passes: a crash during recovery leaves the run as it was.
  */
+import { reloadExtensions, type Extension } from "./extensions.ts";
 import { existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { basename, join } from "node:path";
@@ -35,6 +36,8 @@ export interface Recovered {
   turn: number;
   checkpointText: string;
   decisions: Map<string, Decision>;
+  /** The run's extensions, reloaded from its run folder and checked against their recorded digests. */
+  extensions: Extension[];
   restore: {
     total: Usage;
     cost: number;
@@ -211,12 +214,19 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   catch (e) { throw new Halt(`execution log for ${runId} can't be trusted: ${(e as Error).message}`); }
 
   if (meta.version !== version) throw new Halt(`run ${runId} was started by Tack ${String(meta.version)}; this is ${version}. Recover it with that version.`);
-  if (meta.chat) throw new Halt(`run ${runId} was a chat; recovering chats is not supported yet. tack --resume ${runId} continues it as a new run once it is sealed (tack recover ${runId} --discard).`);
   const sandbox = meta.sandbox as { requested: string };
   if (sandbox.requested === "none" && !opts.recoverUnsandboxed) {
     throw new Halt(`run ${runId} ran with --sandbox none, so its commands could have changed its recovery files. Pass --recover-unsandboxed to trust them anyway.`);
   }
-  if (Array.isArray(meta.extensions) && meta.extensions.length) throw new Halt(`run ${runId} used extensions, whose calls can't be reconciled; recovering it is not supported yet.`);
+
+  // Extensions: the same files as when the run started, or nothing runs. A call whose result was not saved stays
+  // unknown (decide() halts on it); only --resolve settles it, since nothing is known about an extension's effects.
+  let startEvent: Record<string, unknown> | undefined;
+  for (let seq = 1; !startEvent && log.entry(seq); seq++) if (log.entry(seq)!.event === "run_start") startEvent = log.entry(seq);
+  const recordedExt = Array.isArray(startEvent?.extensions) ? startEvent.extensions as { name: string; sha256: string }[] : [];
+  let extensions: Extension[];
+  try { extensions = reloadExtensions(join(runDir, "extensions"), recordedExt); }
+  catch (e) { throw new Halt(`run ${runId} can't be recovered: ${(e as Error).message}.`); }
 
   // Anchors: every checkpoint named the log entry it followed; the log must still hold it unchanged.
   const requested = journal.records.filter((r) => r.state === "requested" && /^t\d+\.m$/.test(r.op));
@@ -264,7 +274,7 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   }
 
   const recovered: Recovered = {
-    runId, runDir, log, rj, meta, turn, checkpointText, decisions: new Map(),
+    runId, runDir, log, rj, meta, turn, checkpointText, decisions: new Map(), extensions,
     restore: { ...fromLogState, activeMs, unaccountedCalls, outputs },
     report: { turn, downtime_ms: downtimeMs, log_dropped_bytes: logDropped, journal_dropped_bytes: journalDropped, orphans, orphans_killed: killed },
   };

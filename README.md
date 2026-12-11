@@ -183,7 +183,7 @@ tack recover last
 - Only one process can own a run. A command still running from the crashed process stops recovery; `--kill-orphans` stops it (its outcome stays unknown).
 - Ctrl-C ends a run and seals it. SIGTERM and SIGHUP (shutdown, closed terminal) leave it recoverable.
 - The journal holds raw model answers and tool output, so it lives in `~/.config/tack/recovery/`, hidden from the model, extensions and MCP servers. It's deleted when the run seals, by `tack recover <run> --discard`, or after 7 days untouched.
-- Chats and runs with extensions can't be recovered yet. Guarantees, limits and the crash tests: [DURABILITY.md](DURABILITY.md).
+- A chat recovers in a terminal and carries on where it stopped. A run with extensions recovers using the copies it started with; an extension call that may have taken effect halts until you `--resolve` it. Guarantees, limits and the crash tests: [DURABILITY.md](DURABILITY.md).
 
 ## Run in CI
 

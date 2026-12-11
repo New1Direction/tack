@@ -452,7 +452,9 @@ export async function run(values: Values, task: string, chat?: Chat,
   const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
   if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
   // Extensions always run in an OS sandbox; without one available they are not loaded.
-  const installed = values["no-extensions"] || recovered ? { extensions: [], skipped: [] }
+  if (recovered?.extensions.length && !spec.kind) throw new Error("this run used extensions, which need the OS sandbox, and it is unavailable here");
+  const installed = recovered ? { extensions: recovered.extensions, skipped: [] }
+    : values["no-extensions"] ? { extensions: [], skipped: [] }
     : spec.kind ? installExtensions(join(runDir, "extensions"))
     : { extensions: [], skipped: existsSync(extensionsDir()) ? [{ path: "all", reason: "extensions need the OS sandbox, which is unavailable here" }] : [] };
   for (const s of installed.skipped) warnings.push(`extension ${s.path} not loaded: ${s.reason}`);
