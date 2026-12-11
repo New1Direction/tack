@@ -42,3 +42,21 @@ On Opus with the 5-minute cache, a cut pays only if `removed × turns_left > 24 
 The pilots showed the same thing. On the postmortem task (one trial per arm, all 12/12 correct), cutting or summarizing mid-task cut peak context by a third to two thirds but cost about 50% more on Anthropic, because each cut rewrote the cache after it. On gpt-6.2-sol the nudge arm cost 4% more and the summary arm 35% more.
 
 Tack therefore applies a requested cut only when the rule says it pays, at a new task, or once the cache has expired (`--cut-timing auto`, the default). Only the harness writes the transcript, so the model cannot skip the rule.
+
+## Does long context hurt accuracy? (11 December 2026)
+
+Three pilots on DeepSeek asked whether a model gets answers wrong when nothing manages its context. Each ran a full arm (no cutting, no summarizing) against a control arm holding only what the task needs, with the decision rule fixed in the code before running. One trial per task and arm.
+
+**Bug fixes next to big repos (`eval/context-pilot`).** Five Python bugs in about 100k-token repos of unrelated modules, docs and logs. With a shell the model grepped the logs and peaked at 16–74k tokens; without one (`--no-shell`) it opened only the files whose names pointed at the bug and peaked at 17–46k. All arms passed 5 of 5 both times ($0.70 for the second run). Unrelated files don't create context pressure: the model doesn't read them.
+
+**Answers spread across long documents (`eval/reading-pilot`).** Each task fills in a table whose entries are stated across many documents, between old values, rejected proposals and later corrections. Both arms run with `--no-shell`, so the documents have to be read. A task passes only if every entry is right.
+
+| Model | Documents per task | Peak context | Control | Full documents | Cost |
+|---|---|---|---|---|---|
+| `deepseek-v4-pro` | ~100k tokens | 81–122k | 129/129 entries | 129/129 entries | $0.96 for 10 runs |
+| `deepseek-flash` | ~100k tokens | 83–99k | 129/129 | 129/129 | $0.23 for 10 runs |
+| `deepseek-flash` | ~400k tokens | 131–374k | (same facts as above) | 129/129 | $0.66 for 5 runs |
+
+No run lost an entry to long context. The weaker model read in smaller pieces (about 50% more turns at 100k, 17–47 turns at 400k) but stayed exact up to 374k tokens, about 37% of its 1M window.
+
+What this does and doesn't show: on lookup-and-override work, these models don't need context managed for accuracy at these sizes, so context management in Tack is for cost and speed. It doesn't cover tasks that need reasoning across what was read, other model families, windows filled closer to their limit, or more than one trial per task.
