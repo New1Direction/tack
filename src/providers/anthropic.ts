@@ -40,8 +40,6 @@ export function toAnthropicMessages(messages: Message[]): Array<{ role: string; 
 }
 
 export class AnthropicProvider implements Provider {
-  readonly name = "claude-api" as const;
-
   constructor(
     readonly model: string,
     private readonly apiKey: string,
@@ -50,6 +48,8 @@ export class AnthropicProvider implements Provider {
     private readonly baseUrl = process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com",
     /** "1h" asks for the 1-hour cache (2x write price); the default is 5 minutes. */
     private readonly cacheTtl: CacheTtl = "5m",
+    /** The provider as Tack names it: claude-api, or a third party that serves the Anthropic format. */
+    readonly name: string = "claude-api",
   ) {}
 
   async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse> {
@@ -79,7 +79,7 @@ export class AnthropicProvider implements Provider {
           headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": this.apiKey },
           body,
         }),
-        { label: "Anthropic", ...this.retry },
+        { label: this.name === "claude-api" ? "Anthropic" : this.name, ...this.retry },
       );
       // A proxy that ignores `stream` answers with the whole message.
       if (!resp.headers.get("content-type")?.includes("text/event-stream")) return toResponse((await resp.json()) as AnthropicMessage);

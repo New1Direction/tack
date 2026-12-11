@@ -2,7 +2,7 @@
 
 ## pi (`@earendil-works/pi-ai`)
 
-`src/providers/catalog.json` (provider addresses, key variable names, model IDs, context windows, prices and request quirks) is generated from pi's provider catalog by `scripts/sync-pi-catalog.ts`. The quirks it records are applied in `src/providers/chat-completions.ts`.
+`src/providers/catalog.json` (provider addresses, key variable names, model IDs, context windows, prices and request quirks) is generated from pi's provider catalog by `scripts/sync-pi-catalog.ts`. The quirks it records are applied in `src/providers/chat-completions.ts`. `src/providers/gemini.ts` follows pi's `google-generative-ai` adapter for the Gemini request shape and for echoing thought signatures back.
 
 Source: https://github.com/earendil-works/pi
 
