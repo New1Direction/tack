@@ -10,7 +10,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { crashPoint } from "./crash.ts";
 import { Journal, recoveryDir, type JournalRecord } from "./journal.ts";
-import { fullSync, tryLockExclusive } from "./libc.ts";
+import { syncFd, tryLockExclusive, type SyncLevel } from "./libc.ts";
 import { readTranscript } from "./transcript-file.ts";
 import type { ExecutionLog } from "./log.ts";
 
@@ -72,11 +72,11 @@ const checkpointName = (turn: number) => `checkpoint-${turn}.md`;
 function writeDurably(dir: string, name: string, data: string): void {
   const tmp = join(dir, `.${name}.tmp`);
   const fd = openSync(tmp, "w", 0o600);
-  try { writeSync(fd, data); fullSync(fd); } finally { closeSync(fd); }
+  try { writeSync(fd, data); syncFd(fd, "data"); } finally { closeSync(fd); }
   crashPoint("checkpoint.before-rename");
   renameSync(tmp, join(dir, name));
   const dfd = openSync(dir, "r");
-  try { fullSync(dfd); } finally { closeSync(dfd); }
+  try { syncFd(dfd, "data"); } finally { closeSync(dfd); }
 }
 
 /** The durable side of one run: its journal, lock and checkpoints. */
@@ -118,8 +118,8 @@ export class RunJournal {
     return readFileSync(join(this.dir, name), "utf8");
   }
 
-  record(op: string, state: string, data: Record<string, unknown> = {}): JournalRecord {
-    return this.journal.append(op, state, data);
+  record(op: string, state: string, data: Record<string, unknown> = {}, sync: SyncLevel = "data"): JournalRecord {
+    return this.journal.append(op, state, data, sync);
   }
 
   /** Where the bash gate marks that a command actually started. */

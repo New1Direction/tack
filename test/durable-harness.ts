@@ -210,12 +210,16 @@ export const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 /** What an uninterrupted run produces, to compare recovered runs with. */
 export interface Reference { toolOps: string[]; effects: string[]; usageSum: Record<string, number>; modelTurns: number; notes: string; final: string }
 
+/** The model's final answer: the text of the last model turn in the log. */
+export const finalAnswer = (log: Record<string, any>[]): string =>
+  String(log.filter((e) => e.event === "model_turn").at(-1)?.text ?? "");
+
 export async function reference(): Promise<Reference> {
   const o = await scenario({});
   if (o.end !== "completed") throw new Error(`reference run did not complete: ${o.procs[0]!.stderr.slice(-500)}`);
   const f = logFacts(o.ws);
   return { toolOps: f.toolOps, effects: effects(o.ws), usageSum: f.usageSum, modelTurns: f.modelTurns,
-    notes: readFileSync(join(o.ws, "notes.txt"), "utf8"), final: String(f.end?.result ?? "") };
+    notes: readFileSync(join(o.ws, "notes.txt"), "utf8"), final: finalAnswer(f.log) };
 }
 
 /** The ways a crash-and-recover run can be wrong. Empty means correct. */
@@ -252,8 +256,12 @@ export function check(o: Outcome, ref: Reference): Check {
     if (journalOf(o.ws).length) v.push("journal not deleted after sealing");
     const verified = ExecutionLog.verifyFile(join(runDirOf(o.ws), "log", "execution.log.jsonl"));
     if (!verified.ok) v.push(`tack verify fails: ${verified.error}`);
-    correct = readFileSync(join(o.ws, "notes.txt"), "utf8") === ref.notes && String(f.end?.result ?? f.end?.reason) !== "";
-    if (!correct) v.push("final workspace differs from the reference");
+    const answer = finalAnswer(f.log);
+    if (answer !== ref.final) v.push(`final answer "${answer}" != reference "${ref.final}"`);
+    const printed = o.procs.map((p) => p.stdout.trim()).filter(Boolean).at(-1);
+    if (printed !== undefined && printed !== ref.final) v.push(`printed answer "${printed}" != reference`);
+    correct = readFileSync(join(o.ws, "notes.txt"), "utf8") === ref.notes && answer === ref.final;
+    if (readFileSync(join(o.ws, "notes.txt"), "utf8") !== ref.notes) v.push("final workspace differs from the reference");
   } else if (o.end === "halted") {
     for (const h of o.halts) if (!h.includes("outcome unknown") && !h.includes("nothing ran")) v.push(`halt without a precise reason: ${h.slice(0, 200)}`);
   }

@@ -123,7 +123,7 @@ function activeTime(records: readonly JournalRecord[]): { activeMs: number; down
 }
 
 /** Decides each tool call of the replayed turn that was intended but has no saved result. */
-function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, killOrphans: boolean, killed: string[]): { decisions: Map<string, Decision>; unknown: string[]; reasons: string[] } {
+function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, killOrphans: boolean, killed: string[], onUnknown: string): { decisions: Map<string, Decision>; unknown: string[]; reasons: string[] } {
   const decisions = new Map<string, Decision>();
   const unknown: string[] = [], reasons: string[] = [];
   const intended = rj.records.filter((r) => r.state === "intended" && opTurn(r.op) === turn);
@@ -132,7 +132,7 @@ function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, kill
     if (rj.journal.find(op, "done")) continue;
     const cls = rec.class as ToolClass;
     const call = rec.call as { name: string; arguments: Record<string, unknown> };
-    let verdict: Decision | null = null, why = "";
+    let verdict: Decision | null = null, why = "", settleable = false;
     if (cls === "pure" || cls === "idempotent") verdict = { kind: "rerun", why: `${call.name} has no side effects; running it again` };
     else if (cls === "edit") {
       const edit = rec.edit as { path: string; before: string; after: string; output: string } | undefined;
@@ -145,23 +145,29 @@ function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, kill
       }
     } else if (cls === "effect" || cls === "escape") {
       const released = rj.journal.find(op, "released");
+      settleable = true;
       if (!released) verdict = { kind: "rerun", why: "the command was never released past its start gate, so it never ran" };
       else if (killed.includes(op)) why = "its process group was still running and was killed by --kill-orphans; it may have taken partial effect";
       else if (groupAlive(released.pgid as number, released.at as number)) {
+        settleable = false; // running now: skipping or retrying it could act twice at once
         why = `its process group ${String(released.pgid)} is still running`;
         if (!killOrphans) why += "; wait for it to finish, or pass --kill-orphans (the outcome then stays unknown)";
       } else if (!existsSync(rj.markerPath(op))) verdict = { kind: "rerun", why: "the gate was released but never started the command" };
       else why = "the command started, and Tack stopped before its result was saved";
+      const sent = rj.records.filter((r) => r.state === "sent" && r.op.startsWith(`${op}.mcp`));
+      if (why && sent.length) why += `; it had sent ${sent.map((r) => `MCP ${String(r.server)} ${String(r.tool)}`).join(", ")}`;
     } else why = `${call.name} is an extension tool; nothing is known about its effects`;
 
-    const choice = resolve.get(op);
+    // The person's per-operation answer first, then the run's --on-unknown policy for bash and MCP calls.
+    const choice = resolve.get(op) ?? (!verdict && settleable && onUnknown !== "halt" ? (onUnknown === "retry" ? "rerun" : "skip") : undefined);
+    const byPolicy = !resolve.has(op) && choice !== undefined;
     if (verdict && !choice) { decisions.set(op, verdict); continue; }
-    if (choice === "rerun") { decisions.set(op, { kind: "rerun", why: "the person chose to run it again" }); continue; }
+    if (choice === "rerun") { decisions.set(op, { kind: "rerun", why: byPolicy ? `--on-unknown retry: run again (${why})` : "the person chose to run it again" }); continue; }
     if (choice === "skip") {
       decisions.set(op, {
-        kind: "skip", why: "the person chose to continue without running it again",
+        kind: "skip", why: byPolicy ? `--on-unknown skip (${why})` : "the person chose to continue without running it again",
         output: `Outcome unknown: ${why || "Tack stopped before this call's result was saved"}. It may or may not have taken effect. ` +
-          "The person chose to continue without running it again: check the current state before redoing it.",
+          `${byPolicy ? "The run was started with --on-unknown skip, so" : "The person chose that"} it is not run again: check the current state before redoing it.`,
       });
       continue;
     }
@@ -264,7 +270,8 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   };
   if (ending) return { finalize: recovered };
 
-  const { decisions, unknown, reasons } = decide(rj, turn, opts.resolve, opts.killOrphans, killed);
+  const onUnknown = String((meta.values as Values)["on-unknown"] ?? "halt");
+  const { decisions, unknown, reasons } = decide(rj, turn, opts.resolve, opts.killOrphans, killed, onUnknown);
   const strayOrphans = orphans.filter((o) => !killed.some((k) => o.startsWith(k)) && !unknown.some((u) => o.startsWith(u)));
   if (unknown.length) {
     writeFileSync(join(dir, "halted.json"), JSON.stringify({ at: new Date().toISOString(), unknown, reasons }));

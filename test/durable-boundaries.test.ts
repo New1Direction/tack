@@ -1,6 +1,7 @@
 /** Recovery boundaries the crash sweep can't reach by killing at a point: races, tampering, signals, leftovers. */
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recoveryDir } from "../src/journal.ts";
 import { ExecutionLog } from "../src/log.ts";
@@ -173,4 +174,99 @@ t("a recovered run reuses the turn's saved results and never repeats a finished 
   expect(counter(o.ws, "B")).toBe(1);
   const rec = logOf(o.ws).find((e) => e.event === "recovery")!;
   expect(rec.reused).toContain("t3.c0");
+}, SLOW);
+
+ts("an approval is never carried over a crash: recovery asks again, and an unattended recovery is denied", async () => {
+  const script = [[{ name: "bash_outside_sandbox", input: { command: increment("A"), reason: "needs the counter" } }]];
+  // Killed after intent, before the gate released the command: it never ran.
+  const c = await crashed("tool.after-intent:1", ["--approve-unsandboxed"], script);
+  const denied = await c.recover([]);
+  expect(denied.code).toBe(0);
+  expect(counter(c.ws, "A")).toBe(0);
+  const exec = logOf(c.ws).filter((e) => e.event === "tool_exec" && e.op === "t1.c0");
+  expect(exec.length).toBe(1);
+  expect(exec[0]!.is_error).toBe(true);
+  // The original run was approved by its flag; the recovered call was asked again and nobody could approve.
+  const asked = logOf(c.ws).filter((e) => e.event === "sandbox_escape").map((e) => e.decided_by);
+  expect(asked).toEqual(["unattended"]);
+
+  // The same crash, recovered with the approval given again: it runs once.
+  const again = await crashed("tool.after-intent:1", ["--approve-unsandboxed"], script);
+  const approved = await again.recover(["--approve-unsandboxed"]);
+  again.mock.stop(); c.mock.stop();
+  expect(approved.code).toBe(0);
+  expect(counter(again.ws, "A")).toBe(1);
+}, SLOW);
+
+t("the time limit counts active time only: downtime between the crash and recovery is not charged", async () => {
+  const c = await crashed("model.after-save:2", [...sandboxArgs, "--max-time", "0.1"]); // 6 s of active time
+  await Bun.sleep(7000);
+  const p = await c.recover();
+  c.mock.stop();
+  expect(p.code).toBe(0);
+  const log = logOf(c.ws);
+  expect(log.find((e) => e.event === "recovery")!.downtime_ms).toBeGreaterThanOrEqual(7000);
+  const end = log.find((e) => e.event === "run_end")!;
+  expect(end.reason).toBe("completed");
+  expect(end.elapsed_ms).toBeLessThan(6000);
+}, SLOW);
+
+t("--on-unknown skip continues past a started bash call without running it again; the choice is in the log", async () => {
+  const o = await scenario({ crashAt: "tool.before-done:1", args: ["--on-unknown", "skip"] });
+  expect(o.end).toBe("completed");
+  expect(counter(o.ws, "A")).toBe(1);
+  const log = logOf(o.ws);
+  expect(log.find((e) => e.event === "run_start")!.on_unknown).toBe("skip");
+  const d = log.find((e) => e.event === "recovery")!.decisions["t1.c0"];
+  expect(d.kind).toBe("skip");
+  expect(d.why).toContain("--on-unknown skip");
+  expect(String(log.find((e) => e.event === "tool_exec" && e.op === "t1.c0")!.output)).toContain("Outcome unknown");
+}, SLOW);
+
+t("--on-unknown retry runs a started bash call again, accepting the duplicate", async () => {
+  const o = await scenario({ crashAt: "tool.before-done:1", args: ["--on-unknown", "retry"] });
+  expect(o.end).toBe("completed");
+  expect(counter(o.ws, "A")).toBe(2);
+  expect(logOf(o.ws).find((e) => e.event === "recovery")!.decisions["t1.c0"].kind).toBe("rerun");
+}, SLOW);
+
+t("--on-unknown is fixed at run start: recover refuses to change it, and the default is halt", async () => {
+  const c = await crashed("tool.before-done:1");
+  const p = await c.recover([...recoverArgs, "--on-unknown", "skip"]);
+  const q = await c.recover();
+  c.mock.stop();
+  expect(p.code).toBe(3);
+  expect(p.stderr).toContain("chosen when a run starts");
+  expect(q.code).toBe(3);
+  expect(logOf(c.ws).find((e) => e.event === "run_start")!.on_unknown).toBe("halt");
+  const bad = await tack([...base(c.ws), "--on-unknown", "maybe", TASK], envFor("http://127.0.0.1:9"), c.ws);
+  expect(bad.code).not.toBe(0);
+  expect(bad.stderr).toContain("halt, skip or retry");
+}, SLOW);
+
+ts("an MCP call is journaled before it is sent, and a halt names it", async () => {
+  const config = mkdtempSync(join(tmpdir(), "tack-durable-mcp-"));
+  const server = join(config, "mock-mcp.js");
+  writeFileSync(server, `
+let buf = "";
+process.stdin.setEncoding("utf8").on("data", (c) => { buf += c; let i;
+  while ((i = buf.indexOf("\\n")) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+    const r = m.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "a", version: "1" } }
+      : m.method === "tools/list" ? { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
+      : { content: [{ type: "text", text: "echoed" }] };
+    if (m.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: r }) + "\\n"); } });`);
+  writeFileSync(join(config, "mcp.json"), JSON.stringify({ servers: { alpha: { command: ["bun", server], policy: "allow" } } }), { mode: 0o600 });
+  const script = [[{ name: "bash", input: { command: `tack mcp alpha echo --json '{"text":"hi"}'` } }]];
+  const env = { TACK_CONFIG_DIR: config };
+  const ws = workspace();
+  const mock = startMock(script);
+  const killed = await tack([...base(ws), ...sandboxArgs, TASK], envFor(mock.url, { ...env, TACK_CRASH_AT: "mcp.after-sent:1" }), ws);
+  expect(killed.signal).toBe("SIGKILL");
+  const r1 = await tack(["recover", "last", "-w", ws, ...recoverArgs], envFor(mock.url, env), ws);
+  const r2 = await tack(["recover", "last", "-w", ws, ...recoverArgs, "--kill-orphans"], envFor(mock.url, env), ws);
+  mock.stop();
+  expect(r1.code).toBe(3);
+  expect(r1.stderr).toContain("outcome unknown");
+  expect(r1.stderr).toContain("sent MCP alpha echo");
+  expect(r2.code).toBe(3);
 }, SLOW);
