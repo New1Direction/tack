@@ -35,7 +35,7 @@ Choose a provider, then run its chat command from the repository you want Tack t
 | Anthropic API (default) | Set `ANTHROPIC_API_KEY` | `tack` |
 | OpenAI API | Set `OPENAI_API_KEY` | `tack --provider openai-api` |
 
-Tack also speaks OpenAI Chat Completions, which most other providers use. `tack providers` lists them (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others) with the variable each one reads its key from; `tack providers <name>` lists that provider's models, context windows and prices. For example, `tack --provider deepseek` with `DEEPSEEK_API_KEY` set. Any other Chat Completions endpoint, such as a local model server, works with `--provider openai-compatible --base-url <url> --model <id>` (key, if needed, in `OPENAI_COMPATIBLE_API_KEY`).
+Tack also speaks OpenAI Chat Completions, which most other providers use. `tack providers` lists them (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others) with the variable each one reads its key from; `tack providers <name>` lists that provider's models, context windows and prices. For example, `tack --provider deepseek` with `DEEPSEEK_API_KEY` set, or stored once with `tack secret set DEEPSEEK_API_KEY` (the key on stdin) so it stays out of your shell. Any provider's key works either way. Any other Chat Completions endpoint, such as a local model server, works with `--provider openai-compatible --base-url <url> --model <id>` (key, if needed, in `OPENAI_COMPATIBLE_API_KEY`).
 
 The provider list, prices and per-model request quirks come from [pi](https://github.com/earendil-works/pi)'s catalog (MIT); see [THIRD_PARTY.md](THIRD_PARTY.md).
 
@@ -186,6 +186,10 @@ Inputs: `task`, `provider`, `model`, `max-cost`, `max-turns`, `args` (extra flag
 With `upload-log: "true"` the action uploads `.harness/runs` (transcript and sealed log) as an artifact, even when the run fails, so a reviewer can download it and run `tack verify --chain-only` on the log to confirm what the agent ran. It is off by default: **on a public repository, any GitHub user can download workflow artifacts**, and the log holds every command and its output. Known secret patterns are scrubbed, but that is not a guarantee that nothing private is in it. The action prints a warning when it uploads from a public repository.
 
 ## Sandbox and run limits
+
+What the sandbox, the sealed log and the other protections guarantee, and where each one stops, is in [SECURITY.md](SECURITY.md).
+
+The model's commands can't read credential files in your home folder (`~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles, keychains and similar) and don't get credential-looking environment variables such as `GITHUB_TOKEN`. `--keep-env NAME` passes one variable through when a task needs it.
 
 Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata, home tool installations and the execution log are read-only. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](src/sandbox.ts)
 

@@ -31,6 +31,32 @@ export function homePaths(): string[] {
   return [...new Set([homedir(), process.env.HOME || homedir()].map(p => canonical(p)))];
 }
 
+/**
+ * Where credentials usually live in a home folder. Hidden from the model's commands, file tools,
+ * extensions and MCP servers, like Tack's own config. Give an extension or server what it needs as a
+ * named secret instead.
+ */
+const CREDENTIAL_PATHS = [
+  ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".oci", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
+  ".yarnrc.yml", ".gem/credentials", ".cargo/credentials", ".cargo/credentials.toml", ".terraform.d/credentials.tfrc.json",
+  ".config/gh", ".config/gcloud", ".config/git/credentials", ".config/hub", ".config/op", ".config/doctl",
+  ".config/heroku", ".config/netlify", ".config/vercel", ".config/fly", ".fly", ".wrangler", ".config/.wrangler",
+  ".password-store", ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium",
+  ".config/BraveSoftware", ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history",
+  "Library/Keychains", "Library/Cookies", "Library/Application Support/Google/Chrome",
+  "Library/Application Support/Firefox", "Library/Application Support/BraveSoftware", "Library/Application Support/Arc",
+  "Library/Application Support/com.apple.TCC", "Library/Messages", "Library/Mail",
+];
+
+export function credentialPaths(): string[] {
+  return [...new Set(homePaths().flatMap(home => CREDENTIAL_PATHS.map(rel => canonical(join(home, rel)))))];
+}
+
+/** Everything the model must not read: Tack's private config and credential locations. */
+export function hiddenPaths(): string[] {
+  return [...new Set([...privateDirs(), ...credentialPaths()])];
+}
+
 export function privateDirs(): string[] {
   const names = ["tack", "minimal-harness"];
   const roots = [configHome(), ...homePaths().map(home => join(home, ".config"))];

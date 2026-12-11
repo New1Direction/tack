@@ -459,3 +459,35 @@ test("the cut tool lists and cuts blocks of the run's transcript", async () => {
   expect(readFileSync(transcript.path, "utf8").length).toBeLessThan(before - 8000);
   expect(readFileSync(transcript.path, "utf8")).toContain(`log seq=${read.log_seq}`);
 });
+
+/** Plants credential files in the (temporary) home, as a person's real ~/.ssh and ~/.aws would be. */
+function plantCredentials() {
+  const home = process.env.HOME!;
+  mkdirSync(join(home, ".ssh"), { recursive: true });
+  mkdirSync(join(home, ".aws"), { recursive: true });
+  writeFileSync(join(home, ".ssh", "id_ed25519"), "SSH-PRIVATE-KEY-PLANTED");
+  writeFileSync(join(home, ".aws", "credentials"), "AWS-CREDENTIALS-PLANTED");
+  writeFileSync(join(home, ".netrc"), "NETRC-PLANTED");
+  return home;
+}
+
+test.skipIf(!hasSandbox)("sandbox: the model's commands can't read credential files in the home folder", async () => {
+  const home = plantCredentials();
+  writeFileSync(join(home, "ordinary.txt"), "ORDINARY-READABLE");
+  for (const mode of ["workspace", "log"] as const) {
+    const { call } = setup(mode, false);
+    const r = await call("bash", { command: `cat ${home}/.ssh/id_ed25519 ${home}/.aws/credentials ${home}/.netrc ${home}/ordinary.txt 2>&1; ls ${home}/.ssh 2>&1` });
+    expect(r.content).not.toContain("PLANTED");
+    expect(r.content).toContain("ORDINARY-READABLE");
+  }
+});
+
+test("file tools refuse credential files, even with --sandbox none", async () => {
+  const home = plantCredentials();
+  const { call } = setup("none");
+  for (const path of [join(home, ".ssh", "id_ed25519"), join(home, ".aws", "credentials"), join(home, ".netrc")]) {
+    const r = await call("read", { path });
+    expect(r.is_error).toBe(true);
+    expect(r.content).not.toContain("PLANTED");
+  }
+});

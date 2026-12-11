@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- The model's commands can't read credential files in the home folder: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.npmrc`, `~/.config/gh`, `~/.config/gcloud`, shell histories, browser profiles, the macOS keychains and similar. The file tools refuse them even under `--sandbox none`, and extensions and MCP servers can't read them either.
+- The model's commands no longer get credential-looking environment variables (by name, such as `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` or `SSH_AUTH_SOCK`, or by a known secret pattern in the value). The removed names are listed in `run_start`. `--keep-env NAME` passes one through.
+- `SECURITY.md`: the security model, what's enforced and what isn't.
+
+### Added
+
+- Provider keys can be stored with `tack secret set NAME` instead of set in the shell. The environment still wins when both are set.
+
 ## v0.4.0
 
 Tack grows from a minimal harness into a general coding agent: more providers, sessions, skills, extensions, MCP and a new terminal chat, all inside the same sandbox, sealed log and harness-managed context.

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { canonical, homePaths, privateDirs, within } from "./paths.ts";
+import { canonical, credentialPaths, hiddenPaths, homePaths, privateDirs, within } from "./paths.ts";
 
 export type SandboxMode = "none" | "log" | "workspace";
 export type SandboxKind = "bwrap" | "sandbox-exec" | null;
@@ -74,6 +74,7 @@ export function assertWorkspace(path: string): void {
 export function checkPath(spec: SandboxSpec, path: string, write = false): string {
   const p = canonical(path);
   if (privateDirs().some(dir => within(dir, p))) throw new Error("Permission denied: private Tack state");
+  if (credentialPaths().some(dir => within(dir, p))) throw new Error("Permission denied: credential files are hidden from the model");
   if (!write) return p;
   if (within(canonical(spec.logDir), p)) throw new Error("Permission denied: read-only execution log");
   const history = runHistory(spec);
@@ -108,7 +109,7 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   const requests = requestsDir(log);
   if (!existsSync(requests)) mkdirSync(requests, { mode: 0o700 });
   if (canonical(requests) !== join(run, "requests")) throw new Error("Unsafe sandbox requests directory");
-  const privatePaths = privateDirs();
+  const privatePaths = hiddenPaths();
   const history = runHistory(spec);
   const locked = [...new Set([log, ...gitPaths(ws), ...homeDirs()])];
   if (spec.kind === "sandbox-exec") {
@@ -157,7 +158,11 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   }
   scan(ws);
   for (const p of nested) if (within(ws, p) && existsSync(p)) args.push("--ro-bind", p, p);
-  for (const p of privatePaths) if (existsSync(p)) args.push("--tmpfs", p, "--remount-ro", p);
+  for (const p of privatePaths) {
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (st?.isDirectory()) args.push("--tmpfs", p, "--remount-ro", p);
+    else if (st) args.push("--ro-bind", "/dev/null", p);
+  }
   return [...args, "--", ...command];
 }
 

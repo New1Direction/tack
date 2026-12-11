@@ -6,6 +6,18 @@ import { ChatGPTAuth } from "./chatgpt-auth.ts";
 import type { RetryOptions } from "./http.ts";
 import { ResponsesProvider } from "./responses.ts";
 import type { CacheTtl } from "../cache-policy.ts";
+import { storedSecret } from "../secrets.ts";
+
+/**
+ * A provider key: from the environment, or else from Tack's secret store (`tack secret set NAME`),
+ * which keeps it out of your shell. Either way the model's commands never see it.
+ */
+export function providerKey(name: string): string | undefined {
+  return process.env[name] || storedSecret(name);
+}
+
+const missingKey = (name: string, provider: string) =>
+  new Error(`${name} is not set (needed for --provider ${provider}). Set it in the environment, or store it with: tack secret set ${name}`);
 
 const BUILTIN: BuiltinProvider[] = ["claude-api", "openai-api", "chatgpt-sub"];
 export const PROVIDERS: ProviderName[] = [...BUILTIN, ...Object.keys(CATALOG).sort(), OPENAI_COMPATIBLE];
@@ -33,13 +45,13 @@ export interface ProviderOptions {
 export function createProvider(name: ProviderName, model: string, opts: ProviderOptions): Provider {
   switch (name) {
     case "claude-api": {
-      const key = process.env.ANTHROPIC_API_KEY;
-      if (!key) throw new Error("ANTHROPIC_API_KEY is not set.");
+      const key = providerKey("ANTHROPIC_API_KEY");
+      if (!key) throw missingKey("ANTHROPIC_API_KEY", name);
       return new AnthropicProvider(model, key, opts.maxTokens, { onRetry: opts.onRetry }, opts.baseUrl, opts.cacheTtl);
     }
     case "openai-api": {
-      const key = process.env.OPENAI_API_KEY;
-      if (!key) throw new Error("OPENAI_API_KEY is not set.");
+      const key = providerKey("OPENAI_API_KEY");
+      if (!key) throw missingKey("OPENAI_API_KEY", name);
       return new ResponsesProvider(name, model, { token: async () => key }, { onRetry: opts.onRetry, cacheKey: opts.runId, cacheTtl: opts.cacheTtl }, opts.baseUrl);
     }
     case "chatgpt-sub":
@@ -47,14 +59,14 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
     case OPENAI_COMPATIBLE: {
       if (!opts.baseUrl) throw new Error("--provider openai-compatible needs --base-url (for example http://localhost:11434/v1).");
       return new ChatCompletionsProvider(name, model, {
-        baseUrl: opts.baseUrl, apiKey: process.env[OPENAI_COMPATIBLE_KEY_ENV] ?? "", maxTokens: opts.maxTokens, onRetry: opts.onRetry,
+        baseUrl: opts.baseUrl, apiKey: providerKey(OPENAI_COMPATIBLE_KEY_ENV) ?? "", maxTokens: opts.maxTokens, onRetry: opts.onRetry,
       });
     }
   }
   const entry = CATALOG[name];
   if (!entry) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
-  const key = process.env[entry.keyEnv];
-  if (!key) throw new Error(`${entry.keyEnv} is not set (needed for --provider ${name}).`);
+  const key = providerKey(entry.keyEnv);
+  if (!key) throw missingKey(entry.keyEnv, name);
   const m = catalogModel(name, model);
   return new ChatCompletionsProvider(name, model, {
     baseUrl: opts.baseUrl ?? entry.baseUrl,
