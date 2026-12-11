@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { applyCuts, cutQueuePath, queuedCuts } from "../src/cut.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { detectSandboxKind, probeSandbox, wrapCommand, type SandboxMode, type SandboxSpec } from "../src/sandbox.ts";
@@ -149,7 +148,7 @@ test.skipIf(!hasSandbox)("sandbox log mode: bash cannot write the log", async ()
 test.skipIf(!hasSandbox)("sandbox workspace mode: writes outside the workspace fail, inside succeed", async () => {
   const { call, ws, spec } = setup("workspace");
   expect(probeSandbox(spec)).toBeNull();
-  const outsideDir = mkdtempSync(join(homedir(), ".tack-test-"));
+  const outsideDir = mkdtempSync(join(process.env.HOME!, ".tack-test-"));
   try {
     const outside = join(outsideDir, "outside.txt");
     const quoted = "'" + outside.replaceAll("'", "'\\''") + "'";
@@ -345,7 +344,7 @@ test("a request without a reason is refused before anyone is asked", async () =>
 test.skipIf(!hasSandbox)("an approved command really runs outside the sandbox, logged before it runs", async () => {
   // Arrange
   const { call, log } = setup("workspace", false, async () => ({ approved: true, by: "user" }));
-  const outsideDir = mkdtempSync(join(homedir(), ".tack-test-"));
+  const outsideDir = mkdtempSync(join(process.env.HOME!, ".tack-test-"));
   const outside = join(outsideDir, "outside.txt");
   try {
     // The same write is blocked inside the sandbox.
@@ -373,7 +372,7 @@ test.skipIf(!hasSandbox)("the person can switch the sandbox off and back on; the
   // Arrange
   const { call, rt } = setup("workspace", false);
   const tools = rt.definitions.map(d => d.name);
-  const outsideDir = mkdtempSync(join(homedir(), ".tack-test-"));
+  const outsideDir = mkdtempSync(join(process.env.HOME!, ".tack-test-"));
   const outside = join(outsideDir, "outside.txt");
   const write = () => call("bash", { command: `touch '${outside}' && echo wrote` });
   try {

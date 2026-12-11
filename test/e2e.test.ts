@@ -1,6 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
@@ -331,7 +330,7 @@ httpTest("--compact-at summarizes older turns once context passes the threshold 
 /** One unattended run whose model asks to write a file outside the workspace, then stops. */
 async function escapeRun(extraArgs: string[]) {
   const ws = tmpWorkspace();
-  const outsideDir = mkdtempSync(join(homedir(), ".tack-e2e-"));
+  const outsideDir = mkdtempSync(join(process.env.HOME!, ".tack-e2e-"));
   const outside = join(outsideDir, "outside.txt");
   let offered: string[] = [];
   let turn = 0;
