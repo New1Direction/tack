@@ -7,8 +7,16 @@ import { recoveryDir } from "./journal.ts";
 import { describeHolder, RunLock } from "./durable.ts";
 import { Halt, prepareRecovery, recoveryValues, sweepRecovery, type Recovered, type Values } from "./recover.ts";
 import { listRuns, resolveRun } from "./session.ts";
+import { openChatView, type ChatView } from "./chat-view.ts";
 
-type RunFn = (values: Values, task: string, chat: undefined, prepare: undefined, session: undefined, recovered: Recovered) => Promise<number>;
+type RunFn = (values: Values, task: string, chat: ChatView | undefined, prepare: undefined, session: undefined, recovered: Recovered) => Promise<number>;
+
+/** True when the run had turned its sandbox off from the chat (/sandbox off) and not back on. */
+export function sandboxWasOff(log: ExecutionLog): boolean {
+  let off = false;
+  for (let seq = 1, e = log.entry(seq); e; e = log.entry(++seq)) if (e.event === "sandbox_change") off = e.mode === "none";
+  return off;
+}
 
 export const HALTED = 3;
 const err = (s: string) => process.stderr.write(s + "\n");
@@ -106,10 +114,27 @@ export async function recoverCli(values: Values, ref: string | undefined, versio
   }
   if ("finalize" in prepared) return finalize(prepared.finalize);
   const r = prepared.recovered;
+  const isChat = !!r.meta.chat;
+  if (isChat && !(process.stdin.isTTY && process.stdout.isTTY)) {
+    prepared.lock.release();
+    err(`[tack] run ${runId} was a chat: recover it in a terminal, where you can answer it (tack recover ${runId}). Nothing was changed.`);
+    return HALTED;
+  }
   const { values: v, dropped } = recoveryValues(r.meta.values as Values, values);
+  // A /sandbox off from the chat is a permission too: the recovered run starts with the sandbox on.
+  if (isChat && sandboxWasOff(r.log)) dropped.push("sandbox-off-in-chat");
   if (!existsSync(join(runDir, "transcript.md"))) err(`[tack] transcript missing; restoring it from the checkpoint`);
   r.report = { ...r.report, elevations_dropped: dropped };
-  if (dropped.length) err(`[tack] not restored from before the crash: --${dropped.join(", --")}. Pass them again to grant them.`);
+  const flags = dropped.filter((d) => d !== "sandbox-off-in-chat");
+  if (flags.length) err(`[tack] not restored from before the crash: --${flags.join(", --")}. Pass them again to grant them.`);
+  if (flags.length < dropped.length) err("[tack] not restored from before the crash: /sandbox off from the chat. The sandbox is on; type /sandbox off to turn it off again.");
   err(`[tack] recovering run ${runId} from turn ${r.turn}`);
-  return run(v, String(r.meta.task), undefined, undefined, undefined, r);
+  if (!isChat) return run(v, String(r.meta.task), undefined, undefined, undefined, r);
+  const chat = await openChatView(String(r.meta.workspace), String(r.meta.model), v.effort as string | undefined);
+  try {
+    chat.activity(`Recovered run ${runId} from turn ${r.turn}.${dropped.includes("sandbox-off-in-chat") ? " The sandbox is on again; type /sandbox off to turn it off." : ""}`);
+    return await run(v, String(r.meta.task), chat, undefined, undefined, r);
+  } finally {
+    chat.close();
+  }
 }

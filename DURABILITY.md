@@ -4,8 +4,18 @@ Goal: a run's lifetime is independent of the process running it. Kill Tack at an
 `tack recover <run>`, and it either continues the same run safely or stops and says exactly which
 operation has an unknown outcome and why continuing could repeat or lose an effect.
 
-Scope of the first version: unattended runs (`tack "task"`), same host, same workspace, one agent.
-Chat runs, subagents and cross-machine recovery are left room for, not built.
+Scope: unattended runs (`tack "task"`) and chats, with or without extensions; same host, same workspace, one
+agent. Subagents and cross-machine recovery are left room for, not built.
+
+- **Chats** recover in a terminal only, since someone has to answer them: without one, `tack recover` refuses
+  and changes nothing. The interrupted turn finishes from saved results, then the chat waits for the next
+  message. A `/sandbox off` typed before the crash is not restored, like any other elevation; the recovered
+  chat says so. A message typed after the last checkpoint but before the next model call is lost and must be
+  typed again.
+- **Extensions** are reloaded from the read-only copies in the run folder, never from the live config, and each
+  must still match the digest the run recorded, or recovery halts. An extension call whose result was saved is
+  reused; one without a saved result has an unknown outcome and halts until `--resolve` settles it.
+  `--on-unknown` does not apply to extensions: nothing is known about what they do.
 
 ## 1. What happens today
 
@@ -244,7 +254,7 @@ Assumptions:
 Not promised:
 - exactly-once execution of arbitrary commands or MCP calls;
 - recovery across machines, or in a different workspace path;
-- recovery of chat runs in this version (refused with a message);
+- recovery of a chat without a terminal (refused with a message, nothing changed);
 - that a re-run model call gives the same answer.
 
 ## 8. Changes to code
@@ -341,8 +351,9 @@ checkpoints for a 2.3 KB transcript and 15 KB log; deleted after sealing.
   changed back to exactly the before-hash would be edited again.
 - **Leftover processes** are found by process group and start time (±5 s). Every uncertain case is treated as
   still running, which halts: safe, but it can halt needlessly.
-- **Not tested:** power loss, Linux beyond CI, chats and extensions (refused), the re-asked approval for
-  `bash_outside_sandbox` on recovery, and the time limit's active-time arithmetic.
+- **Not tested:** power loss and Linux beyond CI. Chats (in a real pseudo-terminal), extensions, the re-asked
+  approval and active time now have tests in `test/durable-chat.test.ts`, `test/durable-ext.test.ts` and
+  `test/durable-boundaries.test.ts`.
 - **Same user, same host.** Anything running as you outside the sandbox can rewrite the journal consistently.
 - **Power loss and the start marker:** the gate's `started` marker is not synced. After a power cut (not a
   process kill) a command that did start could look as if it never started, and recovery would run it again.
