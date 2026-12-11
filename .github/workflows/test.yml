@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [macos-15, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,3 +32,8 @@ jobs:
       - run: bun test
         env:
           TACK_REQUIRE_INTEGRATION: "1"
+      # Crash recovery: kill Tack at 40 seeded points and 10 seeded points during recovery; fixed seed, so a
+      # failure reproduces with the same command. The full sweep: bun scripts/durable-sweep.ts
+      - run: bun scripts/durable-sweep.ts --sample 40 --seeds 10 --seed 20261210
+        env:
+          TACK_CONFIG_DIR: ${{ runner.temp }}/tack-sweep-config

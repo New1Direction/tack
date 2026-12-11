@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { crashPoint } from "./crash.ts";
 import { canonical, configDir } from "./paths.ts";
 import { redactValue } from "./redact.ts";
 import { basename, dirname, join } from "node:path";
@@ -29,15 +31,65 @@ export class ExecutionLog {
   private expectedSize = 0;
   private expectedMtimeMs = 0;
   private restoring = false;
+  /** Seq of each event that carries an operation ID, by "op|event": how recovery avoids logging anything twice. */
+  private readonly byOp = new Map<string, number>();
   tamperCount = 0;
 
-  constructor(dir: string) {
+  constructor(dir: string, existing?: { text: string; head: string; seq: number }) {
     this.dir = dir;
-    mkdirSync(dir, { recursive: true });
     this.path = join(dir, "execution.log.jsonl");
-    writeFileSync(this.path, "", { flag: "wx", mode: 0o600 });
-    chmodSync(this.path, 0o444);
+    if (existing) {
+      this.mirror = existing.text;
+      this.head = existing.head;
+      this.seq = existing.seq;
+      for (const line of existing.text.split("\n").filter(Boolean)) this.index(JSON.parse(line) as Record<string, unknown>);
+    } else {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(this.path, "", { flag: "wx", mode: 0o600 });
+      chmodSync(this.path, 0o444);
+    }
     this.recordStat();
+  }
+
+  /**
+   * Reopens the log of an unsealed run to continue it. The chain must verify. A torn last line (an OS crash
+   * mid-append) was never part of the chain, so it is cut off; `droppedBytes` says how much.
+   */
+  static reopen(dir: string): { log: ExecutionLog; droppedBytes: number } {
+    const path = join(dir, "execution.log.jsonl");
+    let text = readFileSync(path, "utf8");
+    let droppedBytes = 0;
+    if (text.length && !text.endsWith("\n")) {
+      const keep = text.lastIndexOf("\n") + 1;
+      droppedBytes = Buffer.byteLength(text.slice(keep));
+      text = text.slice(0, keep);
+      chmodSync(path, 0o644);
+      truncateSync(path, Buffer.byteLength(text));
+      chmodSync(path, 0o444);
+    }
+    const check = ExecutionLog.checkChain(text);
+    if (!check.ok) throw new Error(`execution log does not verify: ${check.error}`);
+    const lines = text.split("\n").filter(Boolean);
+    const last = lines.length ? (JSON.parse(lines.at(-1)!) as { seq: number; hash: string }) : { seq: 0, hash: GENESIS };
+    return { log: new ExecutionLog(dir, { text, head: last.hash, seq: last.seq }), droppedBytes };
+  }
+
+  get lastSeq(): number { return this.seq; }
+  get lastHash(): string { return this.head; }
+
+  /** The seq of an event already logged for an operation, if any. */
+  opSeq(op: string, event: string): number | undefined {
+    return this.byOp.get(`${op}|${event}`);
+  }
+
+  /** The entry with a given seq, from the in-memory copy. */
+  entry(seq: number): Record<string, unknown> | undefined {
+    const line = this.mirror.split("\n")[seq - 1];
+    return line ? (JSON.parse(line) as Record<string, unknown>) : undefined;
+  }
+
+  private index(e: Record<string, unknown>): void {
+    if (typeof e.op === "string" && typeof e.event === "string") this.byOp.set(`${e.op}|${e.event}`, e.seq as number);
   }
 
   /**
@@ -54,6 +106,7 @@ export class ExecutionLog {
     const line = JSON.stringify({ ...body, prev: this.head, hash }) + "\n";
     this.writeAppend(line);
     this.head = hash;
+    this.index(body);
     return seq;
   }
 
@@ -137,10 +190,31 @@ export class ExecutionLog {
     this.head = hash;
   }
 
+  /**
+   * Writes the completion receipt. Atomic (a temporary file linked into place), so a crash leaves either no
+   * receipt or a complete one, and repeatable: an existing receipt for exactly this log counts as done.
+   */
   seal(store = receiptStore()): void {
     if (!this.verifyNow()) throw new Error("Cannot seal a changed execution log");
     mkdirSync(store, { recursive: true, mode: 0o700 });
-    writeFileSync(receiptPath(this.path, store), digest(this.mirror), { flag: "wx", mode: 0o600 });
+    const final = receiptPath(this.path, store);
+    const value = digest(this.mirror);
+    const tmp = join(store, `.${randomBytes(8).toString("hex")}.tmp`);
+    writeFileSync(tmp, value, { flag: "wx", mode: 0o600 });
+    try {
+      crashPoint("seal.before-link");
+      linkSync(tmp, final);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST" || readFileSync(final, "utf8") !== value) throw e;
+    } finally {
+      unlinkSync(tmp);
+    }
+  }
+
+  /** True if this log location has a receipt that matches the file. */
+  static isSealed(path: string, store = receiptStore()): boolean {
+    try { return readFileSync(receiptPath(path, store), "utf8") === digest(readFileSync(path)); }
+    catch { return false; }
   }
 
   static verifyFile(path: string, options: { chainOnly?: boolean; store?: string } = {}) {
@@ -156,7 +230,7 @@ export class ExecutionLog {
     return expected === digest(bytes) ? result : { ...result, ok: false, error: "log differs from its completion receipt" };
   }
 
-  private static checkChain(text: string): { ok: boolean; entries: number; error?: string } {
+  static checkChain(text: string): { ok: boolean; entries: number; error?: string } {
     const lines = text.split("\n").filter((l) => l.length > 0);
     let prev = GENESIS;
     for (let i = 0; i < lines.length; i++) {
