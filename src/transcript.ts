@@ -86,11 +86,24 @@ export class Transcript {
   private readonly providerOutputs = new Map<string, ProviderOutput>();
   private requestPrefix = "";
 
-  constructor(path: string, task: string, workspace: string, private readonly sandbox?: SandboxSpec) {
+  /** `restore` is a checkpoint's text: the transcript is put back to exactly that instead of being created. */
+  constructor(path: string, task: string, workspace: string, private readonly sandbox?: SandboxSpec, restore?: string) {
     this.path = path;
     this.task = task.trim();
     this.workspace = workspace;
-    writeFileSync(this.path, this.pinnedBlock(), { flag: "wx", mode: 0o600 });
+    if (restore === undefined) writeFileSync(this.path, this.pinnedBlock(), { flag: "wx", mode: 0o600 });
+    else withTranscriptLock(this.path, () => replaceTranscript(this.path, restore));
+  }
+
+  /** The key under which a reply's provider output (reasoning) is replayed, as appendAssistant would store it. */
+  outputKey(text: string, calls: ToolCall[]): string {
+    const content: ContentPart[] = text.trim() ? [{ type: "text", text: text.trim() }] : [];
+    return extendPrefix(this.requestPrefix, { role: "assistant", content, toolCalls: calls });
+  }
+
+  /** Puts back reasoning saved before a crash, so the provider sees the same replayed reasoning. */
+  restoreOutput(key: string, output: ProviderOutput): void {
+    this.providerOutputs.set(key, output);
   }
 
   private pinnedBlock(): string {
@@ -137,11 +150,7 @@ export class Transcript {
   }
 
   appendAssistant(text: string, calls: ToolCall[], providerOutput?: ProviderOutput): void {
-    if (providerOutput && calls.length) {
-      const content: ContentPart[] = text.trim() ? [{ type: "text", text: text.trim() }] : [];
-      const key = extendPrefix(this.requestPrefix, { role: "assistant", content, toolCalls: calls });
-      this.providerOutputs.set(key, providerOutput);
-    }
+    if (providerOutput && calls.length) this.providerOutputs.set(this.outputKey(text, calls), providerOutput);
     let chunk = "";
     if (text.trim()) chunk += `${headerLine("ASSISTANT")}\n${escapeBody(text.trim())}\n\n`;
     for (const c of calls) {

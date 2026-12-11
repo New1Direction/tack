@@ -23,7 +23,17 @@ export interface ProcOptions {
   maxCaptureBytes: number;
   /** Called with the pid (also the process-group id) right after spawn. */
   onSpawn?: (pid: number) => void;
+  /**
+   * Start barrier. The command waits behind a small shell gate until `release(pid)` returns, then the gate
+   * creates `marker` and execs the command. If this process dies before then, the gate's pipe reaches end
+   * of file and it exits without running anything. If `release` throws, the group is killed and nothing runs.
+   */
+  gate?: { marker: string; release: (pid: number) => void };
 }
+
+/** Reads one line from fd 3: end of file or anything but "go" means abort, never run. */
+const GATE = 'IFS= read -r go <&3 || exit 125; [ "$go" = go ] || exit 125; exec 3<&-; m=$1; shift; : > "$m" || exit 125; exec "$@"';
+export const GATE_ABORTED = 125;
 
 /** Kills a whole process group. Ignores groups that are already gone. */
 export function killGroup(pid: number, signal: NodeJS.Signals = "SIGKILL"): void {
@@ -60,11 +70,12 @@ export function runProcess(argv: string[], opts: ProcOptions): Promise<ProcResul
     let spawnError: string | undefined;
 
     let child: ReturnType<typeof spawn>;
+    const full = opts.gate ? ["/bin/sh", "-c", GATE, "tack-gate", opts.gate.marker, ...argv] : argv;
     try {
-      child = spawn(argv[0]!, argv.slice(1), {
+      child = spawn(full[0]!, full.slice(1), {
         cwd: opts.cwd,
         env: opts.env,
-        stdio: [opts.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+        stdio: [opts.input === undefined ? "ignore" : "pipe", "pipe", "pipe", ...(opts.gate ? ["pipe" as const] : [])],
         detached: true,
       });
     } catch (e) {
@@ -80,6 +91,16 @@ export function runProcess(argv: string[], opts: ProcOptions): Promise<ProcResul
       child.stdin?.end(opts.input);
     }
     if (child.pid) opts.onSpawn?.(child.pid);
+    if (opts.gate && child.pid) {
+      const go = child.stdio[3] as NodeJS.WritableStream | null;
+      try {
+        opts.gate.release(child.pid);
+        go?.end("go\n");
+      } catch (e) {
+        spawnError = `not started: ${e instanceof Error ? e.message : String(e)}`;
+        killGroup(child.pid);
+      }
+    }
 
     child.stdout?.on("data", (d: Buffer) => {
       outBytes += d.length;

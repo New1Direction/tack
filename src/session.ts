@@ -10,6 +10,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { ExecutionLog } from "./log.ts";
+import { recoveryDir } from "./journal.ts";
+import { lockFree } from "./durable.ts";
+import { recoveryStatus } from "./recover.ts";
 import { canonical, within } from "./paths.ts";
 import { HEADER_RE, parseMeta, PIN_END, unescapeBody } from "./transcript.ts";
 
@@ -173,6 +176,13 @@ export interface RunSummary {
   model: string;
 }
 
+/** A run without run_end: still running, recoverable, halted on an unknown outcome, or stopped for good. */
+function unsealedStatus(runId: string): string {
+  const status = recoveryStatus(runId);
+  if (!status) return "stopped (no recovery data)";
+  return lockFree(recoveryDir(runId)) ? status : "running";
+}
+
 /** One line of facts per run, read from its log. Unreadable logs are listed with reason "unreadable". */
 export function listRuns(workspace: string): RunSummary[] {
   return runIds(workspace).map((runId) => {
@@ -187,7 +197,7 @@ export function listRuns(workspace: string): RunSummary[] {
         parent: typeof parent?.run_id === "string" ? parent.run_id : null,
         at: typeof parent?.at === "number" ? parent.at : null,
         task: String(start.message ?? start.task ?? ""),
-        reason: end ? String(end.reason) : "running or stopped",
+        reason: end ? String(end.reason) : unsealedStatus(runId),
         turns,
         costUsd: typeof end?.cost_usd === "number" ? end.cost_usd : null,
         provider: String(start.provider ?? ""),

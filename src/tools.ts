@@ -9,6 +9,12 @@ import { cutCommand, cutQueuePath } from "./cut.ts";
 import { killGroup, runProcess } from "./proc.ts";
 import { cacheEnv, checkPath, proxyEnv, scratchDir, wrapBash, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolCall, ToolDefinition, ToolResult } from "./types.ts";
+import { sha256 } from "./durable.ts";
+import { CRASH_ENV } from "./crash.ts";
+
+/** A file's state as a hash: sha256 of its text, or "absent" / "directory". */
+export const targetHash = (t: ReturnType<typeof readTarget>): string =>
+  typeof t === "string" ? sha256(t) : "absent" in t ? "absent" : "directory";
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_READ_BYTES = 25 * 1024 * 1024;
@@ -22,6 +28,42 @@ const SECRET_ENV = [...new Set([
   OPENAI_COMPATIBLE_KEY_ENV,
   ...Object.values(CATALOG).map((p) => p.keyEnv),
 ])];
+
+/** A file's text, "absent" if there is none, or "directory". */
+export function readTarget(p: string): string | { absent: true } | { directory: true } {
+  if (!existsSync(p)) return { absent: true };
+  if (statSync(p).isDirectory()) return { directory: true };
+  return readFileSync(p, "utf8");
+}
+
+/** What an edit would write and report, without writing. Throws the error the edit tool would report. */
+export function planEdit(p: string, current: ReturnType<typeof readTarget>, newText: string, oldText: string | undefined, all: boolean):
+  { content: string; output: string; create: boolean } {
+  if (!oldText) {
+    const lines = newText.length === 0 ? 0 : newText.split("\n").length;
+    return { content: newText, output: `Wrote ${Buffer.byteLength(newText, "utf8")} bytes (${lines} lines) to ${p}`, create: true };
+  }
+  if (typeof current !== "string" && "absent" in current) throw new Error(`Cannot patch missing file: ${p}`);
+  if (typeof current !== "string") throw new Error(`${p} is a directory`);
+  const count = current.split(oldText).length - 1;
+  if (count === 0) throw new Error(`old_text not found in ${p}`);
+  if (count > 1 && !all) {
+    throw new Error(`old_text occurs ${count} times in ${p}; add surrounding text to make it unique, or set replace_all=true`);
+  }
+  const firstIdx = current.indexOf(oldText);
+  const line = current.slice(0, firstIdx).split("\n").length;
+  // Slicing, not String.replace, so "$&" and friends in new_text stay literal.
+  const content = all
+    ? current.split(oldText).join(newText)
+    : current.slice(0, firstIdx) + newText + current.slice(firstIdx + oldText.length);
+  return { content, output: `Updated ${p}: ${all ? count : 1} replacement(s), first at line ${line}`, create: false };
+}
+
+/** A tool's outcome before it is logged. */
+export interface RawResult { output: string; isError: boolean; extra: Record<string, unknown>; durationMs: number }
+
+/** The bash start barrier (see runProcess): `release` records that the command may start. */
+export interface StartGate { marker: string; release: (pid: number) => void }
 
 export interface ToolRuntimeOptions {
   workspace: string;
@@ -251,33 +293,10 @@ export class FileTools {
 
   private edit(args: Record<string, unknown>): string {
     const p = this.resolvePath(this.str(args, "path", true)!);
-    const newText = this.str(args, "new_text", true)!;
-    const oldText = this.str(args, "old_text", false);
-
-    if (!oldText) {
-      mkdirSync(dirname(p), { recursive: true });
-      writeFileSync(p, newText, "utf8");
-      const lines = newText.length === 0 ? 0 : newText.split("\n").length;
-      return `Wrote ${Buffer.byteLength(newText, "utf8")} bytes (${lines} lines) to ${p}`;
-    }
-    if (!existsSync(p)) throw new Error(`Cannot patch missing file: ${p}`);
-    if (statSync(p).isDirectory()) throw new Error(`${p} is a directory`);
-
-    const current = readFileSync(p, "utf8");
-    const count = current.split(oldText).length - 1;
-    if (count === 0) throw new Error(`old_text not found in ${p}`);
-    const all = args.replace_all === true;
-    if (count > 1 && !all) {
-      throw new Error(`old_text occurs ${count} times in ${p}; add surrounding text to make it unique, or set replace_all=true`);
-    }
-    const firstIdx = current.indexOf(oldText);
-    const line = current.slice(0, firstIdx).split("\n").length;
-    // Slicing, not String.replace, so "$&" and friends in new_text stay literal.
-    const updated = all
-      ? current.split(oldText).join(newText)
-      : current.slice(0, firstIdx) + newText + current.slice(firstIdx + oldText.length);
-    writeFileSync(p, updated, "utf8");
-    return `Updated ${p}: ${all ? count : 1} replacement(s), first at line ${line}`;
+    const plan = planEdit(p, readTarget(p), this.str(args, "new_text", true)!, this.str(args, "old_text", false), args.replace_all === true);
+    if (plan.create) mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, plan.content, "utf8");
+    return plan.output;
   }
 
   private async search(args: Record<string, unknown>): Promise<string> {
@@ -348,12 +367,15 @@ export class ToolRuntime extends FileTools {
     const hidden = new Set([...SECRET_ENV, ...(opts.hiddenEnv ?? [])]);
     const filtered = filterEnv(process.env, (opts.keepEnv ?? []).filter((k) => !hidden.has(k)));
     const env: NodeJS.ProcessEnv = { ...filtered.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
-    for (const k of hidden) delete env[k];
+    for (const k of [...hidden, ...CRASH_ENV]) delete env[k];
     this.removedEnv = [...new Set([...filtered.removed, ...[...hidden].filter((k) => process.env[k] !== undefined)])].sort();
     const bin = join(opts.log.dir, "bin");
     mkdirSync(bin, { recursive: true });
     const executable = join(bin, "tack");
-    writeFileSync(executable, "#!/bin/sh\nexec " + cli.map(shellQuote).join(" ") + ' "$@"\n', { mode: 0o755, flag: "wx" });
+    const launcher = "#!/bin/sh\nexec " + cli.map(shellQuote).join(" ") + ' "$@"\n';
+    // A recovered run finds its launcher already there; it must be exactly the one Tack wrote.
+    if (!existsSync(executable)) writeFileSync(executable, launcher, { mode: 0o755, flag: "wx" });
+    else if (readFileSync(executable, "utf8") !== launcher) throw new Error(`unexpected launcher at ${executable}`);
     env.TACK_BIN = executable;
     env.TACK_LOG = opts.log.path;
     env.TACK_CUT = opts.cutEnabled === false ? "off" : "on";
@@ -389,6 +411,11 @@ export class ToolRuntime extends FileTools {
   }
 
   async execute(call: ToolCall): Promise<ToolResult> {
+    return this.record(call, await this.perform(call));
+  }
+
+  /** Runs a tool call. Nothing is logged here; see record. */
+  async perform(call: ToolCall, gate?: StartGate): Promise<RawResult> {
     const start = performance.now();
     let output = "";
     let isError = false;
@@ -423,7 +450,7 @@ export class ToolRuntime extends FileTools {
         }
         case "bash":
         case "bash_outside_sandbox": {
-          const r = call.name === "bash" ? await this.bash(call.arguments, this.sandbox) : await this.escape(call);
+          const r = call.name === "bash" ? await this.bash(call.arguments, this.sandbox, gate) : await this.escape(call, gate);
           output = r.text;
           isError = r.isError;
           extra = r.meta;
@@ -445,18 +472,28 @@ export class ToolRuntime extends FileTools {
       output = `Error: ${err instanceof Error ? err.message : String(err)}`;
     }
 
-    const seq = this.opts.log.append({
+    return { output, isError, extra, durationMs: Math.round(performance.now() - start) };
+  }
+
+  /**
+   * Logs a tool's outcome and returns the result the model sees. With an operation ID, an outcome already
+   * logged for it (before a crash) is not logged again.
+   */
+  record(call: ToolCall, raw: RawResult, op?: string, recovered?: string): ToolResult {
+    const { output, isError, extra } = raw;
+    const seq = (op === undefined ? undefined : this.opts.log.opSeq(op, "tool_exec")) ?? this.opts.log.append({
       event: "tool_exec",
+      ...(op === undefined ? {} : { op }),
+      ...(recovered === undefined ? {} : { recovered }),
       id: call.id,
       name: call.name,
       arguments: call.arguments,
       is_error: isError,
-      duration_ms: Math.round(performance.now() - start),
+      duration_ms: raw.durationMs,
       output_chars: output.length,
       ...extra,
       output,
     });
-
     let content = output;
     const max = this.opts.maxResultChars;
     if (content.length > max) {
@@ -466,6 +503,22 @@ export class ToolRuntime extends FileTools {
       content = `${head}\n\n... [${cut} chars cut here. Full output: execution log entry seq=${seq}, e.g. jq -r 'select(.seq==${seq}).output' ${this.opts.log.path}] ...\n\n${tail}`;
     }
     return { log_seq: seq, tool_call_id: call.id, name: call.name, content, is_error: isError };
+  }
+
+  /**
+   * For an edit about to run: the target's hash now and the hash and output the edit would produce,
+   * so a crash between the write and its record can be settled from the file. null when the edit can't write.
+   */
+  editPlan(call: ToolCall): { path: string; before: string; after: string; output: string } | null {
+    try {
+      const p = this.resolvePath(this.str(call.arguments, "path", true)!);
+      checkPath(this.sandbox, p, true);
+      const current = readTarget(p);
+      const plan = planEdit(p, current, this.str(call.arguments, "new_text", true)!, this.str(call.arguments, "old_text", false), call.arguments.replace_all === true);
+      return { path: p, before: targetHash(current), after: sha256(plan.content), output: plan.output };
+    } catch {
+      return null; // the edit will fail without writing anything
+    }
   }
 
   /** Kills every process group started by bash during the run. */
@@ -483,7 +536,7 @@ export class ToolRuntime extends FileTools {
    * One command outside the sandbox, only after a decision. The request and the decision
    * are logged before anything runs; the sandbox spec itself never changes.
    */
-  private async escape(call: ToolCall): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
+  private async escape(call: ToolCall, gate?: StartGate): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
     if (this.sandbox.mode === "none") throw new Error("the sandbox is off right now; use bash");
     const command = this.str(call.arguments, "command", true)!;
     if (!command.trim()) throw new Error("command is empty");
@@ -500,10 +553,10 @@ export class ToolRuntime extends FileTools {
         ? "denied: this run is unattended and was not started with --approve-unsandboxed, so no one can approve. The sandbox stays on."
         : "denied by the person. The sandbox stays on; work inside it or explain what you need and why.");
     }
-    return this.bash(call.arguments, { ...this.sandbox, mode: "none" });
+    return this.bash(call.arguments, { ...this.sandbox, mode: "none" }, gate);
   }
 
-  private async bash(args: Record<string, unknown>, sandbox: SandboxSpec): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
+  private async bash(args: Record<string, unknown>, sandbox: SandboxSpec, gate?: StartGate): Promise<{ text: string; isError: boolean; meta: Record<string, unknown> }> {
     const command = this.str(args, "command", true)!;
     if (!command.trim()) throw new Error("command is empty");
     const cwd = this.resolvePath(this.str(args, "cwd", false) ?? ".");
@@ -518,6 +571,7 @@ export class ToolRuntime extends FileTools {
       timeoutMs,
       maxCaptureBytes: this.opts.maxCaptureBytes,
       onSpawn: (pid) => this.groups.add(pid),
+      gate,
     });
     if (r.spawnError) throw new Error(`could not start bash: ${r.spawnError}`);
 

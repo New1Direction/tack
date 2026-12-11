@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dlopen } from "bun:ffi";
+import { crashPoint } from "./crash.ts";
 
 // Lock the stable run directory, since atomic replacement changes the transcript inode.
 // The kernel releases the advisory lock when its owning process exits.
@@ -43,7 +44,9 @@ export function appendTranscript(path: string, chunk: string, pinned: string): v
     const tail = Buffer.alloc(Math.min(size, 2));
     readSync(fd, tail, 0, tail.length, size - tail.length);
     const sep = !size ? pinned : tail.toString() === "\n\n" ? "" : tail.at(-1) === 10 ? "\n" : "\n\n";
+    crashPoint("transcript.before-append");
     writeFileSync(fd, sep + chunk);
+    crashPoint("transcript.after-append");
   }));
 }
 
@@ -52,6 +55,7 @@ export function replaceTranscript(path: string, data: string): void {
   const fd = openSync(temp, "wx", 0o600);
   try {
     try { writeFileSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); }
+    crashPoint("transcript.before-rename");
     renameSync(temp, path);
   } finally {
     try { unlinkSync(temp); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }

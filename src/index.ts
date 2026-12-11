@@ -34,7 +34,10 @@ import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, typ
 import { FileTools, TACK_CLI, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
 import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
-import { contextTokens, emptyUsage, type ProviderName, type ToolDefinition, type Usage } from "./types.ts";
+import { contextTokens, emptyUsage, type ProviderName, type ModelResponse, type ToolCall, type ToolDefinition, type ToolResult, type Usage } from "./types.ts";
+import { RunJournal, toolClass } from "./durable.ts";
+import { crashPoint } from "./crash.ts";
+import { type Recovered, sweepRecovery } from "./recover.ts";
 
 /**
  * The system prompt. It holds nothing specific to one run, so a resumed or branched run shares its parent's
@@ -66,6 +69,9 @@ const USAGE = `Tack
   tack verify [--chain-only] <path/to/execution.log.jsonl>
   tack providers [name]          List providers, or one provider's models and prices
   tack runs [--plain]            Browse runs in the workspace (Enter resumes one in a chat); --plain prints a table
+  tack recover [<run>] [--resolve t3.c0=skip|rerun]... [--kill-orphans] [--discard] [--recover-unsandboxed]
+                                 Continue a run whose process died (same run), or say why that is unsafe;
+                                 with no run, list unsealed runs. Elevations are never restored: pass them again
   tack --resume <run> [message]  Continue a past run in a new run (run: last, an ID, or the end of one)
   tack --branch <run> --at <id> [message]  New run from a past run, up to the turn of block c<id>/r<id>
   tack cut [--transcript FILE] --list | ID...
@@ -213,6 +219,10 @@ async function main(): Promise<number> {
       at: { type: "string" },
       port: { type: "string" },
       "no-browser": { type: "boolean" },
+      resolve: { type: "string", multiple: true },
+      "kill-orphans": { type: "boolean" },
+      discard: { type: "boolean" },
+      "recover-unsandboxed": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -262,6 +272,10 @@ async function main(): Promise<number> {
   if (cmd === "providers" && positionals.length <= 2) {
     process.stdout.write(providersListing(arg));
     return 0;
+  }
+  if (cmd === "recover" && positionals.length <= 2) {
+    const { recoverCli } = await import("./recover-cli.ts");
+    return recoverCli(values, arg, VERSION, run);
   }
   if (positionals.length <= 2 && cmd === "verify") {
     // Never start a run from a verify with a missing or empty path.
@@ -352,7 +366,8 @@ export async function extensionCommand(text: string, host: ExtensionHost | undef
  * starts from a copy of its transcript and records the parent in run_start.
  */
 export async function run(values: Values, task: string, chat?: Chat,
-  prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>, session?: Session): Promise<number> {
+  prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>, session?: Session,
+  recovered?: Recovered): Promise<number> {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
   if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
   const model = (values.model as string | undefined) ?? defaultModel(providerName);
@@ -392,10 +407,11 @@ export async function run(values: Values, task: string, chat?: Chat,
   const ignore = join(harnessDir, ".gitignore");
   try { writeFileSync(ignore, "*\n", { flag: "wx" }); }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
-  const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(8).toString("hex")}`;
-  const runDir = join(runs, runId);
-  mkdirSync(runDir, { mode: 0o700 });
-  const log = new ExecutionLog(join(runDir, "log"));
+  if (!recovered) sweepRecovery();
+  const runId = recovered?.runId ?? `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(8).toString("hex")}`;
+  const runDir = recovered?.runDir ?? join(runs, runId);
+  if (!recovered) mkdirSync(runDir, { mode: 0o700 });
+  const log = recovered?.log ?? new ExecutionLog(join(runDir, "log"));
   const kind = detectSandboxKind();
   // The allow-list: a proxy outside the sandbox, the only network the model's commands can reach.
   let proxy: NetProxy | undefined;
@@ -408,10 +424,11 @@ export async function run(values: Values, task: string, chat?: Chat,
   const spec: SandboxSpec = { mode: requested, kind, workspace, logDir: log.dir, network: !!values.network, proxy: proxySpec };
   const problem = probeSandbox(spec);
   if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
-  const transcript = new Transcript(join(runDir, "transcript.md"), session ? session.parent.task : task, workspace, spec);
+  const transcript = new Transcript(join(runDir, "transcript.md"), session ? session.parent.task : task, workspace, spec, recovered?.checkpointText);
   if (session) transcript.seed(session.body);
-  const skills = values["no-skills"] ? { skills: [], skipped: [] } : installSkills(workspace, join(runDir, "skills"));
-  transcript.appendNotes([runNote(runId, log.path, transcript.path, skills.skills.length ? join(runDir, "skills") : undefined)]);
+  // A recovered run keeps the skill copies it started with; its prompt is the recorded one.
+  const skills = values["no-skills"] || recovered ? { skills: [], skipped: [] } : installSkills(workspace, join(runDir, "skills"));
+  if (!recovered) transcript.appendNotes([runNote(runId, log.path, transcript.path, skills.skills.length ? join(runDir, "skills") : undefined)]);
   if (session) transcript.appendUser(task);
   const warnings: string[] = [];
   if (values["no-cut"] && values["cut-nudge"]) throw new Error("--cut-nudge requires cut to be enabled");
@@ -430,7 +447,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
   if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
   // Extensions always run in an OS sandbox; without one available they are not loaded.
-  const installed = values["no-extensions"] ? { extensions: [], skipped: [] }
+  const installed = values["no-extensions"] || recovered ? { extensions: [], skipped: [] }
     : spec.kind ? installExtensions(join(runDir, "extensions"))
     : { extensions: [], skipped: existsSync(extensionsDir()) ? [{ path: "all", reason: "extensions need the OS sandbox, which is unavailable here" }] : [] };
   for (const s of installed.skipped) warnings.push(`extension ${s.path} not loaded: ${s.reason}`);
@@ -471,11 +488,23 @@ export async function run(values: Values, task: string, chat?: Chat,
   const project = values["no-project-instructions"] ? { text: "", files: [], skipped: [] } : loadProjectInstructions(workspace, spec);
   for (const s of project.skipped) warnings.push(`${s.path} not read: ${s.reason}`);
   for (const s of skills.skipped) warnings.push(`skill ${s.path} not loaded: ${s.reason}`);
-  const systemPrompt = buildSystemPrompt(runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project) + skillsSection(skills.skills) + mcpSection(mcpServers);
+  const systemPrompt = recovered ? String(recovered.meta.system_prompt)
+    : buildSystemPrompt(runtime.definitions, !!chat, !values["no-cut"], shell) + instructionsSection(project) + skillsSection(skills.skills) + mcpSection(mcpServers);
+  if (recovered) {
+    // The tools must be exactly the ones the model was given; otherwise the environment or permissions changed.
+    const was = (recovered.meta.tools as ToolDefinition[]);
+    const diff = [...new Set([...was, ...runtime.definitions].map((d) => d.name))].filter((n) =>
+      JSON.stringify(was.find((d) => d.name === n)) !== JSON.stringify(runtime.definitions.find((d) => d.name === n)));
+    if (diff.length) {
+      mcp?.stop(); proxy?.stop();
+      throw new Error(`can't continue: tools differ from the ones the run started with (${diff.join(", ")}). ` +
+        `If the run had --allow-host, --network, --sandbox or --approve-unsandboxed, pass them to tack recover again.`);
+    }
+  }
   const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
-  log.append({
+  if (!recovered) log.append({
     event: "run_start",
     run_id: runId,
     env_removed: runtime.removedEnv,
@@ -504,7 +533,23 @@ export async function run(values: Values, task: string, chat?: Chat,
     system_prompt: systemPrompt,
     tools: runtime.definitions,
   });
-  if (prepare) await prepare(transcript, runtime, log);
+  if (prepare && !recovered) await prepare(transcript, runtime, log);
+  // The recovery journal: everything a later `tack recover` needs, written before Tack acts on it.
+  const rj = recovered?.rj ?? RunJournal.start(runId, {
+    version: VERSION, workspace, run_dir: runDir, task: session ? session.parent.task : task, chat: !!chat,
+    values: Object.fromEntries(Object.entries(values).filter(([k]) => !["resume", "branch", "at", "task-file"].includes(k))),
+    model, provider: providerName, price: priceOverride ?? null, extended_ttl: extendedTtl(cacheTtl),
+    sandbox: { requested }, extensions: installed.extensions.map((e) => e.name), mcp: Object.keys(mcpServers),
+    system_prompt: systemPrompt, tools: runtime.definitions,
+    // The starting context, so a kill before the first checkpoint still recovers.
+    initial_transcript: readFileSync(transcript.path, "utf8"),
+  });
+  if (recovered) {
+    rj.record("run", "recovered", { turn: recovered.turn });
+    log.append({ event: "recovery", ...recovered.report, elevations_dropped: recovered.report.elevations_dropped ?? [] });
+  } else {
+    rj.checkpoint(0, transcript.path, log, 1);
+  }
   if (!chat) {
     err(`[harness] provider=${providerName} model=${model} sandbox=${spec.mode}${spec.kind && spec.mode !== "none" ? `(${spec.kind})` : ""}${spec.network ? "" : " no-network"}`);
     err(`[harness] transcript=${transcript.path}`);
@@ -515,12 +560,17 @@ export async function run(values: Values, task: string, chat?: Chat,
     else err(`[harness] warning: ${w}`);
   }
 
-  const started = performance.now();
+  const started = performance.now() - (recovered?.restore.activeMs ?? 0);
   progress = chat ? undefined : new CommandProgress(task, started);
   const emit = (event: AnimEvent) => chat ? chat.event(event) : progress?.event(event);
-  const total: Usage = emptyUsage();
-  let cost = 0;
-  let missingCacheReads = 0;
+  const total: Usage = recovered ? { ...recovered.restore.total } : emptyUsage();
+  let cost = recovered?.restore.cost ?? 0;
+  let missingCacheReads = recovered?.restore.missingCacheReads ?? 0;
+  const unaccountedCalls = recovered?.restore.unaccountedCalls ?? 0;
+  for (const [key, output] of recovered?.restore.outputs ?? []) transcript.restoreOutput(key, output);
+  /** Logs an event for an operation unless a crashed process already did; returns its seq. */
+  const logOnce = (op: string, event: Record<string, unknown> & { event: string }): number =>
+    log.opSeq(op, event.event) ?? log.append({ ...event, op });
   let stopping = false;
 
   const finish = (reason: string, extra: Record<string, unknown> = {}) => {
@@ -531,9 +581,12 @@ export async function run(values: Values, task: string, chat?: Chat,
     const intact = log.verifyNow();
     outcome = { run_id: runId, reason, turns: extra.turn ?? lastTurn, cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
       result: finalText, error: extra.error ?? null, log_intact: intact, transcript: transcript.path, log: log.path };
-    log.append({
+    rj.record("end", "finishing", { reason });
+    crashPoint("finish.before-run-end");
+    logOnce("end", {
       event: "run_end",
       reason,
+      ...(unaccountedCalls ? { model_calls_unaccounted: unaccountedCalls, cost_is_lower_bound: true } : {}),
       killed_process_groups: killed,
       totals: total,
       cache_read_unreported_turns: missingCacheReads,
@@ -543,7 +596,10 @@ export async function run(values: Values, task: string, chat?: Chat,
       log_intact: intact,
       ...extra,
     });
+    crashPoint("finish.before-seal");
     log.seal();
+    crashPoint("finish.after-seal");
+    rj.discard();
     if (log.tamperCount > 0) err(`[harness] warning: the execution log was modified ${log.tamperCount} time(s) during the run and restored`);
   };
 
@@ -559,8 +615,22 @@ export async function run(values: Values, task: string, chat?: Chat,
     printOutcome(130);
     process.exit(130);
   };
+  /** SIGTERM and SIGHUP (a shutdown, a closed terminal) leave the run unsealed for tack recover. */
+  const onSuspend = (sig: string) => {
+    if (stopping) process.exit(sig === "SIGHUP" ? 129 : 143);
+    stopping = true;
+    chat?.close();
+    progress?.close();
+    mcp?.stop();
+    proxy?.stop();
+    const killed = runtime.cleanup();
+    log.append({ event: "run_suspended", signal: sig, killed_process_groups: killed });
+    err(`[harness] ${sig}: stopped; the run can continue with: tack recover ${runId}`);
+    process.exit(sig === "SIGHUP" ? 129 : 143);
+  };
   process.on("SIGINT", () => onSignal("SIGINT"));
-  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGTERM", () => onSuspend("SIGTERM"));
+  process.on("SIGHUP", () => onSuspend("SIGHUP"));
 
   const stop = (reason: string, message: string): number => {
     emit({type:"Failed",msg:message});
@@ -572,9 +642,9 @@ export async function run(values: Values, task: string, chat?: Chat,
   };
 
   /** Context size at each nudge so far. */
-  const nudgedAt: number[] = [];
+  const nudgedAt: number[] = [...(recovered?.restore.nudgedAt ?? [])];
   /** Log seq of each tool block -> the turn it came from. Blocks staged before turn 1 count as turn 0. */
-  const blockTurn = new Map<number, number>();
+  const blockTurn = new Map<number, number>(recovered?.restore.blockTurn ?? []);
   const addUsage = (u: Usage) => {
     total.inputTokens += u.inputTokens;
     total.cacheReadTokens += u.cacheReadTokens;
@@ -584,27 +654,38 @@ export async function run(values: Values, task: string, chat?: Chat,
   };
   /** Summarizes older turns when context passes --compact-at. A failed summary is logged and the run goes on. */
   const compact = async (turn: number, contextNow: number, threshold: number) => {
+    const op = `t${turn}.x`;
     try {
       const done = await compactTranscript(transcript.path, keepRecentTokens(threshold) * BYTES_PER_TOKEN, async (head) => {
-        const r = await provider.call(SUMMARY_PROMPT, [{ role: "user", content: [{ type: "text", text: head }] }], [], effort);
-        addUsage(r.usage);
-        log.append({ event: "compaction_call", turn, usage: r.usage });
-        return r.text;
+        const saved = rj.journal.find(op, "answered");
+        let text: string, usage: Usage;
+        if (saved) ({ text, usage } = saved as unknown as { text: string; usage: Usage });
+        else {
+          rj.record(op, "requested", { turn });
+          const r = await provider.call(SUMMARY_PROMPT, [{ role: "user", content: [{ type: "text", text: head }] }], [], effort);
+          crashPoint("compaction.after-call");
+          rj.record(op, "answered", { turn, text: r.text, usage: r.usage });
+          ({ text, usage } = r);
+        }
+        addUsage(usage);
+        logOnce(op, { event: "compaction_call", turn, usage });
+        return text;
       });
-      if (done) log.append({ event: "compaction", turn, context_tokens: contextNow, removed_chars: done.removedChars, kept_chars: done.keptChars, summary: done.summary });
+      crashPoint("compaction.after-replace");
+      if (done) logOnce(op, { event: "compaction", turn, context_tokens: contextNow, removed_chars: done.removedChars, kept_chars: done.keptChars, summary: done.summary });
     } catch (e) {
-      log.append({ event: "compaction_failed", turn, error: e instanceof Error ? e.message : String(e) });
+      logOnce(op, { event: "compaction_failed", turn, error: e instanceof Error ? e.message : String(e) });
     }
   };
-  const reportedRepairs = new Set<string>();
+  const reportedRepairs = new Set<string>(recovered?.restore.reportedRepairs ?? []);
   // The model requests cuts; the harness applies each one before the next request once it pays for itself.
   const costs = cacheCosts(model, cacheTtl, priceOverride);
   const queue = cutQueuePath(log.dir);
-  const reportedWaiting = new Set<string>();
+  const reportedWaiting = new Set<string>(recovered?.restore.reportedWaiting ?? []);
   // Read once at startup: how long earlier runs in this workspace lasted.
   const pastTotals = fixedTurnsLeft === undefined ? pastRunTurns(join(workspace, ".harness", "runs"), runDir) : [];
   const turnsLeftAfter = (turnsSoFar: number) => fixedTurnsLeft ?? estimateTurnsLeft(turnsSoFar, pastTotals);
-  let taskStart = true, lastCallAt: number | undefined;
+  let taskStart = !recovered, lastCallAt: number | undefined;
   const applyRequestedCuts = (turn: number) => {
     const pending = queuedCuts(queue, transcript.path);
     if (!pending.length) return setQueue(queue, []);
@@ -634,21 +715,56 @@ export async function run(values: Values, task: string, chat?: Chat,
     const { removedTokens, afterTokens } = d;
     if (d.apply.length) {
       transcript.dropStoredReasoning();
+      rj.record(`t${turn}.d`, "reasoning_dropped", { turn });
       log.append({ event: "thinking_dropped", turn, tokens: removedTokens, after_tokens: afterTokens, reason: d.reason, idle_ms: idleMs, turns_left: turnsLeft });
     } else {
       log.append({ event: "thinking_kept", turn, tokens: removedTokens, after_tokens: afterTokens });
     }
   };
-  for (let turn = 1; turn <= maxTurns; turn++) {
+  /**
+   * One tool call as a durable operation: a result saved before a crash is reused; a pending one follows the
+   * recovery decision; otherwise intent is saved, the call runs (bash behind its start gate) and its result is
+   * saved before anything that depends on it.
+   */
+  const durableTool = async (op: string, turn: number, index: number, call: ToolCall): Promise<ToolResult> => {
+    const saved = rj.journal.find(op, "done");
+    if (saved) return runtime.record(call, saved.raw as Parameters<typeof runtime.record>[1], op, "reused");
+    const decision = recovered?.decisions.get(op);
+    if (decision && decision.kind !== "rerun") {
+      const raw = { output: decision.output, isError: decision.kind === "skip", extra: { recovery: decision.kind }, durationMs: 0 };
+      rj.record(op, "done", { raw, resolved: decision.kind });
+      return runtime.record(call, raw, op, decision.kind);
+    }
+    const cls = toolClass(call.name);
+    const edit = cls === "edit" ? runtime.editPlan(call) : null;
+    rj.record(op, "intended", { turn, index, call, class: cls, ...(edit ? { edit } : {}), ...(decision ? { rerun: decision.why } : {}) });
+    crashPoint(`tool.after-intent`);
+    const gated = cls === "effect" || cls === "escape";
+    const raw = await runtime.perform(call, gated ? {
+      marker: rj.markerPath(op),
+      release: (pgid) => { rj.record(op, "released", { pgid, at: Date.now() }); crashPoint("tool.after-release"); },
+    } : undefined);
+    crashPoint(`tool.before-done`);
+    rj.record(op, "done", { raw });
+    crashPoint(`tool.after-done`);
+    return runtime.record(call, raw, op, decision ? "rerun" : undefined);
+  };
+
+  for (let turn = recovered ? Math.max(1, recovered.turn) : 1; turn <= maxTurns; turn++) {
     lastTurn = turn;
     const elapsed = performance.now() - started;
     if (elapsed >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
-    applyRequestedCuts(turn);
-    if (values["drop-thinking"] && taskStart) maybeDropThinking(turn);
+    // The interrupted turn restarts from its checkpoint: the context its request saw, untouched.
+    const replaying = !!recovered && turn === recovered.turn;
+    const op = `t${turn}.m`;
+    if (!replaying) {
+      applyRequestedCuts(turn);
+      if (values["drop-thinking"] && taskStart) maybeDropThinking(turn);
+    }
 
     let { messages, repairs } = transcript.load();
     // Tell the agent what the runtime fixed in its transcript, once per distinct repair, in this same request.
-    const fresh = repairs.filter((r) => !reportedRepairs.has(r));
+    const fresh = replaying ? [] : repairs.filter((r) => !reportedRepairs.has(r));
     if (fresh.length) {
       fresh.forEach((r) => reportedRepairs.add(r));
       log.append({ event: "transcript_repair", turn, repairs: fresh });
@@ -656,16 +772,28 @@ export async function run(values: Values, task: string, chat?: Chat,
       ({ messages } = transcript.load());
     }
 
-    let resp;
+    let resp: ModelResponse;
+    const answered = replaying ? rj.journal.find(op, "answered") : undefined;
     try {
       emit({type:"Thinking"});
       lastCallAt = Date.now();
       taskStart = false;
-      resp = await provider.call(systemPrompt, messages, runtime.definitions, effort, {
-        onTokens: (tokens_delta) => emit({ type: "Streaming", tokens_delta }),
-        onText: (delta) => chat?.replyDelta?.(delta),
-        onRestart: () => chat?.replyReset?.(),
-      });
+      if (answered) resp = answered.response as ModelResponse; // never ask for a response already saved
+      else {
+        const attempt = rj.records.filter((r) => r.op === op && r.state === "requested").length + 1;
+        rj.checkpoint(turn, transcript.path, log, attempt);
+        crashPoint("model.before-call");
+        resp = await provider.call(systemPrompt, messages, runtime.definitions, effort, {
+          onTokens: (tokens_delta) => { crashPoint("model.streaming"); emit({ type: "Streaming", tokens_delta }); },
+          onText: (delta) => chat?.replyDelta?.(delta),
+          onRestart: () => chat?.replyReset?.(),
+        });
+        crashPoint("model.after-call");
+        const kept = resp.stopReason === "max_tokens" && resp.toolCalls.length ? resp.toolCalls.slice(0, -1) : resp.toolCalls;
+        const keyed = resp.stopReason === "end" && kept.length && resp.providerOutput;
+        rj.record(op, "answered", { turn, response: resp, ...(keyed ? { output_key: transcript.outputKey(resp.text, kept) } : {}) });
+        crashPoint("model.after-save");
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       emit({type:"Failed",msg});
@@ -681,7 +809,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     const amount = `$${cost.toFixed(4)}`;
     const costLabel = isSub ? `~${amount} API-equivalent (billed to ChatGPT plan)` : amount;
 
-    log.append({
+    logOnce(op, {
       event: "model_turn",
       turn,
       stop_reason: resp.rawStopReason,
@@ -698,9 +826,10 @@ export async function run(values: Values, task: string, chat?: Chat,
       // The last call may be cut off mid-arguments. Running half an edit is worse than running nothing.
       const cut = calls.pop()!;
       notes.push(`your reply hit the output limit (${resp.rawStopReason}); the last tool call (${cut.name}) may be incomplete and was not run`);
-      log.append({ event: "tool_call_dropped", id: cut.id, name: cut.name, reason: resp.rawStopReason });
+      logOnce(op, { event: "tool_call_dropped", id: cut.id, name: cut.name, reason: resp.rawStopReason });
     }
     transcript.appendAssistant(resp.text, calls, resp.stopReason === "end" ? resp.providerOutput : undefined);
+    crashPoint("turn.after-assistant");
 
     if (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0) {
       emit({type:"Done"});
@@ -742,12 +871,12 @@ export async function run(values: Values, task: string, chat?: Chat,
 
     const results = [];
     if (chat && calls.length && resp.text.trim()) chat.reply(resp.text.trim());
-    for (const c of calls) {
+    for (const [index, c] of calls.entries()) {
       const target = c.arguments.command ?? c.arguments.pattern ?? c.arguments.path ?? "";
       emit({type:"ToolStart",name:c.name,args_short:String(target).slice(0,140)});
       if (chat) chat.toolCall(c);
       else progress!.message(`[turn ${turn}] ${c.name} ${JSON.stringify(c.arguments).slice(0, 160)}`);
-      const result = await runtime.execute(c);
+      const result = await durableTool(`t${turn}.c${index}`, turn, index, c);
       const ok = !result.is_error && (result.name !== "bash" || result.content.startsWith("exit_code: 0\n") || result.content === "exit_code: 0");
       emit({type:"ToolEnd",ok});
       results.push(result);
@@ -768,7 +897,9 @@ export async function run(values: Values, task: string, chat?: Chat,
       `turn ${turn}/${maxTurns} | context ${fmtTok(contextTokens(resp.usage))} tokens (transcript ${transcriptKb.toFixed(1)} KB)` +
       ` | tokens in ${fmtTok(contextTokens(total))} (cached ${cached}) out ${fmtTok(total.outputTokens)}` +
       ` | cost ${costStr} | elapsed ${fmtDur(now)} of ${fmtDur(maxTimeMs)}`;
+    crashPoint("turn.before-results");
     transcript.appendResults(results, meter, notes);
+    crashPoint("turn.after-results");
     for (const r of results) if (r.log_seq !== undefined) blockTurn.set(r.log_seq, turn);
     const contextNow = contextTokens(resp.usage);
     const turnOf = (seq: number) => blockTurn.get(seq) ?? 0;
@@ -780,7 +911,7 @@ export async function run(values: Values, task: string, chat?: Chat,
       const biggest = largestBlocks(transcript.path, Number.MAX_SAFE_INTEGER, seq => turnOf(seq) < turn).filter(wouldApply).slice(0, NUDGE_BLOCKS);
       if (biggest.length) {
         transcript.appendNotes([cutNudge(contextNow, biggest, shell)]);
-        log.append({ event: "cut_nudge", turn, context_tokens: contextNow, blocks: biggest });
+        logOnce(`t${turn}.nudge`, { event: "cut_nudge", turn, context_tokens: contextNow, blocks: biggest });
         nudgedAt.push(contextNow);
       }
     }
