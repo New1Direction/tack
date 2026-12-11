@@ -34,7 +34,7 @@ import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, typ
 import { FileTools, TACK_CLI, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
 import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
-import { contextTokens, emptyUsage, type ProviderName, type ModelResponse, type ToolCall, type ToolDefinition, type ToolResult, type Usage } from "./types.ts";
+import { contextTokens, emptyUsage, type ProviderName, type Message, type ModelResponse, type ToolCall, type ToolDefinition, type ToolResult, type Usage } from "./types.ts";
 import { RunJournal, toolClass } from "./durable.ts";
 import { crashPoint } from "./crash.ts";
 import { type Recovered, sweepRecovery } from "./recover.ts";
@@ -727,11 +727,6 @@ export async function run(values: Values, task: string, chat?: Chat,
       log.append({ event: "thinking_kept", turn, tokens: removedTokens, after_tokens: afterTokens });
     }
   };
-  /**
-   * One tool call as a durable operation: a result saved before a crash is reused; a pending one follows the
-   * recovery decision; otherwise intent is saved, the call runs (bash behind its start gate) and its result is
-   * saved before anything that depends on it.
-   */
   // MCP calls are made by Tack while the model's `tack mcp` command runs: each is journaled, fully synced,
   // before it reaches the server, as evidence for recovery.
   let currentOp: string | undefined, mcpSent = 0;
@@ -739,6 +734,11 @@ export async function run(values: Values, task: string, chat?: Chat,
     rj.record(`${currentOp ?? "run"}.mcp${++mcpSent}`, "sent", { server, tool, arguments: args }, "full");
     crashPoint("mcp.after-sent");
   };
+  /**
+   * One tool call as a durable operation: a result saved before a crash is reused; a pending one follows the
+   * recovery decision; otherwise intent is saved, the call runs (bash behind its start gate) and its result is
+   * saved before anything that depends on it.
+   */
   const durableTool = async (op: string, turn: number, index: number, call: ToolCall): Promise<ToolResult> => {
     currentOp = op;
     const saved = rj.journal.find(op, "done");
@@ -764,18 +764,13 @@ export async function run(values: Values, task: string, chat?: Chat,
     return runtime.record(call, raw, op, decision ? "rerun" : undefined);
   };
 
-  for (let turn = recovered ? Math.max(1, recovered.turn) : 1; turn <= maxTurns; turn++) {
-    lastTurn = turn;
-    const elapsed = performance.now() - started;
-    if (elapsed >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
+  /** Applies cuts and reasoning drops that are due, reports transcript repairs, and loads this turn's context. */
+  const loadContext = (turn: number, replaying: boolean): Message[] => {
     // The interrupted turn restarts from its checkpoint: the context its request saw, untouched.
-    const replaying = !!recovered && turn === recovered.turn;
-    const op = `t${turn}.m`;
     if (!replaying) {
       applyRequestedCuts(turn);
       if (values["drop-thinking"] && taskStart) maybeDropThinking(turn);
     }
-
     let { messages, repairs } = transcript.load();
     // Tell the agent what the runtime fixed in its transcript, once per distinct repair, in this same request.
     const fresh = replaying ? [] : repairs.filter((r) => !reportedRepairs.has(r));
@@ -785,44 +780,55 @@ export async function run(values: Values, task: string, chat?: Chat,
       transcript.appendNotes(fresh.map((r) => `transcript repaired: ${r}`));
       ({ messages } = transcript.load());
     }
+    return messages;
+  };
 
-    let resp: ModelResponse;
+  /** The model's answer: the saved one when replaying a turn, otherwise a new request, checkpointed before it's sent. */
+  const askModel = async (turn: number, op: string, replaying: boolean, messages: Message[]): Promise<ModelResponse> => {
     const answered = replaying ? rj.journal.find(op, "answered") : undefined;
-    try {
-      emit({type:"Thinking"});
-      lastCallAt = Date.now();
-      taskStart = false;
-      if (answered) resp = answered.response as ModelResponse; // never ask for a response already saved
-      else {
-        const attempt = rj.records.filter((r) => r.op === op && r.state === "requested").length + 1;
-        rj.checkpoint(turn, transcript.path, log, attempt);
-        crashPoint("model.before-call");
-        resp = await provider.call(systemPrompt, messages, runtime.definitions, effort, {
-          onTokens: (tokens_delta) => { crashPoint("model.streaming"); emit({ type: "Streaming", tokens_delta }); },
-          onText: (delta) => chat?.replyDelta?.(delta),
-          onRestart: () => chat?.replyReset?.(),
-        });
-        crashPoint("model.after-call");
-        const kept = resp.stopReason === "max_tokens" && resp.toolCalls.length ? resp.toolCalls.slice(0, -1) : resp.toolCalls;
-        const keyed = resp.stopReason === "end" && kept.length && resp.providerOutput;
-        rj.record(op, "answered", { turn, response: resp, ...(keyed ? { output_key: transcript.outputKey(resp.text, kept) } : {}) });
-        crashPoint("model.after-save");
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      emit({type:"Failed",msg});
-      chat?.close();
-      finish("provider_error", { error: msg, turn });
-      err(`[harness] provider error: ${msg}`);
-      out(`Run failed: provider error on turn ${turn}: ${msg.slice(0, 500)}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
-      return 1;
-    }
+    emit({type:"Thinking"});
+    lastCallAt = Date.now();
+    taskStart = false;
+    if (answered) return answered.response as ModelResponse; // never ask for a response already saved
+    const attempt = rj.records.filter((r) => r.op === op && r.state === "requested").length + 1;
+    rj.checkpoint(turn, transcript.path, log, attempt);
+    crashPoint("model.before-call");
+    const resp = await provider.call(systemPrompt, messages, runtime.definitions, effort, {
+      onTokens: (tokens_delta) => { crashPoint("model.streaming"); emit({ type: "Streaming", tokens_delta }); },
+      onText: (delta) => chat?.replyDelta?.(delta),
+      onRestart: () => chat?.replyReset?.(),
+    });
+    crashPoint("model.after-call");
+    const kept = resp.stopReason === "max_tokens" && resp.toolCalls.length ? resp.toolCalls.slice(0, -1) : resp.toolCalls;
+    const keyed = resp.stopReason === "end" && kept.length && resp.providerOutput;
+    rj.record(op, "answered", { turn, response: resp, ...(keyed ? { output_key: transcript.outputKey(resp.text, kept) } : {}) });
+    crashPoint("model.after-save");
+    return resp;
+  };
 
+  const providerFailed = (turn: number, e: unknown): number => {
+    const msg = e instanceof Error ? e.message : String(e);
+    emit({type:"Failed",msg});
+    chat?.close();
+    finish("provider_error", { error: msg, turn });
+    err(`[harness] provider error: ${msg}`);
+    out(`Run failed: provider error on turn ${turn}: ${msg.slice(0, 500)}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
+    return 1;
+  };
+
+  /** Spend so far, as the meters show it. */
+  const costLabel = (): string => {
+    const amount = `$${cost.toFixed(4)}`;
+    return isSub ? `~${amount} API-equivalent (billed to ChatGPT plan)` : amount;
+  };
+
+  /**
+   * Counts the answer, logs the turn (once, even across a crash) and appends the reply to the transcript.
+   * Returns the calls to run; a call cut off by the output limit is dropped with a note for the model.
+   */
+  const recordAnswer = (turn: number, op: string, resp: ModelResponse): { calls: ToolCall[]; notes: string[] } => {
     if (resp.reportedCache?.cached_tokens === null) missingCacheReads++;
     addUsage(resp.usage);
-    const amount = `$${cost.toFixed(4)}`;
-    const costLabel = isSub ? `~${amount} API-equivalent (billed to ChatGPT plan)` : amount;
-
     logOnce(op, {
       event: "model_turn",
       turn,
@@ -833,7 +839,6 @@ export async function run(values: Values, task: string, chat?: Chat,
       text: resp.text,
       tool_calls: resp.toolCalls,
     });
-
     const notes: string[] = [];
     const calls = [...resp.toolCalls];
     if (resp.stopReason === "max_tokens" && calls.length) {
@@ -844,46 +849,51 @@ export async function run(values: Values, task: string, chat?: Chat,
     }
     transcript.appendAssistant(resp.text, calls, resp.stopReason === "end" ? resp.providerOutput : undefined);
     crashPoint("turn.after-assistant");
+    return { calls, notes };
+  };
 
-    if (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0) {
-      emit({type:"Done"});
-      if (chat) {
-        chat.reply(resp.text.trim());
-        chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
-      } else {
-        progress?.close();
-        err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? costLabel : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
-        finalText = resp.text.trim();
-        out(`${finalText}\n`);
-      }
-      if (chat) {
-        if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
-        if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached`);
-        const next = await readChatMessage(chat, (command) => {
-          if (command === "status") return `Sandbox is ${runtime.sandboxOn ? "on" : "off"}.`;
-          const on = command === "on";
-          if (!runtime.setSandbox(on)) return `Sandbox is already ${command}.`;
-          log.append({ event: "sandbox_change", mode: on ? spec.mode : "none", by: "user", turn });
-          transcript.appendNotes([sandboxNote(on)]);
-          return on ? "Sandbox on again." : "Sandbox off: commands now run with your full file and network access. Type /sandbox on to restore it.";
-        }, (text) => extensionCommand(text, extensions, log, turn));
-        if (next !== null) {
-          transcript.appendUser(next);
-          log.append({ event: "user_message", text: next });
-          taskStart = true;
-          continue;
-        }
-      }
-      finish("completed", { turn });
-      finished = true;
-      await progress?.landing();
-      return 0;
+  /**
+   * The model answered without tool calls. Unattended: print the answer and finish. In a chat: show it and wait
+   * for the next message. Returns an exit code, or null when the chat continues with a new message.
+   */
+  const endOfAnswer = async (turn: number, resp: ModelResponse): Promise<number | null> => {
+    emit({type:"Done"});
+    if (chat) {
+      chat.reply(resp.text.trim());
+      chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
+    } else {
+      progress?.close();
+      err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? costLabel() : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
+      finalText = resp.text.trim();
+      out(`${finalText}\n`);
     }
-    if (calls.length === 0 && resp.toolCalls.length === 0) {
-      notes.push(`your reply stopped early (${resp.rawStopReason}) without a tool call; nothing was run and the run continues`);
+    if (chat) {
+      if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
+      if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached`);
+      const next = await readChatMessage(chat, (command) => {
+        if (command === "status") return `Sandbox is ${runtime.sandboxOn ? "on" : "off"}.`;
+        const on = command === "on";
+        if (!runtime.setSandbox(on)) return `Sandbox is already ${command}.`;
+        log.append({ event: "sandbox_change", mode: on ? spec.mode : "none", by: "user", turn });
+        transcript.appendNotes([sandboxNote(on)]);
+        return on ? "Sandbox on again." : "Sandbox off: commands now run with your full file and network access. Type /sandbox on to restore it.";
+      }, (text) => extensionCommand(text, extensions, log, turn));
+      if (next !== null) {
+        transcript.appendUser(next);
+        log.append({ event: "user_message", text: next });
+        taskStart = true;
+        return null;
+      }
     }
+    finish("completed", { turn });
+    finished = true;
+    await progress?.landing();
+    return 0;
+  };
 
-    const results = [];
+  /** Runs the turn's tool calls in order, each as a durable operation. */
+  const runTools = async (turn: number, calls: ToolCall[], resp: ModelResponse): Promise<ToolResult[]> => {
+    const results: ToolResult[] = [];
     if (chat && calls.length && resp.text.trim()) chat.reply(resp.text.trim());
     for (const [index, c] of calls.entries()) {
       const target = c.arguments.command ?? c.arguments.pattern ?? c.arguments.path ?? "";
@@ -896,43 +906,73 @@ export async function run(values: Values, task: string, chat?: Chat,
       results.push(result);
       chat?.toolResult(result);
     }
+    return results;
+  };
 
+  /** The one-line meter appended after the results and shown to the person. */
+  const meterLine = (turn: number, resp: ModelResponse, results: ToolResult[]): string => {
     const now = performance.now() - started;
     const costStr = knownPrice
       ? isSub
-        ? costLabel
-        : `${amount} of $${maxCost}`
+        ? costLabel()
+        : `$${cost.toFixed(4)} of $${maxCost}`
       : "unknown (no price for this model)";
     // Transcript size including the results about to be appended (~80 bytes of header each).
     const transcriptKb = (transcript.bytes() + results.reduce((n, r) => n + Buffer.byteLength(r.content) + 80, 0)) / 1024;
     const cached = missingCacheReads === turn ? "unreported"
       : fmtTok(total.cacheReadTokens) + (missingCacheReads ? " reported" : "");
-    const meter =
-      `turn ${turn}/${maxTurns} | context ${fmtTok(contextTokens(resp.usage))} tokens (transcript ${transcriptKb.toFixed(1)} KB)` +
+    return `turn ${turn}/${maxTurns} | context ${fmtTok(contextTokens(resp.usage))} tokens (transcript ${transcriptKb.toFixed(1)} KB)` +
       ` | tokens in ${fmtTok(contextTokens(total))} (cached ${cached}) out ${fmtTok(total.outputTokens)}` +
       ` | cost ${costStr} | elapsed ${fmtDur(now)} of ${fmtDur(maxTimeMs)}`;
+  };
+
+  /** Suggests cuts once context is large, listing only blocks the model has seen whose cut would apply now. */
+  const maybeNudge = (turn: number, contextNow: number) => {
+    const turnOf = (seq: number) => blockTurn.get(seq) ?? 0;
+    if (!values["cut-nudge"] || !shouldNudge({ contextNow, turn, firedAt: nudgedAt, blockTurns: [...blockTurn.values()] })) return;
+    const wouldApply = (b: { removedTokens: number; afterTokens: number }) =>
+      timing === "immediate" || (timing === "auto" && cutPaysNow({ ...b, turnsLeft: turnsLeftAfter(turn) }, costs));
+    const biggest = largestBlocks(transcript.path, Number.MAX_SAFE_INTEGER, seq => turnOf(seq) < turn).filter(wouldApply).slice(0, NUDGE_BLOCKS);
+    if (!biggest.length) return;
+    transcript.appendNotes([cutNudge(contextNow, biggest, shell)]);
+    logOnce(`t${turn}.nudge`, { event: "cut_nudge", turn, context_tokens: contextNow, blocks: biggest });
+    nudgedAt.push(contextNow);
+  };
+
+  /** Appends the results, then the work that follows them: the nudge, compaction and the meter. */
+  const afterTools = async (turn: number, resp: ModelResponse, results: ToolResult[], notes: string[]) => {
+    const meter = meterLine(turn, resp, results);
     crashPoint("turn.before-results");
     transcript.appendResults(results, meter, notes);
     crashPoint("turn.after-results");
     for (const r of results) if (r.log_seq !== undefined) blockTurn.set(r.log_seq, turn);
     const contextNow = contextTokens(resp.usage);
-    const turnOf = (seq: number) => blockTurn.get(seq) ?? 0;
-    if (values["cut-nudge"] && shouldNudge({ contextNow, turn, firedAt: nudgedAt, blockTurns: [...blockTurn.values()] })) {
-      // Only blocks the model has already seen: not this turn's results.
-      // Only blocks the model has seen, and only cuts that would apply before the next request.
-      const wouldApply = (b: { removedTokens: number; afterTokens: number }) =>
-        timing === "immediate" || (timing === "auto" && cutPaysNow({ ...b, turnsLeft: turnsLeftAfter(turn) }, costs));
-      const biggest = largestBlocks(transcript.path, Number.MAX_SAFE_INTEGER, seq => turnOf(seq) < turn).filter(wouldApply).slice(0, NUDGE_BLOCKS);
-      if (biggest.length) {
-        transcript.appendNotes([cutNudge(contextNow, biggest, shell)]);
-        logOnce(`t${turn}.nudge`, { event: "cut_nudge", turn, context_tokens: contextNow, blocks: biggest });
-        nudgedAt.push(contextNow);
-      }
-    }
-    if (compactAt !== undefined && contextTokens(resp.usage) >= compactAt) await compact(turn, contextTokens(resp.usage), compactAt);
+    maybeNudge(turn, contextNow);
+    if (compactAt !== undefined && contextNow >= compactAt) await compact(turn, contextNow, compactAt);
     if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
     else progress!.message(`[meter] ${meter}`);
+  };
 
+  for (let turn = recovered ? Math.max(1, recovered.turn) : 1; turn <= maxTurns; turn++) {
+    lastTurn = turn;
+    if (performance.now() - started >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
+    const replaying = !!recovered && turn === recovered.turn;
+    const op = `t${turn}.m`;
+    const messages = loadContext(turn, replaying);
+    let resp: ModelResponse;
+    try { resp = await askModel(turn, op, replaying, messages); }
+    catch (e) { return providerFailed(turn, e); }
+    const { calls, notes } = recordAnswer(turn, op, resp);
+    if (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0) {
+      const code = await endOfAnswer(turn, resp);
+      if (code === null) continue;
+      return code;
+    }
+    if (calls.length === 0 && resp.toolCalls.length === 0) {
+      notes.push(`your reply stopped early (${resp.rawStopReason}) without a tool call; nothing was run and the run continues`);
+    }
+    const results = await runTools(turn, calls, resp);
+    await afterTools(turn, resp, results, notes);
     if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
   }
   return stop("max_turns", `turn limit of ${maxTurns} reached`);
