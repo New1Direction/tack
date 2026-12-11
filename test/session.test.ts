@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cutAtTurn, parseBranchPoint, resolveRun } from "../src/session.ts";
 import { anthropicServer } from "./mock-apis.ts";
-import { readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
@@ -62,7 +62,6 @@ function scripted(commands: string[]) {
   return api;
 }
 
-const json = (stdout: string) => JSON.parse(stdout.trim().split("\n").at(-1)!);
 const lastUserText = (body: Record<string, any>) => {
   const content = body.messages.at(-1).content;
   return content.filter((c: Record<string, string>) => c.type === "text").map((c: Record<string, string>) => c.text).join("\n");
@@ -72,7 +71,7 @@ test("resume continues a run in a new run, records its parent and never changes 
   // Arrange: a finished parent run
   const ws = tmpWorkspace("tack-resume-");
   const first = scripted(["echo parent-step"]);
-  const parent = json((await runCli(["--provider", "claude-api", "--json", "-w", ws, "original task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws)).stdout);
+  const parent = outcomeOf(await runCli(["--provider", "claude-api", "--json", "-w", ws, "original task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
   const parentBytes = readFileSync(parent.log, "utf8");
 
   // Act
@@ -81,7 +80,7 @@ test("resume continues a run in a new run, records its parent and never changes 
 
   // Assert
   expect(r.code).toBe(0);
-  const child = json(r.stdout);
+  const child = outcomeOf(r);
   const sent = JSON.stringify(second.rec.bodies[0]!.messages);
   expect(sent).toContain("original task");
   expect(sent).toContain("parent-step");
@@ -103,7 +102,7 @@ test("resume continues a run in a new run, records its parent and never changes 
 test("a branch copies the transcript only up to the named turn", async () => {
   const ws = tmpWorkspace("tack-branch-");
   const first = scripted(["echo turn-one", "echo turn-two"]);
-  const parent = json((await runCli(["--provider", "claude-api", "--json", "-w", ws, "two steps"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws)).stdout);
+  const parent = outcomeOf(await runCli(["--provider", "claude-api", "--json", "-w", ws, "two steps"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
   const seqs = readLog(parent.log).filter((e) => e.event === "tool_exec").map((e) => e.seq as number);
 
   const second = scripted([]);
@@ -115,15 +114,15 @@ test("a branch copies the transcript only up to the named turn", async () => {
   expect(sent).toContain("turn-one");
   expect(sent).not.toContain("turn-two");
   expect(second.rec.errors).toEqual([]);
-  expect(readLog(json(r.stdout).log)[0]!.parent.at).toBe(seqs[0]);
+  expect(readLog(outcomeOf(r).log)[0]!.parent.at).toBe(seqs[0]);
 }, 60_000);
 
 test("a changed parent log is caught: resume refuses it and verify fails through the child", async () => {
   const ws = tmpWorkspace("tack-tamper-");
   const first = scripted(["echo honest"]);
-  const parent = json((await runCli(["--provider", "claude-api", "--json", "-w", ws, "task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws)).stdout);
+  const parent = outcomeOf(await runCli(["--provider", "claude-api", "--json", "-w", ws, "task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
   const second = scripted([]);
-  const child = json((await runCli(["--provider", "claude-api", "--json", "--resume", "last", "-w", ws, "more"], { ...ENV, ANTHROPIC_BASE_URL: second.url }, ws)).stdout);
+  const child = outcomeOf(await runCli(["--provider", "claude-api", "--json", "--resume", "last", "-w", ws, "more"], { ...ENV, ANTHROPIC_BASE_URL: second.url }, ws));
 
   chmodSync(parent.log, 0o644);
   writeFileSync(parent.log, readFileSync(parent.log, "utf8").replace("honest", "edited"));

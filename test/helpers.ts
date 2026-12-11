@@ -45,3 +45,16 @@ export async function runCli(
 export function readLog(path: string): Array<Record<string, any>> {
   return readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 }
+
+/**
+ * The JSON outcome a `--json` run prints last on stdout. When there is none, fails with the exit code and the end
+ * of stderr, so a run that died says why instead of "JSON Parse error: Unexpected EOF".
+ */
+export function outcomeOf(r: { code: number; stdout: string; stderr: string }): Record<string, any> {
+  const last = r.stdout.trim().split("\n").at(-1) ?? "";
+  try {
+    return JSON.parse(last) as Record<string, any>;
+  } catch {
+    throw new Error(`no JSON outcome on stdout (exit ${r.code}); stderr ends:\n${r.stderr.trim().split("\n").slice(-15).join("\n")}`);
+  }
+}

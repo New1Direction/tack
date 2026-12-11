@@ -8,7 +8,7 @@ import { detectSandboxKind } from "../src/sandbox.ts";
 import { readSecrets, setSecret } from "../src/secrets.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { anthropicServer } from "./mock-apis.ts";
-import { readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
@@ -183,7 +183,7 @@ async function mcpRun(sandboxArgs: string[]) {
   const r = await runCli(["--provider", "claude-api", "--json", ...sandboxArgs, "-w", ws, "use the servers"],
     { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url, TACK_CONFIG_DIR: config, ALPHA_TOKEN: "from-tacks-own-env" }, ws);
   if (r.code !== 0) throw new Error(`run failed (${r.code}): ${r.stderr.slice(-1500)}`);
-  const log = JSON.parse(r.stdout.trim()).log as string;
+  const log = outcomeOf(r).log as string;
   return { ws, config, log, system, entries: readLog(log), raw: readFileSync(log, "utf8") };
 }
 

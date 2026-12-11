@@ -4,7 +4,7 @@ import { ExecutionLog } from "../src/log.ts";
 import { NetProxy, parseHostRule, type NetEvent } from "../src/net-proxy.ts";
 import { detectSandboxKind, probeSandbox, type SandboxSpec } from "../src/sandbox.ts";
 import { TACK_CLI, ToolRuntime } from "../src/tools.ts";
-import { readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 import { anthropicServer } from "./mock-apis.ts";
 import { readdirSync } from "node:fs";
 import { hasSandbox } from "./host.ts";
@@ -58,7 +58,7 @@ test.skipIf(!hasSandbox || !hasCurl)("tack --allow-host: the run logs each conne
   try {
     const r = await runCli(["--provider", "claude-api", "--json", "--allow-host", `127.0.0.1:${upstream.port}`, "-w", ws, "fetch"],
       { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
-    expect(JSON.parse(r.stdout.trim().split("\n").at(-1)!).reason).toBe("completed");
+    expect(outcomeOf(r).reason).toBe("completed");
     const runsDir = join(ws, ".harness", "runs");
     const logPath = join(runsDir, readdirSync(runsDir)[0]!, "log", "execution.log.jsonl");
     const entries = readLog(logPath);

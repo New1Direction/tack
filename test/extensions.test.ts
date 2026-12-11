@@ -7,7 +7,7 @@ import { ExecutionLog } from "../src/log.ts";
 import { detectSandboxKind } from "../src/sandbox.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { anthropicServer } from "./mock-apis.ts";
-import { readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
@@ -115,7 +115,7 @@ async function probeRun(sandboxArgs: string[], network: boolean) {
   const r = await runCli(["--provider", "claude-api", "--json", ...sandboxArgs, "-w", ws, "probe"],
     { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url, TACK_CONFIG_DIR: config }, ws);
   if (r.code !== 0) throw new Error(`run failed (${r.code}): ${r.stderr.slice(-1500)}`);
-  const log = JSON.parse(r.stdout.trim()).log as string;
+  const log = outcomeOf(r).log as string;
   const entries = readLog(log);
   const exec = entries.find((e) => e.event === "tool_exec" && e.name === "probe")!;
   return { ws, exec, start: entries[0]!, log, config };
