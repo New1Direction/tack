@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.6.0
+
+More providers, and crash recovery for chats and runs with extensions.
 
 ### Added
 
@@ -11,6 +13,12 @@
   without one) and never restores a `/sandbox off` from before the crash. A run with extensions recovers with
   the read-only copies from its run folder, checked against their recorded digests; an extension call with
   no saved result halts as unknown until `--resolve` settles it.
+
+### Tested
+
+- Gemini, OpenRouter (both formats), Fireworks and MiniMax routing against mock APIs: a full Gemini run with a tool call, the thought signature sent back and the cost taken from the catalog. Not yet run against the live services.
+- A chat killed mid-turn in a real pseudo-terminal recovers with the tool result reused (the counter stays at 1); without a terminal, recovery refuses and changes nothing.
+- Extensions: a saved result is reused; a call killed before its result was saved halts, even with `--on-unknown skip`, until `--resolve`; a changed run-folder copy halts.
 
 ## v0.5.0
 
