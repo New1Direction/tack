@@ -7,6 +7,7 @@ import { ChatGPTAuth } from "./chatgpt-auth.ts";
 import type { RetryOptions } from "./http.ts";
 import { ResponsesProvider } from "./responses.ts";
 import type { CacheTtl } from "../cache-policy.ts";
+import { GEMINI_SUB, GeminiCliProvider } from "./gemini-cli.ts";
 import { storedSecret } from "../secrets.ts";
 
 /**
@@ -20,13 +21,15 @@ export function providerKey(name: string): string | undefined {
 const missingKey = (name: string, provider: string) =>
   new Error(`${name} is not set (needed for --provider ${provider}). Set it in the environment, or store it with: tack secret set ${name}`);
 
-const BUILTIN: BuiltinProvider[] = ["claude-api", "openai-api", "chatgpt-sub"];
+const BUILTIN: BuiltinProvider[] = ["claude-api", "openai-api", "chatgpt-sub", "gemini-sub"];
 export const PROVIDERS: ProviderName[] = [...BUILTIN, ...Object.keys(CATALOG).sort(), OPENAI_COMPATIBLE];
 
 export const DEFAULT_MODELS: Record<BuiltinProvider, string> = {
   "claude-api": "claude-sonnet-5-5",
   "openai-api": "gpt-6.2-sol",
   "chatgpt-sub": "gpt-6.2-sol",
+  // The Gemini CLI picks the model the plan offers.
+  "gemini-sub": "auto",
 };
 
 /** Catalog providers whose first listed model is not a sensible coding default. */
@@ -64,6 +67,8 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
     }
     case "chatgpt-sub":
       return new ResponsesProvider(name, model, new ChatGPTAuth(), { onRetry: opts.onRetry, cacheKey: opts.runId });
+    case GEMINI_SUB:
+      return new GeminiCliProvider(model, { runId: opts.runId });
     case OPENAI_COMPATIBLE: {
       if (!opts.baseUrl) throw new Error("--provider openai-compatible needs --base-url (for example http://localhost:11434/v1).");
       return new ChatCompletionsProvider(name, model, {

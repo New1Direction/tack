@@ -1,5 +1,5 @@
 /** Providers with their own wire format and sign-in. */
-export type BuiltinProvider = "claude-api" | "openai-api" | "chatgpt-sub";
+export type BuiltinProvider = "claude-api" | "openai-api" | "chatgpt-sub" | "gemini-sub";
 /** A built-in provider, a catalog provider (see providers/catalog.ts) or "openai-compatible". */
 export type ProviderName = string;
 

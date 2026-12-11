@@ -4,7 +4,7 @@
 
 Tack works in your repository in a chat or on a single task. Every command it runs is in an OS sandbox that's on by default (`sandbox-exec` on macOS, bubblewrap on Linux), so it can write only to the workspace and reaches the network only if you allow it. Everything it does goes into a sealed, hash-chained log that the model can't change and that you check with `tack verify`. And Tack manages the model's context itself: old tool output can be cut down to a pointer into the log, and the harness, not the model, decides when a cut pays for itself.
 
-- **Providers:** the Anthropic and OpenAI APIs, a ChatGPT subscription, Google Gemini, OpenRouter, and 21 more (Groq, DeepSeek, Fireworks, Vercel AI Gateway, MiniMax, Together, Cerebras and others) with per-model prices and prompt caching.
+- **Providers:** the Anthropic and OpenAI APIs, a ChatGPT subscription, a Gemini plan, Google Gemini, OpenRouter, and 21 more (Groq, DeepSeek, Fireworks, Vercel AI Gateway, MiniMax, Together, Cerebras and others) with per-model prices and prompt caching.
 - **Sessions:** resume or branch any past run in a new run; the parent's log stays sealed and `tack verify` checks the whole chain.
 - **Crash recovery:** kill Tack at any point and `tack recover` continues the same run, or stops and says which call has an unknown outcome. A command that may have run is never repeated on its own.
 - **Skills:** `SKILL.md` folders in the format pi and Claude Code use, listed in one line each and read on demand from read-only copies.
@@ -33,10 +33,11 @@ Choose a provider, then run its chat command from the repository you want Tack t
 | Provider | Setup | Chat command |
 | --- | --- | --- |
 | ChatGPT subscription | Run `tack login chatgpt` | `tack --provider chatgpt-sub` |
+| Gemini plan | Install the [Gemini CLI](https://github.com/google-gemini/gemini-cli) and sign in once with `gemini` | `tack --provider gemini-sub` |
 | Anthropic API (default) | Set `ANTHROPIC_API_KEY` | `tack` |
 | OpenAI API | Set `OPENAI_API_KEY` | `tack --provider openai-api` |
 
-Tack also speaks OpenAI Chat Completions, which most other providers use. `tack providers` lists them (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others) with the variable each one reads its key from; `tack providers <name>` lists that provider's models, context windows and prices. Some of them serve models in the Anthropic Messages format instead (OpenRouter's and Fireworks' Anthropic-format models, MiniMax, Vercel AI Gateway); Tack picks the format per model. Google Gemini uses its own API: `tack --provider gemini` with `GEMINI_API_KEY`, a key from Google AI Studio. There is no Gemini subscription login: Google's terms forbid using a Gemini CLI or Antigravity sign-in in other tools and suspend accounts that do. For example, `tack --provider deepseek` with `DEEPSEEK_API_KEY` set, or stored once with `tack secret set DEEPSEEK_API_KEY` (the key on stdin) so it stays out of your shell. Any provider's key works either way. Any other Chat Completions endpoint, such as a local model server, works with `--provider openai-compatible --base-url <url> --model <id>` (key, if needed, in `OPENAI_COMPATIBLE_API_KEY`).
+Tack also speaks OpenAI Chat Completions, which most other providers use. `tack providers` lists them (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others) with the variable each one reads its key from; `tack providers <name>` lists that provider's models, context windows and prices. Some of them serve models in the Anthropic Messages format instead (OpenRouter's and Fireworks' Anthropic-format models, MiniMax, Vercel AI Gateway); Tack picks the format per model. Google Gemini uses its own API: `tack --provider gemini` with `GEMINI_API_KEY`, a key from Google AI Studio. To use a Gemini plan instead, `--provider gemini-sub` runs the official Gemini CLI, signed in as you, with all of its own tools, hooks, extensions and skills switched off; its only tools are Tack's, which run in Tack's sandbox and log. Tack never reads or copies the CLI's Google sign-in, which Google's terms forbid other tools to use. The CLI keeps its own conversation, so a cut or summary makes Tack start a new CLI session from the whole conversation as text, and token counts arrive once per answer. For example, `tack --provider deepseek` with `DEEPSEEK_API_KEY` set, or stored once with `tack secret set DEEPSEEK_API_KEY` (the key on stdin) so it stays out of your shell. Any provider's key works either way. Any other Chat Completions endpoint, such as a local model server, works with `--provider openai-compatible --base-url <url> --model <id>` (key, if needed, in `OPENAI_COMPATIBLE_API_KEY`).
 
 The provider list, prices and per-model request quirks come from [pi](https://github.com/earendil-works/pi)'s catalog (MIT); see [THIRD_PARTY.md](THIRD_PARTY.md).
 
@@ -229,7 +230,7 @@ In a chat you can also type `/sandbox off` to run without the sandbox for a whil
 
 Use `--network` to allow tool networking for a run. The legacy `--sandbox log` setting now uses workspace restrictions. Explicitly passing `--sandbox none --network` gives shell commands the host user's filesystem and network access.
 
-Use `--max-turns` and `--max-time` (minutes) to bound a run, and `--bash-timeout` (milliseconds) to limit a shell command. For API-key runs with known rates, `--max-cost` sets a limit on estimated spend. Use `--price` to supply custom rates. ChatGPT subscription runs display an API-equivalent cost estimate. Run `tack --help` for all options.
+Use `--max-turns` and `--max-time` (minutes) to bound a run, and `--bash-timeout` (milliseconds) to limit a shell command. For API-key runs with known rates, `--max-cost` sets a limit on estimated spend. Use `--price` to supply custom rates. ChatGPT subscription runs display an API-equivalent cost estimate; Gemini plan runs show tokens only. Run `tack --help` for all options.
 
 ## Terminal display
 

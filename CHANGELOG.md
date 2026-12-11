@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Gemini plan** (`--provider gemini-sub`): Gemini through your own plan, by running the official Gemini CLI signed in as you. Tack never reads or copies its Google sign-in. The CLI's own tools, hooks, extensions, skills and tool discovery are switched off by system settings, it runs from a private empty folder, and its only tools are Tack's, offered through a local MCP server behind a token, so every tool call runs in Tack's sandbox and log. A tool call keeps the CLI process open until Tack returns the result; a new chat message resumes the CLI session; a cut, summary, branch or recovery starts a new CLI session from the conversation as text. Token counts arrive once per answer, and no cost is shown.
+
 ## v0.6.0
 
 More providers, and crash recovery for chats and runs with extensions.
