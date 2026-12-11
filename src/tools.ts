@@ -1,4 +1,5 @@
 import type { ExtensionHost } from "./extensions.ts";
+import { filterEnv } from "./env-filter.ts";
 import { CATALOG, OPENAI_COMPATIBLE_KEY_ENV } from "./providers/catalog.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
@@ -47,6 +48,8 @@ export interface ToolRuntimeOptions {
   extensions?: ExtensionHost;
   /** More variables to keep out of the model's commands: the secrets named by extensions and MCP servers. */
   hiddenEnv?: string[];
+  /** Credential-looking variables to pass to the model's commands anyway (`--keep-env`). Never provider keys. */
+  keepEnv?: string[];
 }
 
 /** kind "mcp" is a call to an MCP server whose policy is ask; the default is one command outside the sandbox. */
@@ -325,6 +328,8 @@ export class ToolRuntime extends FileTools {
   readonly definitions: ToolDefinition[];
   private readonly groups = new Set<number>();
   private readonly env: NodeJS.ProcessEnv;
+  /** Names of the variables kept out of the model's commands, for the log. */
+  readonly removedEnv: string[];
   /** The sandbox in force now. Only the person can change it, through setSandbox. */
   private sandbox: SandboxSpec;
 
@@ -332,8 +337,11 @@ export class ToolRuntime extends FileTools {
     super(resolve(opts.workspace));
     this.sandbox = opts.sandbox;
     this.definitions = [...buildToolDefinitions(opts), ...(opts.extensions?.definitions ?? [])];
-    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
-    for (const k of [...SECRET_ENV, ...(opts.hiddenEnv ?? [])]) delete env[k];
+    const hidden = new Set([...SECRET_ENV, ...(opts.hiddenEnv ?? [])]);
+    const filtered = filterEnv(process.env, (opts.keepEnv ?? []).filter((k) => !hidden.has(k)));
+    const env: NodeJS.ProcessEnv = { ...filtered.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
+    for (const k of hidden) delete env[k];
+    this.removedEnv = [...new Set([...filtered.removed, ...[...hidden].filter((k) => process.env[k] !== undefined)])].sort();
     const bin = join(opts.log.dir, "bin");
     mkdirSync(bin, { recursive: true });
     const executable = join(bin, "tack");

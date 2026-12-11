@@ -1,5 +1,5 @@
 /**
- * Named secrets for extensions and MCP servers. Each is one file in ~/.config/tack/secrets (mode 600),
+ * Named secrets for extensions, MCP servers and provider keys. Each is one file in ~/.config/tack/secrets (mode 600),
  * which every sandbox hides. A secret goes only to the extension or server that names it, through its
  * environment, and its value is scrubbed from the log.
  */
@@ -54,11 +54,41 @@ export function readSecrets(names: readonly string[]): Record<string, string> {
   return out;
 }
 
+/** Reads one line from the terminal without showing it. */
+async function readHidden(prompt: string): Promise<string> {
+  process.stderr.write(prompt);
+  const stty = (arg: string) => Bun.spawnSync(["stty", arg], { stdin: "inherit" });
+  stty("-echo");
+  try {
+    let text = "";
+    for await (const chunk of process.stdin) {
+      text += String(chunk);
+      const end = text.search(/\r|\n/);
+      if (end >= 0) return text.slice(0, end);
+    }
+    return text;
+  } finally {
+    stty("echo");
+    process.stderr.write("\n");
+  }
+}
+
+/** One secret's value, or undefined if it isn't stored. Registered for log scrubbing when found. */
+export function storedSecret(name: string): string | undefined {
+  if (!SECRET_NAME_RE.test(name)) return undefined;
+  const file = join(secretsDir(), name);
+  if (!existsSync(file)) return undefined;
+  const value = readFileSync(file, "utf8");
+  if (!value) return undefined;
+  addSecretValues([value]);
+  return value;
+}
+
 /** `tack secret set NAME` (value on stdin), `tack secret list`, `tack secret rm NAME`. */
 export async function secretCli(args: string[]): Promise<number> {
   const [op, name] = args;
   if (op === "set" && name && args.length === 2) {
-    setSecret(name, await Bun.stdin.text());
+    setSecret(name, process.stdin.isTTY ? await readHidden(`Paste the value for ${name}, then press Enter: `) : await Bun.stdin.text());
     process.stdout.write(`saved ${name} in ${secretsDir()}\n`);
     return 0;
   }

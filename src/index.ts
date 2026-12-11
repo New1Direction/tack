@@ -103,6 +103,8 @@ Options
   --network              Enable tool network access (default off)
   --no-shell             Only read and edit (plus a cut tool): no bash, search or commands outside the sandbox
   --approve-unsandboxed  Unattended runs only: approve every request to run a command outside the sandbox.
+  --keep-env NAME        Pass a credential-looking variable to the model's commands anyway (repeatable;
+                         never a provider key). Others like GITHUB_TOKEN or AWS_SECRET_ACCESS_KEY are removed.
                          Without it they are denied. In a terminal chat you are always asked.
   --no-network           Explicitly disable tool network access
   --price <in,out[,cacheRead[,cacheWrite]]>  USD per million tokens, overrides the built-in table
@@ -195,6 +197,7 @@ async function main(): Promise<number> {
       network: { type: "boolean" },
       "no-shell": { type: "boolean" },
       "approve-unsandboxed": { type: "boolean" },
+      "keep-env": { type: "string", multiple: true },
       "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
       price: { type: "string" },
@@ -299,7 +302,7 @@ async function main(): Promise<number> {
   return run(values, task, undefined, undefined, session);
 }
 
-type Values = Record<string, string | boolean | undefined>;
+type Values = Record<string, string | string[] | boolean | undefined>;
 
 type Chat = Omit<ChatView, "approve" | "replyDelta" | "replyReset"> & Partial<Pick<ChatView, "approve" | "replyDelta" | "replyReset">>;
 
@@ -417,6 +420,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const runtime = new ToolRuntime({
     extensions,
     hiddenEnv: [...installed.extensions.flatMap((e) => e.secrets), ...Object.values(mcpServers).flatMap((s) => s.secrets)],
+    keepEnv: (values["keep-env"] as string[] | undefined) ?? [],
     shell,
     approveEscape,
     workspace,
@@ -455,6 +459,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   log.append({
     event: "run_start",
     run_id: runId,
+    env_removed: runtime.removedEnv,
     provider: providerName,
     model,
     effort,
