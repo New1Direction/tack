@@ -180,6 +180,8 @@ With `upload-log: "true"` the action uploads `.harness/runs` (transcript and sea
 
 ## Sandbox and run limits
 
+What the sandbox, the sealed log and the other protections guarantee, and where each one stops, is in [SECURITY.md](SECURITY.md).
+
 Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata, home tool installations and the execution log are read-only. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](src/sandbox.ts)
 
 While the sandbox is on, the model can ask to run one command outside it with the `bash_outside_sandbox` tool, giving a reason. In a chat, Tack shows the command and reason and waits: type `yes` and press Enter to approve that one command. Anything else denies it, including Enter alone, Esc or pasted text. Unattended runs deny every request unless started with `--approve-unsandboxed`. The log records each request and decision before anything runs.
