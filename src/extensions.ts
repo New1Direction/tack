@@ -109,7 +109,7 @@ export function parseSecretNames(v: unknown): string[] {
  * config directory (secrets, receipts, keys) is hidden, as for the model's commands.
  */
 export function isolatedSpec(run: SandboxSpec, network: boolean): SandboxSpec {
-  return { ...run, mode: run.mode === "none" ? "workspace" : run.mode, network };
+  return { ...run, mode: run.mode === "none" ? "workspace" : run.mode, network, proxy: undefined };
 }
 
 /** A clean environment: no API keys, no Tack variables, nothing from the person's shell but PATH, HOME and locale; plus its own secrets. */

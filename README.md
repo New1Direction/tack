@@ -189,6 +189,17 @@ With `upload-log: "true"` the action uploads `.harness/runs` (transcript and sea
 
 What the sandbox, the sealed log and the other protections guarantee, and where each one stops, is in [SECURITY.md](SECURITY.md).
 
+Network is off by default. `--network` turns it all on; `--allow-host` allows only the hosts you list, for example to install packages:
+
+```sh
+tack --allow-host registry.npmjs.org "Add zod and update the tests."
+tack --allow-host pypi.org --allow-host files.pythonhosted.org "Install the requirements and run pytest."
+```
+
+Commands then reach the network only through a proxy Tack runs outside the sandbox, set in `HTTPS_PROXY` and `HTTP_PROXY` (npm, pip, git, curl and Bun use it). `*.example.com` allows subdomains, `host:port` another port (80 and 443 otherwise). A host that isn't listed gets 403, a tool that ignores the proxy gets no network, and every connection, allowed or refused, is logged as a `network` entry.
+
+Inside the sandbox, package-manager caches (npm, pip, Yarn, Bun, Go, uv and anything using `XDG_CACHE_HOME`) go to the run's scratch folder, since your home folder isn't writable there.
+
 The model's commands can't read credential files in your home folder (`~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles, keychains and similar) and don't get credential-looking environment variables such as `GITHUB_TOKEN`. `--keep-env NAME` passes one variable through when a task needs it.
 
 Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata, home tool installations and the execution log are read-only. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](src/sandbox.ts)
