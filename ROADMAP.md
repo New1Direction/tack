@@ -12,7 +12,7 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 
 ## 1. Providers
 
-**Status:** Chat Completions and 17 catalog providers done. Still to do: Anthropic-compatible third parties (OpenRouter, Fireworks, MiniMax, Vercel) and Gemini.
+**Status:** done. Chat Completions, 23 catalog providers (886 models) including the Anthropic-format third parties (OpenRouter, Fireworks, MiniMax, Vercel AI Gateway), and a native Gemini provider with an API key. A Gemini subscription login is deliberately left out: Google's terms forbid third-party tools using Gemini CLI or Antigravity sign-ins.
 
 **Today:** Anthropic Messages, OpenAI Responses and the ChatGPT subscription, in about 1,000 lines with no runtime dependencies.
 

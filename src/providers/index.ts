@@ -1,4 +1,5 @@
 import type { BuiltinProvider, Provider, ProviderName } from "../types.ts";
+import { GeminiProvider } from "./gemini.ts";
 import { AnthropicProvider } from "./anthropic.ts";
 import { CATALOG, catalogModel, OPENAI_COMPATIBLE, OPENAI_COMPATIBLE_KEY_ENV } from "./catalog.ts";
 import { ChatCompletionsProvider } from "./chat-completions.ts";
@@ -28,9 +29,16 @@ export const DEFAULT_MODELS: Record<BuiltinProvider, string> = {
   "chatgpt-sub": "gpt-6.2-sol",
 };
 
+/** Catalog providers whose first listed model is not a sensible coding default. */
+const CATALOG_DEFAULTS: Record<string, string> = {
+  gemini: "gemini-3.1-pro-preview",
+  openrouter: "~anthropic/claude-sonnet-latest",
+  "vercel-ai-gateway": "anthropic/claude-sonnet-5.5",
+};
+
 /** The model used when --model is not given, or undefined when the provider has no default (openai-compatible). */
 export function defaultModel(name: ProviderName): string | undefined {
-  return (DEFAULT_MODELS as Record<string, string>)[name] ?? Object.keys(CATALOG[name]?.models ?? {})[0];
+  return (DEFAULT_MODELS as Record<string, string>)[name] ?? CATALOG_DEFAULTS[name] ?? Object.keys(CATALOG[name]?.models ?? {})[0];
 }
 
 export interface ProviderOptions {
@@ -68,10 +76,15 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
   const key = providerKey(entry.keyEnv);
   if (!key) throw missingKey(entry.keyEnv, name);
   const m = catalogModel(name, model);
+  const maxTokens = m?.maxTokens ? Math.min(opts.maxTokens, m.maxTokens) : opts.maxTokens;
+  if (m?.wire === "anthropic") {
+    return new AnthropicProvider(model, key, maxTokens, { onRetry: opts.onRetry }, opts.baseUrl ?? entry.anthropicBaseUrl ?? entry.baseUrl, "5m", name);
+  }
+  if (m?.wire === "gemini") return new GeminiProvider(model, { apiKey: key, maxTokens, baseUrl: opts.baseUrl ?? entry.baseUrl, onRetry: opts.onRetry });
   return new ChatCompletionsProvider(name, model, {
     baseUrl: opts.baseUrl ?? entry.baseUrl,
     apiKey: key,
-    maxTokens: m?.maxTokens ? Math.min(opts.maxTokens, m.maxTokens) : opts.maxTokens,
+    maxTokens,
     compat: m?.compat,
     onRetry: opts.onRetry,
   });
