@@ -7,7 +7,7 @@ import { ChatCompletionsProvider } from "../src/providers/chat-completions.ts";
 import { GeminiProvider } from "../src/providers/gemini.ts";
 import { createProvider, defaultModel } from "../src/providers/index.ts";
 import { anthropicServer, chatServer } from "./mock-apis.ts";
-import { readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: (() => void)[] = [];
 afterAll(() => stops.forEach((s) => s()));
@@ -117,7 +117,7 @@ test("gemini: a full run with a tool call, the thought signature echoed back, an
   const r = await runCli(["--provider", "gemini", "--base-url", api.url, "--json", "-w", ws, "say hi"], { GEMINI_API_KEY: "test-key" }, ws);
   expect(api.rec.errors).toEqual([]);
   expect(r.code).toBe(0);
-  const outcome = JSON.parse(r.stdout.trim());
+  const outcome = outcomeOf(r);
   expect(outcome).toMatchObject({ reason: "completed", result: "Done.", log_intact: true });
   expect(outcome.cost_usd).toBeGreaterThan(0);
   expect(api.rec.paths[0]).toBe("/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse");
@@ -137,7 +137,7 @@ test("an Anthropic-format model on OpenRouter runs through the Messages API with
     { OPENROUTER_API_KEY: "test-key" }, ws);
   expect(api.rec.errors).toEqual([]);
   expect(r.code).toBe(0);
-  const outcome = JSON.parse(r.stdout.trim());
+  const outcome = outcomeOf(r);
   expect(outcome).toMatchObject({ reason: "completed", result: "Finished." });
   expect(outcome.cost_usd).toBeGreaterThan(0);
   expect(readLog(outcome.log)[0]!.provider).toBe("openrouter");
@@ -149,6 +149,6 @@ test("a Chat Completions model on OpenRouter still goes to /chat/completions", a
   stops.push(api.stop);
   const r = await runCli(["--provider", "openrouter", "--base-url", api.url, "--json", "-w", ws, "go"], { OPENROUTER_API_KEY: "test-key" }, ws);
   expect(api.rec.errors).toEqual([]);
-  expect(JSON.parse(r.stdout.trim()).result).toBe("Chat ok.");
+  expect(outcomeOf(r).result).toBe("Chat ok.");
   expect(api.rec.bodies[0]!.model).toBe("~anthropic/claude-sonnet-latest");
 }, 60_000);

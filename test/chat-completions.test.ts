@@ -4,7 +4,7 @@ import { CATALOG, catalogRates } from "../src/providers/catalog.ts";
 import { applyChunk, ChatCompletionsProvider, finishResponse, toChatMessages } from "../src/providers/chat-completions.ts";
 import { createProvider, defaultModel, PROVIDERS } from "../src/providers/index.ts";
 import { chatServer } from "./mock-apis.ts";
-import { readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
@@ -97,7 +97,7 @@ test("a full run on a catalog provider: tool call, reasoning replayed, cost from
   // Assert
   expect(api.rec.errors).toEqual([]);
   expect(r.code).toBe(0);
-  const outcome = JSON.parse(r.stdout.trim());
+  const outcome = outcomeOf(r);
   expect(outcome).toMatchObject({ reason: "completed", result: "Listed.", log_intact: true });
   expect(outcome.cost_usd).toBeGreaterThan(0);
   const second = api.rec.bodies[1]!.messages as Array<Record<string, unknown>>;

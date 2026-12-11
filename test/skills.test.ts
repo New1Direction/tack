@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { installSkills, MAX_DESCRIPTION_CHARS, parseFrontMatter, personalSkillsDir, skillsSection, workspaceSkillsDir } from "../src/skills.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
 import { anthropicServer } from "./mock-apis.ts";
-import { readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
@@ -101,7 +101,7 @@ test.skipIf(!hasLoopback)("a run lists skills, the model reads one, and can't ch
   if (hasSandbox) expect(results[2]).not.toContain("WROTE");
   expect(readFileSync(`${skillsDir}/greet/SKILL.md`, "utf8")).toContain("say hello twice");
   expect(readFileSync(`${skillsDir}/greet/SKILL.md`, "utf8")).not.toContain("changed");
-  const start = readLog(JSON.parse(r.stdout.trim()).log)[0]!;
+  const start = readLog(outcomeOf(r).log)[0]!;
   expect(start.skills).toEqual([expect.objectContaining({ name: "greet", source: "workspace", files: 1 })]);
   expect(start.skills[0].sha256).toMatch(/^[0-9a-f]{64}$/);
 }, 60_000);
