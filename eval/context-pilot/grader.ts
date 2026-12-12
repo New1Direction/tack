@@ -1,10 +1,22 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { canonical } from "../../src/paths.ts";
 import { detectSandboxKind, probeSandbox, scratchDir, wrapCommand, type SandboxSpec } from "../../src/sandbox.ts";
 import { runProcess } from "../../src/proc.ts";
 import type { PilotTask } from "./types.ts";
+
+// The macOS /usr/bin/python3 launcher looks up the active developer tools.
+// Locate the framework before sandboxing and share only that runtime with the grader.
+function graderPython() {
+  if (process.platform !== "darwin") return { executable: "/usr/bin/python3", allowRead: [] };
+  const developer = execFileSync("/usr/bin/xcode-select", ["-p"], {
+    cwd: "/", encoding: "utf8", env: { PATH: "/usr/bin:/bin" },
+  }).trim();
+  const framework = realpathSync(join(developer, "Library/Frameworks/Python3.framework"));
+  return { executable: join(framework, "Versions/Current/bin/python3"), allowRead: [framework] };
+}
 
 // Use Tack's protected run directory for the candidate and tests. Only disposable
 // scratch and requests directories within it are writable. Never grade in the original repo.
@@ -48,11 +60,12 @@ export async function grade(dir: string, task: PilotTask, suite: "tests" | "test
       }
     }
     const tmp = scratchDir(spec);
-    const argv = wrapCommand(spec, ["python3", "-I", "-B", "-S", "-m", "unittest", "discover", "-s", suite, "-t", "."]);
+    const { executable, allowRead } = graderPython();
+    const argv = wrapCommand({ ...spec, allowRead }, [executable, "-I", "-B", "-S", "-m", "unittest", "discover", "-s", suite, "-t", "."]);
     let group: number | undefined;
     try {
       const r = await runProcess(argv, {
-        cwd, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: tmp, HOME: tmp },
+        cwd, env: { PATH: "/usr/bin:/bin", TMPDIR: tmp, HOME: tmp },
         timeoutMs: 60_000, maxCaptureBytes: 1 << 20, onSpawn: pid => { group = pid; },
       });
       if (r.spawnError) throw new Error(r.spawnError);
