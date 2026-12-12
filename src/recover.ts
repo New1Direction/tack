@@ -34,6 +34,9 @@ export interface Recovered {
   meta: JournalRecord;
   /** The turn whose checkpoint the transcript was restored to (0: before the first model call). */
   turn: number;
+  /** A chat checkpoint is after the answer. Show it and wait for a message. */
+  waiting: boolean;
+  replaySummary: boolean;
   checkpointText: string;
   decisions: Map<string, Decision>;
   /** The run's extensions, reloaded from its run folder and checked against their recorded digests. */
@@ -41,6 +44,8 @@ export interface Recovered {
   restore: {
     total: Usage;
     cost: number;
+    apiCost: number;
+    unknownPrice: boolean;
     missingCacheReads: number;
     nudgedAt: number[];
     blockTurn: [number, number][];
@@ -90,9 +95,9 @@ function etimeMs(e: string): number {
 const opTurn = (op: string) => Number(/^t(\d+)\./.exec(op)?.[1] ?? -1);
 
 /** Rebuilds totals and bookkeeping from the log, for turns before `turn` (that turn is replayed and adds its own). */
-function fromLog(log: ExecutionLog, turn: number, model: string, rates: Rates | undefined, extendedTtl: boolean) {
+function fromLog(log: ExecutionLog, turn: number, model: string, rates: Rates | undefined, extendedTtl: boolean, through = log.lastSeq) {
   const total = emptyUsage();
-  let cost = 0, missingCacheReads = 0;
+  let cost = 0, apiCost = 0, missingCacheReads = 0, unknownPrice = false;
   const nudgedAt: number[] = [], blockTurn: [number, number][] = [], reportedRepairs: string[] = [], reportedWaiting: string[] = [];
   for (let seq = 1; seq <= log.lastSeq; seq++) {
     const e = log.entry(seq)!;
@@ -100,9 +105,13 @@ function fromLog(log: ExecutionLog, turn: number, model: string, rates: Rates | 
     const add = (u: Usage) => {
       total.inputTokens += u.inputTokens; total.cacheReadTokens += u.cacheReadTokens;
       total.cacheWriteTokens += u.cacheWriteTokens; total.outputTokens += u.outputTokens;
-      cost += estimateCostUsd(model, u, rates, extendedTtl) ?? 0;
+      const amount = e.cost_usd === undefined ? estimateCostUsd(model, u, rates, extendedTtl) : e.cost_usd;
+      if (typeof amount === "number") {
+        cost += amount;
+        if (!e.subscription) apiCost += amount;
+      } else unknownPrice = true;
     };
-    if ((e.event === "model_turn" || e.event === "compaction_call") && t < turn) {
+    if ((e.event === "model_turn" || e.event === "compaction_call") && t < turn && seq <= through) {
       add(e.usage as Usage);
       if (e.event === "model_turn" && (e.reported_cache as { cached_tokens?: unknown } | undefined)?.cached_tokens === null) missingCacheReads++;
     }
@@ -111,7 +120,7 @@ function fromLog(log: ExecutionLog, turn: number, model: string, rates: Rates | 
     if (e.event === "transcript_repair") reportedRepairs.push(...(e.repairs as string[]));
     if (e.event === "cut_waiting") reportedWaiting.push(...(e.blocks as string[]));
   }
-  return { total, cost, missingCacheReads, nudgedAt, blockTurn, reportedRepairs, reportedWaiting };
+  return { total, cost, apiCost, unknownPrice, missingCacheReads, nudgedAt, blockTurn, reportedRepairs, reportedWaiting };
 }
 
 /** Active time so far: each segment runs from its start record to its last record; the gaps are downtime. */
@@ -234,7 +243,8 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   catch (e) { throw new Halt(`run ${runId} can't be recovered: ${(e as Error).message}.`); }
 
   // Anchors: every checkpoint named the log entry it followed; the log must still hold it unchanged.
-  const requested = journal.records.filter((r) => r.state === "requested" && /^t\d+\.m$/.test(r.op));
+  const requested = journal.records.filter((r) => (r.state === "requested" && /^t\d+\.m$/.test(r.op))
+    || (r.state === "waiting" && /^t\d+\.chat$/.test(r.op)));
   for (const r of requested) {
     const e = log.entry(r.log_seq as number);
     if ((r.log_seq as number) > 0 && (!e || e.hash !== r.log_hash)) {
@@ -255,7 +265,15 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   }
 
   const rates = meta.price as Rates | undefined;
-  const fromLogState = fromLog(log, turn, meta.model as string, rates ?? undefined, !!meta.extended_ttl);
+  const waiting = last?.state === "waiting";
+  const beforeTurn = waiting ? turn + 1 : turn;
+  const fromLogState = fromLog(log, beforeTurn, meta.model as string, rates ?? undefined, !!meta.extended_ttl,
+    waiting ? last.log_seq as number : undefined);
+  const selection = requested.findLast(r => r.state === "waiting");
+  const active = selection ? { ...meta, model: selection.model, provider: selection.provider,
+    values: { ...meta.values as Values, provider: selection.provider, model: selection.model,
+      price: selection.price, "cache-ttl": selection.cacheTtl, effort: selection.effort } } : meta;
+  const replaySummary = (journal.find(`t${turn}.x`, "answered")?.n ?? -1) > (last?.n ?? -1);
   const { activeMs, downtimeMs } = activeTime(journal.records);
   const modelOps = new Set(journal.records.filter((r) => /^t\d+\.[mx]$/.test(r.op) && r.state === "requested").map((r) => r.op));
   let unaccountedCalls = 0;
@@ -267,7 +285,7 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   // Reasoning to replay: every answered turn before this one, since the last time it was dropped.
   const dropped = journal.records.filter((r) => r.state === "reasoning_dropped").at(-1)?.turn as number | undefined;
   const outputs: [string, ProviderOutput][] = journal.records
-    .filter((r) => r.state === "answered" && /^t\d+\.m$/.test(r.op) && opTurn(r.op) < turn && opTurn(r.op) >= (dropped ?? 0) && r.output_key)
+    .filter((r) => r.state === "answered" && /^t\d+\.m$/.test(r.op) && opTurn(r.op) < beforeTurn && opTurn(r.op) >= (dropped ?? 0) && r.output_key)
     .map((r) => [r.output_key as string, (r.response as { providerOutput: ProviderOutput }).providerOutput]);
 
   // Even a finished shell may have a background writer. No decision, saved result
@@ -293,7 +311,7 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   }
 
   const recovered: Recovered = {
-    runId, runDir, log, rj, meta, turn, checkpointText, decisions: new Map(), extensions,
+    runId, runDir, log, rj, meta: active, turn, waiting, replaySummary, checkpointText, decisions: new Map(), extensions,
     restore: { ...fromLogState, activeMs, unaccountedCalls, outputs },
     report: { turn, downtime_ms: downtimeMs, log_dropped_bytes: logDropped, journal_dropped_bytes: journalDropped, orphans, orphans_killed: killed },
   };

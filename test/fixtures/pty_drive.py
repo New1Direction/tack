@@ -54,9 +54,12 @@ def main() -> None:
         if wait_for not in plain(raw):
             break
         time.sleep(0.3)
-        for k in keys:
+        # Terminals send arrow keys as one escape sequence. Drain output while
+        # typing so a live menu repaint cannot fill the PTY and stall input.
+        for k in re.findall(r"\x1b\[(?:[ABCD]|<[\d;]+[Mm])|.", keys, re.DOTALL):
             os.write(fd, k.encode())
-            time.sleep(0.05)
+            pump(0.01)
+            time.sleep(0.04)
     deadline = time.time() + EXIT_TIMEOUT
     while alive and time.time() < deadline:
         alive = pump(0.2)

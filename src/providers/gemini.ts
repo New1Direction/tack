@@ -11,6 +11,7 @@
  * API reference: https://ai.google.dev/api/generate-content
  */
 import { randomBytes } from "node:crypto";
+import { geminiThinking } from "./effort.ts";
 import type { Message, ModelResponse, Provider, StreamHandlers, ToolCall, ToolDefinition } from "../types.ts";
 import { fetchWithRetry, readSse, type RetryOptions } from "./http.ts";
 
@@ -106,8 +107,7 @@ export class GeminiProvider implements Provider {
 
   async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse> {
     const generationConfig: Json = { maxOutputTokens: this.opts.maxTokens };
-    // Gemini 3 takes a thinking level; the same low/medium/high words as --effort.
-    if (effort !== undefined) generationConfig.thinkingConfig = { thinkingLevel: effort };
+    if (effort !== undefined) generationConfig.thinkingConfig = geminiThinking(this.model, effort);
     const body = JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: toGeminiContents(messages),

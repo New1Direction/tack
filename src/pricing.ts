@@ -44,6 +44,14 @@ const TABLE: Array<[string, PriceEntry]> = [
     },
   ],
   [
+    "gpt-6.3-astra",
+    {
+      in: 8, out: 40, cacheRead: 0.4, cacheWrite: 10, cacheWriteExtended: 20,
+      longAbove: 272_000,
+      long: { in: 16, out: 60, cacheRead: 0.8, cacheWrite: 20, cacheWriteExtended: 40 },
+    },
+  ],
+  [
     "gpt-6.2-astra",
     {
       in: 8, out: 40, cacheRead: 0.4, cacheWrite: 10, cacheWriteExtended: 20,
@@ -60,6 +68,8 @@ const TABLE: Array<[string, PriceEntry]> = [
     },
   ],
 ];
+
+export const PRICED_MODELS = TABLE.map(([model]) => model);
 
 export function lookupRates(model: string, override?: Rates): PriceEntry | null {
   if (override) return override;

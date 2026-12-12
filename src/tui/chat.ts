@@ -8,14 +8,15 @@
  */
 import { homedir } from "node:os";
 import {
-  Container, Editor, Markdown, ProcessTerminal, setCapabilityOverrides, Spacer, TuiMainScreen,
-  matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type OverlayHandle, type Terminal, type TUI,
+  Container, Editor, Markdown, ProcessTerminal, setCapabilityOverrides, Spacer, ScrollView, TuiAltScreen, TuiMainScreen, VStack,
+  fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type OverlayHandle, type Terminal, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { frameClock } from "../anim/clock.ts";
 import { config, firstLaunch } from "../anim/config.ts";
 import { SceneLines, Status, terminalColor } from "../anim/display.ts";
 import { atTime, initialState, logo, reduce, type AnimEvent, type Scene } from "../anim/state.ts";
 import type { ChatView } from "../chat-view.ts";
+import type { ChatCommand, ModelChoice } from "../chat-commands.ts";
 import { sanitize } from "../sanitize.ts";
 import type { EscapeRequest } from "../tools.ts";
 import type { ToolCall, ToolResult } from "../types.ts";
@@ -93,6 +94,10 @@ class ApprovalBox implements Component {
   invalidate(): void {}
 }
 
+interface EffortRow { level: string; current: boolean }
+type Choice = ModelChoice | EffortRow;
+type MenuItem = ChatCommand | Choice;
+
 export class TuiChat implements ChatView {
   private readonly tui: TUI;
   private readonly conversation = new Container();
@@ -106,6 +111,15 @@ export class TuiChat implements ChatView {
   private stopClock?: () => void;
   private period = 0;
   private pending?: (text: string | null) => void;
+  private commandList: ChatCommand[] = [];
+  private provider?: string;
+  private picker?: { kind: "model" | "effort"; choices: Choice[]; done: (choice: Choice | null) => void };
+  private menuStart = 0;
+  private menuCount = 0;
+  private draft?: string;
+  private footerTargets: { start: number; end: number; command: string }[] = [];
+  private selected = 0;
+  private navigated = false;
   private approval?: { gate: ApprovalGate; handle: OverlayHandle; done: (approved: boolean) => void };
   private streaming?: { md: Markdown; raw: string };
   private expanded = false;
@@ -115,9 +129,11 @@ export class TuiChat implements ChatView {
   private readonly location: string;
 
   /** `terminal` is for tests; a chat uses the process's own terminal. */
-  constructor(workspace: string, private readonly model: string, private readonly effort?: string,
+  constructor(workspace: string, private model: string, private effort?: string,
     private readonly terminal: Terminal = new ProcessTerminal()) {
-    this.tui = new TuiMainScreen(terminal);
+    this.tui = process.env.TACK_MOUSE === "off" || process.env.TERM === "dumb"
+      ? new TuiMainScreen(terminal)
+      : new TuiAltScreen(terminal, false, undefined, { mouse: true, copyOnSelect: false });
     const home = homedir();
     this.location = workspace === home || workspace.startsWith(home + "/") ? "~" + workspace.slice(home.length) : workspace;
     // Links print their address; no hyperlinks or inline images from text the model wrote.
@@ -125,13 +141,20 @@ export class TuiChat implements ChatView {
     this.editor = new Editor(this.tui, { borderColor: muted, selectList: selectTheme }, { paddingX: 1 });
     this.editor.disableSubmit = true;
     this.editor.onSubmit = (text) => this.submit(text);
+    this.editor.onChange = () => { this.selected = 0; this.navigated = false; };
     const header: Component = { render: (w) => ["  " + bold(truncateToWidth("Tack  ·  " + sanitize(this.location), Math.max(1, w - 2)))], invalidate() {} };
-    this.tui.addChild(header);
-    this.tui.addChild(new Spacer(1));
-    this.tui.addChild(this.conversation);
-    this.tui.addChild({ render: (w) => this.sceneLines(w), invalidate() {} });
-    this.tui.addChild(this.editor);
-    this.tui.addChild({ render: (w) => [this.footer(w)], invalidate() {} });
+    const transcript = new Container();
+    transcript.addChild(header);
+    transcript.addChild(new Spacer(1));
+    transcript.addChild(this.conversation);
+    const band: Component = { render: w => this.sceneLines(w), handleMouse: e => this.menuMouse(e), invalidate() {} };
+    const footer: Component = { render: w => [this.footer(w)], handleMouse: e => this.footerMouse(e), invalidate() {} };
+    if (this.tui instanceof TuiAltScreen) {
+      const scroll = new ScrollView(transcript, { primary: true, follow: "end", scrollbar: "auto" });
+      this.tui.setLayoutRoot(new VStack([{ component: scroll, basis: 0, grow: 1 }, band, this.editor, footer]));
+    } else {
+      for (const child of [transcript, band, this.editor, footer]) this.tui.addChild(child);
+    }
     this.tui.addInputListener((data) => this.onInput(data));
     this.tui.setFocus(this.editor);
     this.tui.start();
@@ -144,9 +167,56 @@ export class TuiChat implements ChatView {
   read(): Promise<string | null> {
     if (this.closed) return Promise.resolve(null);
     this.status = "Ready";
+    if (this.draft !== undefined) {
+      this.editor.setText(this.draft);
+      this.draft = undefined;
+    }
     this.editor.disableSubmit = false;
     return new Promise((resolve) => {
       this.pending = resolve;
+      this.refresh();
+    });
+  }
+
+  commands(commands: ChatCommand[]): void { this.commandList = commands; }
+  setModel(choice: ModelChoice, effort?: string): void {
+    this.effort = effort;
+    this.provider = choice.provider;
+    this.model = choice.model || "(set model)";
+    this.refresh();
+  }
+
+  clear(): void {
+    this.conversation.clear();
+    if (this.tui instanceof TuiAltScreen) this.tui.resetTextSelection();
+    this.streaming = undefined;
+    this.usage = "";
+    this.expanded = false;
+    this.state = initialState("", performance.now());
+    this.tui.requestRender(true);
+  }
+
+  async chooseModel(choices: ModelChoice[]): Promise<ModelChoice | null> {
+    const picked = await this.pick("model", choices);
+    return picked && "model" in picked ? picked : null;
+  }
+
+  async chooseEffort(levels: string[], current: string): Promise<string | null> {
+    const picked = await this.pick("effort", levels.map(level => ({ level, current: level === current })));
+    return picked && "level" in picked ? picked.level : null;
+  }
+
+  private pick(kind: "model" | "effort", choices: Choice[]): Promise<Choice | null> {
+    if (this.closed) return Promise.resolve(null);
+    this.selected = this.editor.getText() ? 0 : Math.max(0, choices.findIndex(c =>
+      "level" in c ? c.current : c.model === this.model && c.provider === this.provider));
+    return new Promise((resolve) => {
+      this.picker = { kind, choices, done: (choice) => {
+        this.picker = undefined;
+        this.editor.setText("");
+        this.refresh();
+        resolve(choice);
+      } };
       this.refresh();
     });
   }
@@ -232,6 +302,7 @@ export class TuiChat implements ChatView {
   close = (): void => {
     if (this.closed) return;
     this.closed = true;
+    this.picker?.done(null);
     this.approval?.done(false);
     this.ticking(0);
     this.raw.detach(process.stdin);
@@ -262,15 +333,16 @@ export class TuiChat implements ChatView {
   private submit(text: string): void {
     const message = text.trim();
     if (!this.pending || !message) return;
+    if (this.tui instanceof TuiAltScreen) this.tui.scrollToBottom();
     this.editor.setText("");
     if (message === "/exit") { this.endInput(); return; }
     this.editor.addToHistory(message);
     this.editor.disableSubmit = true;
     this.intro = false;
-    this.state = initialState(message, performance.now());
+    this.state = initialState(/^\/(?!\/)/.test(message) ? "" : message, performance.now());
     this.indicator = new Status(color);
     this.conversation.addChild(new Line("❯ ", sanitize(message), accentBold));
-    this.status = "Working…";
+    this.status = message === "/model" ? "Loading models…" : "Working…";
     const resolve = this.pending;
     this.pending = undefined;
     resolve(message);
@@ -284,6 +356,10 @@ export class TuiChat implements ChatView {
       else this.refresh();
       return { consume: true };
     }
+    if (matchesKey(data, "ctrl+c") && this.tui instanceof TuiAltScreen && this.tui.hasActiveSelection()) {
+      void this.tui.copyActiveSelectionToClipboard();
+      return { consume: true };
+    }
     if (matchesKey(data, "ctrl+c")) { this.endInput(); return { consume: true }; }
     if (matchesKey(data, "ctrl+d") && !this.editor.getText()) { this.endInput(); return { consume: true }; }
     if (matchesKey(data, "ctrl+o")) {
@@ -291,12 +367,102 @@ export class TuiChat implements ChatView {
       this.tui.requestRender(true);
       return { consume: true };
     }
+    const menu = this.menu();
+    if (!menu) return undefined;
+    const item = menu[this.selected];
+    if (matchesKey(data, "escape")) {
+      if (this.picker) this.picker.done(null);
+      else this.editor.setText("");
+    } else if (matchesKey(data, "up") || matchesKey(data, "down")) {
+      if (menu.length) this.selected = (this.selected + (matchesKey(data, "up") ? -1 : 1) + menu.length) % menu.length;
+      this.navigated = true;
+    } else if (matchesKey(data, "tab") && item) {
+      this.editor.setText("name" in item ? "/" + item.name + " " : "level" in item ? item.level : item.provider + " " + item.model);
+    } else if (matchesKey(data, "enter")) {
+      if (this.picker) {
+        if (item && !("name" in item)) this.picker.done(item);
+      } else if (item && "name" in item && (this.navigated || this.editor.getText() === "/")) {
+        this.submit("/" + item.name);
+      } else return undefined; // A typed command must match exactly. Never run a fuzzy guess.
+    } else return undefined;
+    this.refresh();
+    return { consume: true };
+  }
+
+  private footerMouse(event: TuiMouseEvent) {
+    if (this.approval || !this.pending || this.menu() || event.type !== "click" || event.button !== "left") return;
+    const target = this.footerTargets.find(t => event.x >= t.start && event.x < t.end);
+    if (!target) return;
+    // The footer is a shortcut, never a way to submit a draft.
+    this.draft = this.editor.getExpandedText();
+    this.submit(target.command);
+    return { handled: true };
+  }
+
+  private menuMouse(event: TuiMouseEvent) {
+    const menu = this.menu();
+    if (this.approval || !menu?.length) return;
+    if (event.type === "wheel") {
+      this.selected = Math.max(0, Math.min(menu.length - 1, this.selected + (event.wheelDelta ?? 0)));
+      this.navigated = true;
+      return { handled: true, render: true };
+    }
+    if (event.type !== "click" || event.button !== "left" || event.y < 1 || event.y > this.menuCount) return;
+    const item = menu[this.menuStart + event.y - 1];
+    if (!item) return;
+    if ("name" in item) this.submit("/" + item.name);
+    else this.picker?.done(item);
+    return { handled: true };
+  }
+
+  private menu(): MenuItem[] | undefined {
+    const text = this.editor.getText();
+    if (this.picker) {
+      // A model ID can belong to both a subscription and a metered API.
+      return fuzzyFilter(this.picker.choices, text,
+        c => "level" in c ? c.level : [c.provider, c.model, c.label].filter(Boolean).join(" "),
+        c => "provider" in c && c.provider !== this.provider ? 12 : 0);
+    }
+    if (this.pending && /^\/[a-z0-9-]*$/i.test(text)) {
+      return fuzzyFilter(this.commandList, text.slice(1), c => c.name);
+    }
     return undefined;
+  }
+
+  private menuLines(menu: MenuItem[], width: number): string[] {
+    const count = Math.max(1, Math.min(8, (this.terminal.rows || 24) - 8));
+    const start = Math.max(0, Math.min(this.selected - Math.floor(count / 2), menu.length - count));
+    this.menuStart = start;
+    this.menuCount = Math.min(count, menu.length);
+    const title = this.picker?.kind === "model" ? "Choose a model · type to filter"
+      : this.picker ? `Reasoning effort · ${sanitize(this.model)}` : "Commands";
+    const clip = (s: string) => truncateToWidth(s, Math.max(1, width));
+    const lines = [clip("  " + bold(title) + muted(menu.length ? `  ${this.selected + 1}/${menu.length}` : "  ·  no matches"))];
+    for (const [i, item] of menu.slice(start, start + count).entries()) {
+      const active = i + start === this.selected;
+      let label: string, detail: string;
+      if ("name" in item) {
+        label = ("/" + item.name).padEnd(11);
+        detail = item.description;
+      } else if ("level" in item) {
+        label = item.level.padEnd(10);
+        detail = [item.current ? "active" : "", item.level === "default" ? "let the provider choose" : ""].filter(Boolean).join(" · ");
+      } else {
+        label = item.provider.padEnd(16) + " " + item.model;
+        detail = [item.provider === this.provider && item.model === this.model ? "active" : "",
+          item.label !== item.model ? item.label : ""].filter(Boolean).join(" · ");
+      }
+      const clean = sanitize(label).replace(/[\n\t]/g, " ");
+      lines.push(clip((active ? accentBold("  ❯ " + clean) : "    " + clean) + muted("  " + sanitize(detail).replace(/\s+/g, " "))));
+    }
+    if (this.picker?.kind === "model") lines.push(clip(muted("  The next request sends this chat to the chosen provider. Plan access varies.")));
+    return lines;
   }
 
   private endInput = (): void => {
     this.approval?.done(false);
-    if (this.pending) {
+    if (this.picker) this.picker.done(null);
+    else if (this.pending) {
       const resolve = this.pending;
       this.pending = undefined;
       resolve(null);
@@ -311,6 +477,11 @@ export class TuiChat implements ChatView {
 
   /** The animation band above the input: the intro, the chosen scene while working, or the landed pin. */
   private sceneLines(width: number): string[] {
+    const menu = this.menu();
+    if (menu) {
+      this.ticking(0);
+      return this.menuLines(menu, width);
+    }
     const now = performance.now();
     const state = atTime(this.state, now);
     const active = !!state.prompt;
@@ -337,15 +508,30 @@ export class TuiChat implements ChatView {
   }
 
   private footer(width: number): string {
+    this.footerTargets = [];
+    if (this.menu()) return muted(truncateToWidth(this.picker
+      ? " ↑↓ select · Enter switch · Esc cancel"
+      : " ↑↓ select · Tab complete · Enter run · Esc cancel", Math.max(1, width)));
     const state = atTime(this.state, performance.now());
-    if (state.prompt) {
+    if (state.prompt && !this.pending) {
       const still = this.settings.reducedMotion || this.settings.mode === "off" || color === "plain";
       const line = this.indicator.draw(state, Math.floor((performance.now() - state.run_started_at) * 0.03), still || state.phase === "Done");
       if (visibleWidth(line) <= width) return line;
     }
-    const details = [sanitize(this.model), this.effort && sanitize(this.effort), this.usage].filter(Boolean).join("  ·  ");
-    const keys = this.pending ? "Enter send · Shift+Enter newline · ↑ history · Ctrl+O output · /exit" : "Ctrl+O output · Ctrl+C quit";
-    return " " + muted(truncateToWidth(`${this.status}  ·  ${details}  ·  ${keys}`, Math.max(1, width - 1)));
+    const active = sanitize([this.provider, this.model].filter(Boolean).join(" / ")).replace(/[\n\t]/g, " ");
+    if (!this.pending) return muted(truncateToWidth(` ${this.status}  ·  ${active}  ·  Ctrl+C quit`, width));
+    const clickable = this.tui instanceof TuiAltScreen;
+    const control = (text: string, command: string, start: number) => {
+      const label = text + (clickable ? " ▾" : "");
+      this.footerTargets.push({ start, end: start + visibleWidth(label), command });
+      return accent(label);
+    };
+    const level = "Effort " + (this.effort ?? "default");
+    const modelWidth = Math.max(6, width - visibleWidth(level) - 11);
+    let line = " " + control(truncateToWidth(active, modelWidth), "/model", 1) + "   ";
+    line += control(level, "/effort", visibleWidth(line));
+    const keys = "  Enter send  / commands  Shift+Enter newline  ↑ history  Ctrl+O output";
+    return truncateToWidth(line + muted((this.usage ? "  ·  " + this.usage : "") + keys), width);
   }
 
   private ticking(period: number): void {
