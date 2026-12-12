@@ -1,0 +1,162 @@
+import type { ChatView } from "./chat-view.ts";
+import { PRICED_MODELS } from "./pricing.ts";
+import { CATALOG } from "./providers/catalog.ts";
+import { effortLevels } from "./providers/effort.ts";
+import type { AccountModel, AccountModels } from "./providers/account-models.ts";
+import { defaultModel, PROVIDERS } from "./providers/index.ts";
+import { parseSandboxCommand, type SandboxCommand } from "./sandbox-command.ts";
+
+export interface ChatCommand { name: string; description: string; extension?: string }
+export interface ModelChoice { provider: string; model: string; label?: string }
+
+export const COMMANDS: ChatCommand[] = [
+  { name: "model", description: "Choose a provider and model for this chat" },
+  { name: "effort", description: "Set reasoning effort for this model" },
+  { name: "help", description: "Show commands and keyboard shortcuts" },
+  { name: "clear", description: "Start a fresh chat and keep the previous run on disk" },
+  { name: "compact", description: "Summarize older context with one model call" },
+  { name: "sandbox", description: "Check the sandbox or change it with on or off" },
+  { name: "exit", description: "Finish the run and leave Tack" },
+];
+
+/** Local suggestions only. A provider or plan may offer a different set of models. */
+export function modelChoices(current: ModelChoice, live?: AccountModel[]): ModelChoice[] {
+  const choices: ModelChoice[] = [];
+  const providers = new Set([current.provider, ...PROVIDERS]);
+  for (const provider of providers) {
+    if (provider === current.provider && live) {
+      for (const { model, label } of live) choices.push({ provider, model, label });
+      continue;
+    }
+    const ids = new Set([provider === current.provider ? current.model : undefined, defaultModel(provider)]);
+    const prefix = provider === "claude-api" ? "claude-" : ["chatgpt-sub", "openai-api"].includes(provider) ? "gpt-" : null;
+    if (prefix) for (const id of PRICED_MODELS) if (id.startsWith(prefix)) ids.add(id);
+    const catalog = CATALOG[provider === "gemini-sub" ? "gemini" : provider];
+    for (const id of Object.keys(catalog?.models ?? {})) ids.add(id);
+    for (const model of ids) if (model) choices.push({ provider, model });
+  }
+  return choices;
+}
+
+function parseModel(args: string, current: ModelChoice): ModelChoice {
+  const [first, second, extra] = args.split(/\s+/);
+  const named = PROVIDERS.includes(first!);
+  if (extra || (!named && second)) throw new Error("Use /model [provider] <model> or /model for the picker.");
+  const provider = named ? first! : current.provider;
+  const model = named ? second ?? defaultModel(provider) : first;
+  if (!model || /[\x00-\x1f\x7f]/.test(model)) throw new Error(`Use /model ${provider} <model>.`);
+  return { provider, model };
+}
+
+type Input = Pick<ChatView, "read" | "activity" | "commands" | "chooseModel" | "chooseEffort" | "setModel">;
+interface Handlers {
+  current: ModelChoice;
+  account?: AccountModels;
+  effort?: string;
+  setEffort?: (value: string | undefined) => void;
+  select: (next: ModelChoice, effort?: string) => string;
+  sandbox: (command: SandboxCommand) => string;
+  compact?: () => Promise<string>;
+  extensions?: ChatCommand[];
+  extension?: (text: string) => Promise<string | null>;
+}
+
+function help(commands: ChatCommand[], active: boolean): string {
+  return [
+    "Chat commands",
+    ...commands.map(c => `  /${c.name}  ${c.description}${c.extension ? ` (${c.extension})` : ""}`),
+    ...(active ? [] : ["Installed extension commands appear after the first message."]),
+    "Use /model [provider] <model> to switch directly. The next request shares this chat with that provider.",
+    "Click the model or effort in the footer. /reasoning is an alias for /effort. Use /effort default to reset.",
+    "↑↓ select or recall history · Tab complete · Esc cancel · Enter send · Shift+Enter newline",
+    "Ctrl+O toggle tool output · Ctrl+C quit · // send a literal leading slash",
+  ].join("\n");
+}
+
+export const CLEAR = Symbol("clear");
+
+/** Only a regular message (or an escaped slash) may reach the provider. */
+export async function readChatMessage(chat: Input, handlers: Handlers): Promise<string | null | typeof CLEAR> {
+  const commands = COMMANDS.concat(handlers.extensions ?? []);
+  chat.commands?.(commands);
+  let current = handlers.current;
+  let effort = handlers.effort;
+  chat.setModel?.(current, effort);
+  const levels = (choice: ModelChoice) => handlers.account?.levels(choice.provider, choice.model) ?? effortLevels(choice.provider, choice.model);
+  const discover = async (provider: string, refresh: boolean) => {
+    try { return await handlers.account?.list(provider, refresh); }
+    catch { chat.activity("Couldn’t load account models. Showing local suggestions. Availability may vary."); }
+  };
+  for (;;) {
+    const text = (await chat.read())?.trim();
+    if (text === undefined) return null;
+    if (!text) continue;
+    if (!text.startsWith("/")) return text;
+    if (text.startsWith("//")) return text.slice(1);
+    const [, raw, rest] = /^\/(\S*)([\s\S]*)$/.exec(text)!;
+    const name = raw!.toLowerCase(), args = rest!.trim();
+    try {
+      if (args && ["help", "clear", "compact", "exit"].includes(name)) {
+        chat.activity(`Use /${name} without arguments.`);
+      } else if (name === "exit") return null;
+      else if (name === "clear") return CLEAR;
+      else if (name === "help" || !name) chat.activity(help(commands, !!handlers.extension));
+      else if (name === "sandbox") {
+        const command = parseSandboxCommand(text);
+        chat.activity(command ? handlers.sandbox(command) : "Use /sandbox, /sandbox on or /sandbox off.");
+      } else if (name === "compact") {
+        chat.activity(handlers.compact ? await handlers.compact() : "Nothing to compact yet. Start a conversation first.");
+      } else if (name === "effort" || name === "reasoning") {
+        await discover(current.provider, false);
+        const options = ["default", ...levels(current)];
+        if (options.length === 1 && !args && !effort) {
+          chat.activity(`${current.model} uses provider defaults. No adjustable effort is listed.`);
+          continue;
+        }
+        const selected = args ? args.toLowerCase() : await chat.chooseEffort?.(options, effort ?? "default");
+        if (selected === null) continue;
+        if (!selected || !options.includes(selected)) {
+          chat.activity(`Effort for ${current.model} must be ${options.join(", ")}.`);
+          continue;
+        }
+        const value = selected === "default" ? undefined : selected;
+        handlers.setEffort?.(value);
+        effort = value;
+        chat.setModel?.(current, effort);
+        chat.activity(`Reasoning effort set to ${selected}.`);
+      } else if (name === "model") {
+        const direct = args ? parseModel(args, current) : undefined;
+        const live = await discover(direct?.provider ?? current.provider, !direct);
+        if (live && !live.length) {
+          chat.activity("This account listed no compatible models. Check the account or choose another provider.");
+          if (direct) continue;
+        }
+        const next = direct ?? await chat.chooseModel?.(modelChoices(current, live));
+        if (next === undefined) chat.activity(`Current model is ${current.provider} ${current.model}. Use /model [provider] <model>.`);
+        else if (next && (next.provider !== current.provider || next.model !== current.model)) {
+          let chosen = { provider: next.provider, model: next.model };
+          const available = !direct && chosen.provider !== current.provider ? await discover(chosen.provider, true) : live;
+          if (chosen.provider === "chatgpt-sub" && available && !available.some(m => m.model === next.model)) {
+            chat.activity(`${next.model} isn't listed for this account.`);
+            if (!available.length || !chat.chooseModel) continue;
+            const pick = await chat.chooseModel(available.map(({ model, label }) => ({ provider: chosen.provider, model, label })));
+            if (!pick) continue;
+            chosen = { provider: pick.provider, model: pick.model };
+            if (chosen.provider === current.provider && chosen.model === current.model) continue;
+          }
+          const reset = effort !== undefined && !levels(chosen).includes(effort);
+          const notice = handlers.select(chosen, reset ? undefined : effort);
+          current = chosen;
+          if (reset) effort = undefined;
+          chat.setModel?.(current, effort);
+          chat.activity(`Switched to ${chosen.provider} · ${chosen.model}.${notice}${reset ? " Effort reset to default." : ""}`);
+        }
+      } else {
+        const shown = await handlers.extension?.(text);
+        chat.activity(shown ?? `Unknown command /${raw}. Type /help for commands or // to send a leading slash.`);
+      }
+    } catch (e) {
+      chat.activity(e instanceof Error ? e.message : String(e));
+    }
+  }
+}

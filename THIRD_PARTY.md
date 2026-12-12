@@ -2,6 +2,8 @@
 
 ## pi (`@earendil-works/pi-ai`)
 
+`src/providers/efforts.json` contains provider-native reasoning levels and toggles derived from pi-ai 1.9.0. After updating the catalog, run `bun scripts/sync-efforts.ts <path to @earendil-works/pi-ai/dist>` to refresh them for the models in Tack.
+
 `src/providers/catalog.json` (provider addresses, key variable names, model IDs, context windows, prices and request quirks) is generated from pi's provider catalog by `scripts/sync-pi-catalog.ts`. The quirks it records are applied in `src/providers/chat-completions.ts`. `src/providers/gemini.ts` follows pi's `google-generative-ai` adapter for the Gemini request shape and for echoing thought signatures back.
 
 Source: https://github.com/earendil-works/pi

@@ -90,7 +90,9 @@ So there are exactly four new things, all in `~/.config/tack/recovery/<run-id>/`
    happened.
 2. **`checkpoint-<turn>.md`.** A copy of the transcript exactly as it was sent in the latest model request,
    written atomically (temp file, F_FULLFSYNC, rename, directory fsync). The previous one is deleted only after
-   the new one's record is on disk, so there are at most two, about one transcript's size each.
+   the new one's record is on disk. After a model switch, effort change or manual summary, a chat writes
+   `checkpoint-<turn>-<record>.md` with the current transcript. The journal records the selection and
+   the corresponding log hash. Recovery restores this checkpoint and waits for the next message.
 3. **`lock`.** A kernel `flock` (through `bun:ffi`; macOS has no `flock` command) held for as long as a process
    owns the run, and released by the kernel when that process dies, so there's no stale-lock guessing. The file
    holds pid, host and start time only for the "owned by" message. `flock` is reliable on local disks only: on
@@ -111,6 +113,7 @@ call saw. Anything after a checkpoint that wasn't sent yet can be regenerated fr
 - `t7.m` is turn 7's model call;
 - `t7.c0`, `t7.c1` are its tool calls, in order;
 - `t7.x` is turn 7's compaction summary;
+- `t7.chat` records changes while waiting for the next chat message after turn 7;
 - `end` is finishing.
 
 A retry after a crash reuses the ID. An intended repeat (the model running the same command again) is a new

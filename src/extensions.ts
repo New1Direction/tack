@@ -51,7 +51,7 @@ export interface ExtensionsResult {
 
 /** Names the model or the person already use; an extension can't take them. */
 const RESERVED_TOOLS = new Set(["read", "edit", "search", "bash", "bash_outside_sandbox", "cut"]);
-const RESERVED_COMMANDS = new Set(["sandbox", "exit", "quit", "help"]);
+const RESERVED_COMMANDS = new Set(["sandbox", "exit", "quit", "help", "model", "clear", "compact", "effort", "reasoning"]);
 const NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 const TOOL_RE = /^[a-z][a-z0-9_]{0,47}$/;
 const MAX_FILES = 500;

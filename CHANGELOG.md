@@ -4,6 +4,8 @@
 
 ### Added
 
+- Click to position the cursor in a draft or change the model and reasoning effort below the input box. Use `/effort` or `/reasoning` from the keyboard. Model selection checks the active account where supported, with GPT-6.3 Astra included in offline suggestions and cost estimates.
+- Chat has a searchable `/` menu. Use `/model` to switch models while keeping context, `/help` for commands and shortcuts, `/compact` for an on-demand summary and `/clear` to start a fresh run. Unknown commands stay local.
 - **Gemini plan** (`--provider gemini-sub`) runs the official Gemini CLI with your existing sign-in. Tack never reads or copies your Google credentials. The CLI runs in a private, empty directory with its own tools, hooks, extensions, skills and tool discovery disabled. A token-protected local MCP server routes tool calls through Tack's sandbox and execution log.
   The CLI waits for tool results and resumes its session for follow-up messages. After a cut, summary, branch or recovery, Tack starts a fresh CLI session with the conversation as text. The CLI reports token counts once per answer and provides no cost estimate.
 - Unattended runs and the GitHub Action can require a successful `--check` before accepting a final answer. Pin criteria with `--check-file`. JSON includes a separate completion status.

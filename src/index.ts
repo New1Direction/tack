@@ -15,14 +15,17 @@ import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } 
 import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
+import { CLEAR, readChatMessage, type ModelChoice } from "./chat-commands.ts";
 import { openChatView, type ChatView } from "./chat-view.ts";
 import { parseArgs } from "node:util";
 import { canonical, configDir, legacyConfigDir, within, privateDirs } from "./paths.ts";
 import { ExecutionLog, receiptStore } from "./log.ts";
 import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
-import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
+import { loginChatGPT, logoutChatGPT, readCreds } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, defaultModel, PROVIDERS } from "./providers/index.ts";
 import { CATALOG, catalogRates } from "./providers/catalog.ts";
+import { AccountModels } from "./providers/account-models.ts";
+import { effortLevels } from "./providers/effort.ts";
 import { runNote } from "./run-note.ts";
 import { installSkills, skillsSection } from "./skills.ts";
 import { ExtensionHost, extensionsDir, installExtensions } from "./extensions.ts";
@@ -33,7 +36,7 @@ import { NetProxy, parseHostRule, type HostRule } from "./net-proxy.ts";
 import { formatRuns, listRuns, openSession, parentRecord, verifyChain, type Session } from "./session.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, TACK_CLI, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
-import { parseSandboxCommand, sandboxNote, type SandboxCommand } from "./sandbox-command.ts";
+import { sandboxNote } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type Message, type ModelResponse, type ToolCall, type ToolDefinition, type ToolResult, type Usage } from "./types.ts";
 import { RunJournal, toolClass } from "./durable.ts";
@@ -62,6 +65,7 @@ ${interactive
 const USAGE = `Tack
 
   tack [options]                 Open a terminal chat
+                                 Type / for commands or /model to switch models
   tack --version                 Print the version
   tack [options] "<task>"
   tack --demo [tack|fire|status]  Preview animations (q or Esc exits)
@@ -87,7 +91,7 @@ Options
                          Also any provider from tack providers, or openai-compatible with --base-url
   --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}; catalog providers: their first model
   --base-url <url>       The provider's API address. Required for openai-compatible
-  --effort <level>       Tack recommends max for demanding tasks. Use xhigh if max is unavailable.
+  --effort <level>       Model-specific reasoning level. In chat, /effort lists the choices.
                          Supported levels depend on the model. Omit for the provider default.
   -w, --workspace <dir>  Default: current directory
   --task-file <path>     Read the task from a file instead of the arguments
@@ -309,15 +313,23 @@ async function main(): Promise<number> {
     : openSession(canonical(resolve((values.workspace as string | undefined) ?? ".")), parentRef, values.at as string | undefined);
   if (session) err(`[tack] continuing run ${session.parent.runId}${session.at === null ? "" : ` up to the turn of r${session.at}`}`);
 
+  if (values.effort === "default") values.effort = undefined;
+  if (values.effort) {
+    const provider = values.provider ?? "claude-api";
+    const model = values.model ?? defaultModel(provider) ?? "";
+    const levels = effortLevels(provider, model);
+    if (!levels.includes(values.effort) && (levels.length || CATALOG[provider]?.models[model] || provider === "gemini-sub")) {
+      throw new Error(`--effort for ${model} must be ${["default", ...levels].join(", ")}`);
+    }
+  }
+
   if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
     if (values.check !== undefined || values["check-file"]) throw new Error("--check needs an unattended task");
     const name = (values.provider ?? "claude-api") as ProviderName;
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
     const chat = await openChatView(resolve(values.workspace ?? "."), values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
     try {
-      const task = await readChatMessage(chat, () =>
-        "Start a task first; the sandbox applies once a run starts. To start without it, run tack with --sandbox none --network.");
-      return task === null ? 0 : await run(values, task, chat, undefined, session);
+      return await run(values, undefined, chat, undefined, session);
     } finally {
       chat.close();
     }
@@ -339,30 +351,6 @@ type Values = Record<string, string | string[] | boolean | undefined>;
 type Chat = Omit<ChatView, "approve" | "replyDelta" | "replyReset"> & Partial<Pick<ChatView, "approve" | "replyDelta" | "replyReset">>;
 
 /**
- * Reads the next chat message, handling /sandbox and extension commands without sending them to the model.
- * `onSlash` returns the text to show for a command it handled, or null to send the message on.
- */
-async function readChatMessage(chat: Chat, onSandbox: (command: SandboxCommand) => string,
-  onSlash?: (text: string) => Promise<string | null>): Promise<string | null> {
-  for (;;) {
-    const text = await chat.read();
-    if (text === null) return null;
-    const command = parseSandboxCommand(text);
-    try {
-      if (command !== null) {
-        chat.activity(onSandbox(command));
-        continue;
-      }
-      const shown = onSlash ? await onSlash(text) : null;
-      if (shown === null) return text;
-      chat.activity(shown);
-    } catch (e) {
-      chat.activity(e instanceof Error ? e.message : String(e));
-    }
-  }
-}
-
-/**
  * Runs `/name args` when an extension provides that command. The person typed it, so only they can
  * start one; its output is shown to them and logged, and is not sent to the model.
  */
@@ -373,18 +361,84 @@ export async function extensionCommand(text: string, host: ExtensionHost | undef
   log.append({ event: "extension_command", name: m[1], args: (m[2] ?? "").trim(), is_error: r.isError, ...r.meta, turn, output: r.text });
   return r.text;
 }
-/**
- * Runs one task. With a session, `task` is the new message: the run keeps the parent's pinned task,
- * starts from a copy of its transcript and records the parent in run_start.
- */
-export async function run(values: Values, task: string, chat?: Chat,
-  prepare?: (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>, session?: Session,
-  recovered?: Recovered): Promise<number> {
+
+function modelConfig(values: Values) {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
   if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
   const model = (values.model as string | undefined) ?? defaultModel(providerName);
   if (!model) throw new Error(`--provider ${providerName} needs --model`);
-  const effort = values.effort as string | undefined;
+  const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : catalogRates(providerName, model);
+  const isSub = providerName === "chatgpt-sub" || providerName === "gemini-sub";
+  const ttls = cacheTtlsFor(providerName);
+  const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
+  if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
+  const knownPrice = lookupRates(model, priceOverride) !== null;
+  return { providerName, model, priceOverride, isSub, cacheTtl, knownPrice };
+}
+
+/** Validate before replacing the live client. Never forward credentials across a custom endpoint. */
+function selectModel(values: Values, next: ModelChoice, activate?: (config: ReturnType<typeof modelConfig>) => void): string {
+  const changeProvider = next.provider !== (values.provider ?? "claude-api");
+  if (changeProvider && values["base-url"]) throw new Error("Start Tack without --base-url to change providers.");
+  const update = { ...next, price: undefined, "cache-ttl": changeProvider ? undefined : values["cache-ttl"] };
+  const config = modelConfig({ ...values, ...update });
+  if (next.provider === "chatgpt-sub" && !readCreds()) throw new Error("Sign in first with tack login chatgpt.");
+  if (next.provider === "gemini-sub" && !Bun.which(process.env.TACK_GEMINI_CLI ?? "gemini")) {
+    throw new Error("Install the Gemini CLI and sign in first.");
+  }
+  if (activate) activate(config);
+  else {
+    // Before the first message there is no run yet. Check local configuration without making a request.
+    createProvider(next.provider, next.model, { runId: "preview", maxTokens: 1, onRetry: undefined,
+      baseUrl: values["base-url"] as string | undefined, cacheTtl: config.cacheTtl }).close?.();
+  }
+  Object.assign(values, update);
+  const notice = config.isSub ? " Subscription plan." : config.knownPrice ? " API billing." : " Unknown price. --max-cost cannot be enforced.";
+  return notice + (changeProvider ? " Your next request will share the conversation with this provider." : "");
+}
+
+type Prepare = (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>;
+
+/** /clear seals the run and releases its resources before the next task starts. */
+export async function run(options: Values, task: string | undefined, chat?: Chat, prepare?: Prepare, session?: Session,
+  recovered?: Recovered): Promise<number> {
+  const values = { ...options };
+  const account = chat ? new AccountModels(!!values["base-url"]) : undefined;
+  for (;;) {
+    if (task === undefined) {
+      if (!chat) throw new Error("Missing task");
+      const provider = String(values.provider ?? "claude-api");
+      const first = await readChatMessage(chat, {
+        current: { provider, model: String(values.model ?? defaultModel(provider) ?? "") },
+        account, effort: values.effort as string | undefined,
+        setEffort: value => { values.effort = value; },
+        select: (next, effort) => {
+          const notice = selectModel(values, next);
+          values.effort = effort;
+          return notice;
+        },
+        sandbox: () => "Start a task first. The sandbox applies once a run starts.",
+      });
+      if (first === null) return 0;
+      if (first !== CLEAR) task = first;
+    }
+    if (task !== undefined) {
+      const result = await runOnce(values, task, chat, prepare, session, recovered, account);
+      if (result !== CLEAR) return result;
+    }
+    task = undefined;
+    session = undefined;
+    recovered = undefined;
+    prepare = undefined;
+    chat?.clear?.();
+    chat?.activity("New chat. Previous runs are saved.");
+  }
+}
+
+async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prepare, session?: Session,
+  recovered?: Recovered, account?: AccountModels): Promise<number | typeof CLEAR> {
+  let { providerName, model, priceOverride, isSub, cacheTtl, knownPrice } = modelConfig(values);
+  let effort = values.effort as string | undefined;
   const workspace = canonical((values.workspace as string | undefined) ?? ".");
   if (!existsSync(workspace) || !statSync(workspace).isDirectory()) throw new Error(`workspace is not a directory: ${workspace}`);
 
@@ -397,10 +451,6 @@ export async function run(values: Values, task: string, chat?: Chat,
   const bashTimeoutMs = Math.floor(num(values["bash-timeout"] as string, "bash-timeout", 120_000));
   const maxTokens = Math.floor(num(values["max-tokens"] as string, "max-tokens", 32_000));
   const maxResultChars = Math.floor(num(values["max-result-chars"] as string, "max-result-chars", 20_000));
-  const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : catalogRates(providerName, model);
-  const isSub = providerName === "chatgpt-sub" || providerName === "gemini-sub";
-  const subscriptionName = providerName === "gemini-sub" ? "Gemini plan" : "ChatGPT plan";
-
   const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
   const plan = recovered ? recovered.meta.acceptance as Acceptance | undefined
     : acceptance(workspace, values.check as string | undefined, values["check-file"] as string[] | undefined);
@@ -469,9 +519,6 @@ export async function run(values: Values, task: string, chat?: Chat,
   const timing = (values["cut-timing"] as string | undefined) ?? "auto";
   if (!CUT_TIMINGS.includes(timing as CutTiming)) throw new Error(`--cut-timing must be ${CUT_TIMINGS.join(", ")}`);
   const fixedTurnsLeft = values["cut-turns-left"] === undefined ? undefined : Math.floor(num(values["cut-turns-left"] as string, "cut-turns-left", 1));
-  const ttls = cacheTtlsFor(providerName);
-  const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
-  if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
   // Extensions always run in an OS sandbox; without one available they are not loaded.
   if (recovered?.extensions.length && !spec.kind) throw new Error("this run used extensions, which need the OS sandbox, and it is unavailable here");
   const installed = recovered ? { extensions: recovered.extensions, skipped: [] }
@@ -499,10 +546,10 @@ export async function run(values: Values, task: string, chat?: Chat,
   const mcp = Object.keys(mcpServers).length ? new McpBroker(mcpServers, spec, log, approveEscape) : undefined;
   mcp?.start();
   let progress: CommandProgress | undefined;
-  const provider = createProvider(providerName, model, {
+  const connect = (name: string, id: string, ttl: CacheTtl) => createProvider(name, id, {
     maxTokens,
     baseUrl: values["base-url"] as string | undefined,
-    cacheTtl,
+    cacheTtl: ttl,
     runId,
     onRetry: (info) => {
       log.append({ event: "api_retry", ...info });
@@ -513,6 +560,7 @@ export async function run(values: Values, task: string, chat?: Chat,
       }
     },
   });
+  let provider = connect(providerName, model, cacheTtl);
   const project = values["no-project-instructions"] ? { text: "", files: [], skipped: [] } : loadProjectInstructions(workspace, spec);
   for (const s of project.skipped) warnings.push(`${s.path} not read: ${s.reason}`);
   for (const s of skills.skipped) warnings.push(`skill ${s.path} not loaded: ${s.reason}`);
@@ -534,7 +582,6 @@ export async function run(values: Values, task: string, chat?: Chat,
         `If the run had --allow-host, --network, --sandbox or --approve-unsandboxed, pass them to tack recover again.`);
     }
   }
-  const knownPrice = lookupRates(model, priceOverride) !== null;
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
 
   if (!recovered) log.append({
@@ -601,7 +648,11 @@ export async function run(values: Values, task: string, chat?: Chat,
   const emit = (event: AnimEvent) => chat ? chat.event(event) : progress?.event(event);
   const total: Usage = recovered ? { ...recovered.restore.total } : emptyUsage();
   let cost = recovered?.restore.cost ?? 0;
-  const atCostLimit = () => !isSub && knownPrice && cost >= maxCost;
+  let apiCost = recovered?.restore.apiCost ?? 0;
+  let unknownPrice = recovered?.restore.unknownPrice ?? false;
+  const atCostLimit = () => !isSub && knownPrice && apiCost >= maxCost;
+  const updateMeter = () => chat?.meter(fmtTok(contextTokens(total) + total.outputTokens),
+    apiCost || (knownPrice && !isSub) ? `$${apiCost.toFixed(4)}` : "");
   let missingCacheReads = recovered?.restore.missingCacheReads ?? 0;
   const unaccountedCalls = recovered?.restore.unaccountedCalls ?? 0;
   for (const [key, output] of recovered?.restore.outputs ?? []) transcript.restoreOutput(key, output);
@@ -617,6 +668,10 @@ export async function run(values: Values, task: string, chat?: Chat,
 
   const finish = (reason: string, extra: Record<string, unknown> = {}) => {
     cancelCheck();
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+    process.off("SIGHUP", hangup);
+    provider.close?.();
     progress?.close();
     mcp?.stop();
     proxy?.stop();
@@ -624,7 +679,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     const intact = log.verifyNow();
     const status = statusFor(reason);
     const evidence = check && { passed: check.passed, exit_code: check.exit_code, duration_ms: check.duration_ms, timed_out: check.timed_out };
-    outcome = { run_id: runId, reason, status, check: evidence, turns: extra.turn ?? lastTurn, cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
+    outcome = { run_id: runId, reason, status, check: evidence, turns: extra.turn ?? lastTurn, cost_usd: !unknownPrice && knownPrice ? Number(cost.toFixed(6)) : null,
       result: finalText, error: extra.error ?? null, log_intact: intact, transcript: transcript.path, log: log.path };
     rj.record("end", "finishing", { reason, status, check: evidence, outcome });
     crashPoint("finish.before-run-end");
@@ -634,8 +689,9 @@ export async function run(values: Values, task: string, chat?: Chat,
       ...(unaccountedCalls ? { model_calls_unaccounted: unaccountedCalls, cost_is_lower_bound: true } : {}),
       killed_process_groups: killed,
       totals: total,
+      api_cost_usd: Number(apiCost.toFixed(6)),
       cache_read_unreported_turns: missingCacheReads,
-      cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
+      cost_usd: !unknownPrice && knownPrice ? Number(cost.toFixed(6)) : null,
       elapsed_ms: Math.round(performance.now() - started),
       log_tamper_events: log.tamperCount,
       log_intact: intact,
@@ -650,7 +706,7 @@ export async function run(values: Values, task: string, chat?: Chat,
 
   let finished = false;
   let finalText: string | null = null;
-  let lastTurn = 0;
+  let lastTurn = recovered?.turn ?? 0;
   const onSignal = (sig: string) => {
     if (stopping) process.exit(130);
     stopping = true;
@@ -673,9 +729,10 @@ export async function run(values: Values, task: string, chat?: Chat,
     err(`[harness] ${sig}: stopped; the run can continue with: tack recover ${runId}`);
     process.exit(sig === "SIGHUP" ? 129 : 143);
   };
-  process.on("SIGINT", () => onSignal("SIGINT"));
-  process.on("SIGTERM", () => onSuspend("SIGTERM"));
-  process.on("SIGHUP", () => onSuspend("SIGHUP"));
+  const interrupt = () => onSignal("SIGINT"), terminate = () => onSuspend("SIGTERM"), hangup = () => onSuspend("SIGHUP");
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  process.on("SIGHUP", hangup);
 
   const stop = (reason: string, message: string): number => {
     emit({type:"Failed",msg:message});
@@ -695,10 +752,14 @@ export async function run(values: Values, task: string, chat?: Chat,
     total.cacheReadTokens += u.cacheReadTokens;
     total.cacheWriteTokens += u.cacheWriteTokens;
     total.outputTokens += u.outputTokens;
-    cost += estimateCostUsd(model, u, priceOverride, extendedTtl(cacheTtl)) ?? 0;
+    const amount = estimateCostUsd(model, u, priceOverride, extendedTtl(cacheTtl));
+    if (amount === null) unknownPrice = true;
+    cost += amount ?? 0;
+    if (!isSub) apiCost += amount ?? 0;
+    return { provider: providerName, model, cost_usd: amount, subscription: isSub };
   };
   /** Summarizes older turns when context passes --compact-at. A failed summary is logged and the run goes on. */
-  const compact = async (turn: number, contextNow: number, threshold: number) => {
+  const compact = async (turn: number, contextNow: number, threshold: number, manual = false) => {
     const op = `t${turn}.x`;
     try {
       const done = await compactTranscript(transcript.path, keepRecentTokens(threshold) * BYTES_PER_TOKEN, async (head) => {
@@ -713,20 +774,25 @@ export async function run(values: Values, task: string, chat?: Chat,
           rj.record(op, "answered", { turn, ...answer });
         }
         const { text, usage } = answer;
-        addUsage(usage);
-        logOnce(op, { event: "compaction_call", turn, usage });
+        const billing = addUsage(usage);
+        logOnce(op, { event: "compaction_call", turn, usage, ...billing, manual });
         if (answer.stopReason === "refusal") throw new Error("Provider refused to summarize the context");
+        if (answer.stopReason && answer.stopReason !== "end") throw new Error("The provider returned an incomplete summary");
         return text;
       });
       crashPoint("compaction.after-replace");
-      if (done) logOnce(op, { event: "compaction", turn, context_tokens: contextNow, removed_chars: done.removedChars, kept_chars: done.keptChars, summary: done.summary });
+      if (!done) return "Nothing to compact. The latest round stays in context.";
+      logOnce(op, { event: "compaction", turn, context_tokens: contextNow, removed_chars: done.removedChars, kept_chars: done.keptChars, summary: done.summary, manual });
+      return `Compacted older context. Kept the pinned task and ${done.keptChars.toLocaleString()} recent characters.`;
     } catch (e) {
-      logOnce(op, { event: "compaction_failed", turn, error: e instanceof Error ? e.message : String(e) });
+      const error = e instanceof Error ? e.message : String(e);
+      logOnce(op, { event: "compaction_failed", turn, error, manual });
+      return `Compaction failed. Context unchanged. ${error}`;
     }
   };
   const reportedRepairs = new Set<string>(recovered?.restore.reportedRepairs ?? []);
   // The model requests cuts; the harness applies each one before the next request once it pays for itself.
-  const costs = cacheCosts(model, cacheTtl, priceOverride);
+  let costs = cacheCosts(model, cacheTtl, priceOverride);
   const queue = cutQueuePath(log.dir);
   const reportedWaiting = new Set<string>(recovered?.restore.reportedWaiting ?? []);
   // Read once at startup: how long earlier runs in this workspace lasted.
@@ -863,8 +929,10 @@ export async function run(values: Values, task: string, chat?: Chat,
 
   /** Spend so far, as the meters show it. */
   const costLabel = (): string => {
-    const amount = `$${cost.toFixed(4)}`;
-    return isSub ? `~${amount} API-equivalent (billed to ${subscriptionName})` : amount;
+    const subscriptionName = providerName === "gemini-sub" ? "Gemini plan" : "ChatGPT plan";
+    if (!isSub) return `$${apiCost.toFixed(4)}`;
+    const amount = `~$${(cost - apiCost).toFixed(4)} API-equivalent`;
+    return apiCost ? `$${apiCost.toFixed(4)} API + ${amount} on plans` : `${amount} (billed to ${subscriptionName})`;
   };
 
   /**
@@ -873,9 +941,9 @@ export async function run(values: Values, task: string, chat?: Chat,
    */
   const recordAnswer = (turn: number, op: string, resp: ModelResponse): { calls: ToolCall[]; notes: string[] } => {
     if (resp.reportedCache?.cached_tokens === null) missingCacheReads++;
-    addUsage(resp.usage);
+    const billing = addUsage(resp.usage);
     logOnce(op, {
-      event: "model_turn",
+      event: "model_turn", ...billing,
       turn,
       stop_reason: resp.rawStopReason,
       usage: resp.usage,
@@ -902,13 +970,13 @@ export async function run(values: Values, task: string, chat?: Chat,
    * The model answered without tool calls. Unattended: print the answer and finish. In a chat: show it and wait
    * for the next message. Returns an exit code, or null when the chat continues with a new message.
    */
-  const endOfAnswer = async (turn: number, resp: ModelResponse): Promise<number | null> => {
+  const endOfAnswer = async (turn: number, resp: ModelResponse): Promise<number | null | typeof CLEAR> => {
     const refused = resp.stopReason === "refusal";
     emit(refused ? {type:"Failed", msg:"Provider refused the request"} : {type:"Done"});
     const reply = resp.text.trim() || (refused ? "Provider refused the request." : "");
     if (chat) {
       chat.reply(reply);
-      chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
+      updateMeter();
     } else {
       progress?.close();
       err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? costLabel() : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
@@ -918,14 +986,71 @@ export async function run(values: Values, task: string, chat?: Chat,
     if (chat) {
       if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
       if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached`);
-      const next = await readChatMessage(chat, (command) => {
-        if (command === "status") return `Sandbox is ${runtime.sandboxOn ? "on" : "off"}.`;
-        const on = command === "on";
-        if (!runtime.setSandbox(on)) return `Sandbox is already ${command}.`;
-        log.append({ event: "sandbox_change", mode: on ? spec.mode : "none", by: "user", turn });
-        transcript.appendNotes([sandboxNote(on)]);
-        return on ? "Sandbox on again." : "Sandbox off: commands now run with your full file and network access. Type /sandbox on to restore it.";
-      }, (text) => extensionCommand(text, extensions, log, turn));
+      const summarize = async () => {
+        const size = Math.ceil(transcript.bytes() / BYTES_PER_TOKEN);
+        const result = await compact(turn, contextTokens(resp.usage), Math.min(compactAt ?? size, size), true);
+        updateMeter();
+        if (rj.journal.find(`t${turn}.x`, "answered")) rj.waiting(turn, transcript.path, log, {
+          provider: providerName, model, price: values.price as string | undefined, cacheTtl, effort,
+        });
+        return result;
+      };
+      // A crash may have saved a summary just before replacing the transcript or checkpoint.
+      if (recovered?.turn === turn && recovered.replaySummary) chat.activity(await summarize());
+      const next = await readChatMessage(chat, {
+        current: { provider: providerName, model },
+        account, effort,
+        setEffort: value => {
+          if (value === effort) return;
+          log.append({ event: "effort_change", turn, provider: providerName, model, effort: value ?? "default", by: "user" });
+          rj.waiting(turn, transcript.path, log, {
+            provider: providerName, model, price: values.price as string | undefined, cacheTtl, effort: value,
+          });
+          values.effort = effort = value;
+        },
+        select: (next, nextEffort) => {
+          const from = { provider: providerName, model };
+          const notice = selectModel(values, next, config => {
+            const candidate = connect(config.providerName, config.model, config.cacheTtl);
+            try {
+              rj.record(`t${turn}.d`, "reasoning_dropped", { turn: turn + 1 });
+              log.append({ event: "model_change", from, ...next, turn, cache_ttl: config.cacheTtl, effort: nextEffort, by: "user" });
+              rj.waiting(turn, transcript.path, log, { ...next, cacheTtl: config.cacheTtl, effort: nextEffort });
+            } catch (e) {
+              candidate.close?.();
+              throw e;
+            }
+            provider.close?.();
+            provider = candidate;
+            ({ providerName, model, priceOverride, isSub, cacheTtl, knownPrice } = config);
+          });
+          values.effort = effort = nextEffort;
+          costs = cacheCosts(model, cacheTtl, priceOverride);
+          lastCallAt = undefined;
+          transcript.dropStoredReasoning();
+          updateMeter();
+          return notice;
+        },
+        compact: async () => {
+          if (rj.journal.find(`t${turn}.x`, "answered")) return "Already summarized this turn. Send another message first.";
+          if (atCostLimit() || performance.now() - started >= maxTimeMs) return "No budget left to compact.";
+          return summarize();
+        },
+        sandbox: command => {
+          if (command === "status") return `Sandbox is ${runtime.sandboxOn ? "on" : "off"}.`;
+          const on = command === "on";
+          if (!runtime.setSandbox(on)) return `Sandbox is already ${command}.`;
+          log.append({ event: "sandbox_change", mode: on ? spec.mode : "none", by: "user", turn });
+          transcript.appendNotes([sandboxNote(on)]);
+          return on ? "Sandbox on again." : "Sandbox off: commands now run with your full file and network access. Type /sandbox on to restore it.";
+        },
+        extensions: extensions?.commandList,
+        extension: text => extensionCommand(text, extensions, log, turn),
+      });
+      if (next === CLEAR) {
+        finish(refused ? "refusal" : "completed", { turn, cleared: true });
+        return CLEAR;
+      }
       if (next !== null) {
         transcript.appendUser(next);
         log.append({ event: "user_message", text: next });
@@ -1000,7 +1125,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     const costStr = knownPrice
       ? isSub
         ? costLabel()
-        : `$${cost.toFixed(4)} of $${maxCost}`
+        : `$${apiCost.toFixed(4)} of $${maxCost}`
       : "unknown (no price for this model)";
     // Transcript size including the results about to be appended (~80 bytes of header each).
     const transcriptKb = (transcript.bytes() + results.reduce((n, r) => n + Buffer.byteLength(r.content) + 80, 0)) / 1024;
@@ -1036,17 +1161,25 @@ export async function run(values: Values, task: string, chat?: Chat,
     if (compactAt !== undefined && contextNow >= compactAt && turn < maxTurns && !atCostLimit()) {
       await compact(turn, contextNow, compactAt);
     }
-    if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
+    if (chat) updateMeter();
     else progress!.message(`[meter] ${meter}`);
   };
 
-  for (let turn = recovered ? Math.max(1, recovered.turn) : 1; turn <= maxTurns; turn++) {
+  let firstTurn = Math.max(1, recovered?.turn ?? 1);
+  if (recovered?.waiting) {
+    const saved = rj.journal.find(`t${firstTurn}.m`, "answered");
+    if (!chat || !saved) throw new Error("Missing chat answer for recovery");
+    const code = await endOfAnswer(firstTurn, saved.response as ModelResponse);
+    if (code !== null) return code;
+    firstTurn++;
+  }
+  for (let turn = firstTurn; turn <= maxTurns; turn++) {
     lastTurn = turn;
     if (performance.now() - started >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
     const replaying = !!recovered && turn === recovered.turn;
     const op = `t${turn}.m`;
     if (atCostLimit() && !(replaying && rj.journal.find(op, "answered"))) {
-      return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
+      return stop("max_cost", `cost limit of $${maxCost} reached ($${apiCost.toFixed(4)})`);
     }
     const messages = loadContext(turn, replaying);
     let resp: ModelResponse;
@@ -1068,7 +1201,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     }
     const results = await runTools(turn, calls, resp);
     await afterTools(turn, resp, results, notes);
-    if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
+    if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached ($${apiCost.toFixed(4)})`);
   }
   return stop("max_turns", `turn limit of ${maxTurns} reached`);
 }

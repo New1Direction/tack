@@ -8,6 +8,7 @@
  */
 import type { Message, ModelResponse, Provider, ToolCall, ToolDefinition, StreamHandlers } from "../types.ts";
 import { fetchWithRetry, readSse, type RetryOptions } from "./http.ts";
+import { reasoningFields } from "./effort.ts";
 
 type Json = Record<string, unknown>;
 
@@ -148,7 +149,7 @@ export class ChatCompletionsProvider implements Provider {
       stream_options: { include_usage: true },
       [compat.maxTokensField ?? "max_tokens"]: this.opts.maxTokens,
     };
-    if (effort !== undefined && compat.supportsReasoningEffort !== false) body.reasoning_effort = effort;
+    Object.assign(body, reasoningFields(this.name, this.model, compat, effort));
     const payload = JSON.stringify(body);
 
     for (let attempt = 0; ; attempt++) {

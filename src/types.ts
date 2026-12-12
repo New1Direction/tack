@@ -75,6 +75,7 @@ export interface ModelResponse {
 }
 
 export interface Provider {
+  close?(): void;
   readonly name: string;
   readonly model: string;
   call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse>;

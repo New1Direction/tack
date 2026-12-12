@@ -43,6 +43,24 @@ The provider list, prices and per-model request quirks come from [pi](https://gi
 
 A useful first prompt is “Run the tests and tell me what they cover.” Replies stream in and render as Markdown. Press **Ctrl+O** to inspect tool output, **Shift+Enter** (or Alt+Enter) for a new line, **↑** for earlier messages, enter a follow-up to continue the session, or type `/exit` to return to your shell. The conversation stays in your terminal's scrollback after you leave.
 
+Click inside a draft to move the cursor. Click the **model** or **Effort** below the input box to change it without sending the draft. In terminals with mouse reporting enabled, you can also click a menu row or scroll with the wheel. Set `TACK_MOUSE=off` to use the main terminal screen and its native mouse selection.
+
+Type **`/`** to open the command menu, then type to filter. Use **↑↓** to select, **Tab** to complete a command, **Enter** to run it and **Esc** to cancel. Tack handles unknown commands locally. Start a message with `//` to send a literal leading slash, as in `//tmp/example`.
+
+| Command | What it does |
+| --- | --- |
+| `/model` | Search models by provider or model ID. Use `/model gpt-6.3-astra` to stay on the current provider or `/model chatgpt-sub gpt-6.3-astra` to name both. |
+| `/effort` | Choose a reasoning level for this model, set it directly with `/effort high` or reset with `/effort default`. `/reasoning` is an alias. |
+| `/help` | Show shortcuts and commands, including extensions loaded for the active run. |
+| `/clear` | Seal the current run and start a fresh chat with the selected model. Saved runs remain available through `tack runs`. |
+| `/compact` | Ask the selected model to summarize older context. Tack keeps the pinned task and recent rounds. The summary uses one model call when there is older work to summarize. |
+| `/sandbox` | Show the sandbox status. Use `/sandbox on` or `/sandbox off` to change it for this run. |
+| `/exit` | Finish the run and return to the shell. |
+
+The picker checks the active [ChatGPT account’s model list](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference), OpenAI API, [Anthropic](https://platform.claude.com/docs/en/api/models/list) or [OpenRouter](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) when available. Lookup requests contain no conversation text. Other providers, custom endpoints and offline sessions use local suggestions. A suggestion alone does not guarantee account access.
+
+Switching preserves the conversation, so the next request, including a summary, shares context with the selected provider. Use `/clear` first for a clean start. A switch resets `--price` to the new model’s rates. Changing providers also resets the cache lifetime and requires starting Tack without `--base-url`.
+
 For a single task, pass the prompt as an argument. Use `-w` to target a workspace explicitly.
 
 ```sh
@@ -53,7 +71,7 @@ If the workspace root has `AGENTS.md` or `CLAUDE.md`, Tack adds them to the mode
 
 **Skills** are folders with a `SKILL.md` whose front matter has a `name` and a one-line `description`, the format pi and Claude Code use. Tack loads personal skills from `~/.config/tack/skills` and project skills from the workspace's `.tack/skills`; a personal skill wins a name clash. At the start of a run it copies each skill into the run folder, where the model can read it but not change it, and records each skill's hash in the log. The model sees only one line per skill (name and description, under 50 tokens) and reads the body with `read` when a skill fits. Skills can't be symbolic links or contain them. Use `--no-skills` to skip them.
 
-Use `--model` to select a model and `--effort` to set its reasoning effort. Tack recommends `--effort max` for demanding tasks when the model supports it. Use `xhigh` if the model offers that level, or omit the flag for the provider default.
+Use `--model` and `--effort` to choose settings at launch. [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) accepts `low`, `medium`, `high`, `xhigh` and `max`. Other models may offer fewer levels or an on/off switch. Tack maps low, medium and high to 1,024, 4,096 and 16,384 thinking tokens on Gemini 2.5. For the Gemini CLI, select a specific model to control its effort. When a model has no known control, Tack leaves reasoning to the provider. An incompatible effort resets to the provider default on a model switch.
 
 ## Inspect a run
 

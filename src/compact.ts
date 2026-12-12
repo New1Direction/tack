@@ -39,7 +39,7 @@ export interface Split {
 }
 
 /**
- * Splits the transcript at the start of a round (the block after a METER), so a
+ * Splits the transcript at the start of a round (after a meter or a chat reply), so a
  * tool call is never separated from its result. Keeps the most recent rounds that
  * fit in keepBytes, but always at least the last round. Null if there is only one round.
  */
@@ -55,8 +55,10 @@ export function splitForCompaction(text: string, keepBytes: number): Split | nul
   let work = false;
   for (let i = 1; i < headers.length; i++) {
     if (!isNote(i - 1)) work = true;
-    // A round starts after a METER, but there must be real work before it to summarize.
-    if (work && headers[i - 1]![1] === "METER" && headers[i]![1] !== "METER") boundaries.push(headers[i]!.index!);
+    const prev = headers[i - 1]![1], next = headers[i]![1];
+    if (work && ((prev === "METER" && next !== "METER") || (prev === "ASSISTANT" && next === "USER"))) {
+      boundaries.push(headers[i]!.index!);
+    }
   }
   if (!boundaries.length) return null;
   const cut = boundaries.find(b => Buffer.byteLength(text.slice(b)) <= keepBytes) ?? boundaries.at(-1)!;

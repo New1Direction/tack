@@ -18,6 +18,7 @@ import type { Subprocess } from "bun";
 import { configDir } from "../paths.ts";
 import type { Message, ModelResponse, Provider, StreamHandlers, ToolCall, ToolDefinition, Usage } from "../types.ts";
 import { emptyUsage } from "../types.ts";
+import { geminiThinking } from "./effort.ts";
 import { type BridgeCall, MCP_SERVER_NAME, McpBridge } from "./gemini-cli-bridge.ts";
 
 export const GEMINI_SUB = "gemini-sub";
@@ -33,8 +34,11 @@ export const INSTALL_HINT =
   "Install the Gemini CLI (npm install -g @google/gemini-cli), run `gemini` once and sign in with your Google account, then retry.";
 
 /** The system settings Tack gives the CLI. They override the person's and any workspace's settings. */
-export function cliSettings(url: string, token: string): Record<string, unknown> {
+export function cliSettings(url: string, token: string, model?: string, effort?: string): Record<string, unknown> {
   return {
+    ...(model && model !== "auto" && effort ? { modelConfigs: { customOverrides: [{
+      match: { model }, modelConfig: { generateContentConfig: { thinkingConfig: geminiThinking(model, effort) } },
+    }] } } : {}),
     tools: { core: [], discoveryCommand: "", callCommand: "" },
     hooksConfig: { enabled: false },
     admin: { extensions: { enabled: false }, skills: { enabled: false } },
@@ -137,11 +141,16 @@ export class GeminiCliProvider implements Provider {
 
   constructor(readonly model: string, private readonly opts: GeminiCliOptions) {
     this.dir = join(configDir(), "gemini-sub", opts.runId);
-    process.once("exit", () => this.stop());
+    process.once("exit", this.close);
   }
 
-  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], _effort?: string, stream?: StreamHandlers): Promise<ModelResponse> {
-    const setup = digest({ systemPrompt, tools });
+  close = (): void => {
+    process.off("exit", this.close);
+    this.stop();
+  };
+
+  async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse> {
+    const setup = digest({ systemPrompt, tools, effort });
     const live = this.live;
     if (live && !live.exited && live.waiting.length && live.setup === setup && this.deliver(live, messages)) {
       return this.read(live, messages, stream);
@@ -149,7 +158,7 @@ export class GeminiCliProvider implements Provider {
     this.stop();
     const resume = this.resumable(setup, messages);
     const prompt = resume ? resume.prompt : checkpointText(messages);
-    const next = this.spawn(systemPrompt, tools, setup, prompt, resume?.sessionId);
+    const next = this.spawn(systemPrompt, tools, setup, prompt, resume?.sessionId, effort);
     return this.read(next, messages, stream);
   }
 
@@ -192,7 +201,7 @@ export class GeminiCliProvider implements Provider {
     return { sessionId: last.sessionId, prompt: added.map(textOf).join("\n\n") };
   }
 
-  private spawn(systemPrompt: string, tools: ToolDefinition[], setup: string, prompt: string, resumeSession?: string): Live {
+  private spawn(systemPrompt: string, tools: ToolDefinition[], setup: string, prompt: string, resumeSession?: string, effort?: string): Live {
     const executable = this.opts.executable ?? process.env[GEMINI_CLI_ENV] ?? Bun.which("gemini");
     if (!executable) throw new Error(`The Gemini CLI was not found. ${INSTALL_HINT}`);
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
@@ -200,7 +209,7 @@ export class GeminiCliProvider implements Provider {
     const bridge = new McpBridge(tools, (call) => events.push({ kind: "call", call }));
     const settings = join(this.dir, "settings.json");
     const system = join(this.dir, "system.md");
-    writeFileSync(settings, JSON.stringify(cliSettings(bridge.url, bridge.token), null, 2), { mode: 0o600 });
+    writeFileSync(settings, JSON.stringify(cliSettings(bridge.url, bridge.token, this.model, effort), null, 2), { mode: 0o600 });
     writeFileSync(system, systemPrompt, { mode: 0o600 });
     const env: Record<string, string | undefined> = {
       ...process.env,

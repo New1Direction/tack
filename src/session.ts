@@ -192,6 +192,7 @@ export function listRuns(workspace: string): RunSummary[] {
       const start = entries[0] ?? {};
       const end = [...entries].reverse().find((e) => e.event === "run_end");
       const parent = start.parent as Entry | undefined;
+      const lastModel = entries.findLast(e => e.event === "model_change") ?? start;
       const turns = entries.filter((e) => e.event === "model_turn").length;
       return {
         runId,
@@ -201,8 +202,8 @@ export function listRuns(workspace: string): RunSummary[] {
         reason: end ? String(end.reason) : unsealedStatus(runId),
         turns,
         costUsd: typeof end?.cost_usd === "number" ? end.cost_usd : null,
-        provider: String(start.provider ?? ""),
-        model: String(start.model ?? ""),
+        provider: String(lastModel.provider ?? ""),
+        model: String(lastModel.model ?? ""),
       };
     } catch {
       return { runId, parent: null, at: null, task: "", reason: "unreadable", turns: null, costUsd: null, provider: "", model: "" };

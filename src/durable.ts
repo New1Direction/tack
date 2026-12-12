@@ -105,12 +105,25 @@ export class RunJournal {
    * The previous checkpoint is kept until this record is on disk.
    */
   checkpoint(turn: number, transcriptPath: string, log: ExecutionLog, attempt: number): void {
+    this.saveCheckpoint(checkpointName(turn), transcriptPath, log, `t${turn}.m`, "requested", { turn, attempt });
+  }
+
+  /** The user changed the chat between requests. Recovery must wait here, without calling a model. */
+  waiting(turn: number, transcriptPath: string, log: ExecutionLog, selection: {
+    provider: string; model: string; price?: string; cacheTtl: string; effort?: string;
+  }): void {
+    const name = `checkpoint-${turn}-${this.records.length}.md`;
+    this.saveCheckpoint(name, transcriptPath, log, `t${turn}.chat`, "waiting", { turn, ...selection });
+    crashPoint("chat.after-save");
+  }
+
+  private saveCheckpoint(name: string, transcriptPath: string, log: ExecutionLog, op: string, state: string, data: Record<string, unknown>): void {
     const text = readTranscript(transcriptPath);
-    writeDurably(this.dir, checkpointName(turn), text);
+    writeDurably(this.dir, name, text);
     crashPoint("checkpoint.before-record");
-    this.journal.append(`t${turn}.m`, "requested", { turn, attempt, checkpoint: checkpointName(turn), sha256: sha256(text), log_seq: log.lastSeq, log_hash: log.lastHash });
+    this.journal.append(op, state, { ...data, checkpoint: name, sha256: sha256(text), log_seq: log.lastSeq, log_hash: log.lastHash });
     for (const f of readdirSync(this.dir)) {
-      if (/^checkpoint-\d+\.md$/.test(f) && f !== checkpointName(turn)) rmSync(join(this.dir, f), { force: true });
+      if (/^checkpoint-\d+(-\d+)?\.md$/.test(f) && f !== name) rmSync(join(this.dir, f), { force: true });
     }
   }
 
