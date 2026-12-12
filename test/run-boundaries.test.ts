@@ -22,8 +22,8 @@ const tool = (name: string, input: object, id = "call") =>
 const end = { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] };
 const recover = ["recover", "last", "--recover-unsandboxed"];
 
-function cli(cwd: string, args: string[], replies: object[], crash = "") {
-  const p = Bun.spawnSync([process.execPath, "--preload", mock, CLI, "--json", "--no-mcp", "--no-extensions",
+function cli(cwd: string, args: string[], replies: object[], crash = "", preload = mock) {
+  const p = Bun.spawnSync([process.execPath, "--preload", preload, CLI, "--json", "--no-mcp", "--no-extensions",
     "--no-skills", "--sandbox", "none", "--network", "--price", "2,10", ...args], {
     cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     env: { PATH: process.env.PATH, HOME: root, TACK_CONFIG_DIR: join(root, "config"),
@@ -33,6 +33,25 @@ function cli(cwd: string, args: string[], replies: object[], crash = "") {
   if (crash) expect(p.signalCode).toBe("SIGKILL");
   return { code: p.exitCode, err: p.stderr.toString(), outcome: () => JSON.parse(p.stdout.toString()) };
 }
+
+test("--json waits for a pending stdout write on both success and failure", () => {
+  const delayed = join(root, "delayed.mjs");
+  // Defer the pipe write by one event-loop turn without depending on the host's pipe capacity.
+  writeFileSync(delayed, `
+    import "./mock.mjs";
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = (...args) => {
+      setImmediate(() => write(...args));
+      return false;
+    };
+  `);
+  const ok = cli(tmpWorkspace(), ["answer"], [end], "", delayed);
+  expect(ok.code).toBe(0);
+  expect(ok.outcome()).toMatchObject({ reason: "completed", result: "done", exit_code: 0 });
+  const bad = cli(tmpWorkspace(), ["--max-turns", "invalid", "answer"], [], "", delayed);
+  expect(bad.code).toBe(1);
+  expect(bad.outcome()).toMatchObject({ reason: "fatal", exit_code: 1 });
+});
 
 test("recovery with a different cwd always edits the workspace the journal named", () => {
   for (const flag of ["implicit", "relative", "absolute"]) {

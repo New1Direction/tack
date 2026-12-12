@@ -655,8 +655,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     chat?.close();
     err(`[harness] ${sig}: stopping`);
     if (!finished) finish("interrupted", { signal: sig });
-    printOutcome(130);
-    process.exit(130);
+    exitWithOutcome(130);
   };
   /** SIGTERM and SIGHUP (a shutdown, a closed terminal) leave the run unsealed for tack recover. */
   const onSuspend = (sig: string) => {
@@ -1093,20 +1092,24 @@ let outcome: Record<string, unknown> | null = null;
 let jsonOutput = false;
 /** Text meant for the person: stdout normally, stderr when stdout carries --json. */
 const out = (text: string) => (jsonOutput ? process.stderr : process.stdout).write(text);
-function printOutcome(exitCode: number): void {
-  if (!jsonOutput) return;
+let writingOutcome = false;
+function exitWithOutcome(exitCode: number): void {
+  if (!jsonOutput) process.exit(exitCode);
+  if (writingOutcome) return;
   const result = outcome ?? { reason: "not_started" };
-  process.stdout.write(JSON.stringify({ status: statusFor(String(result.reason)), ...result, exit_code: exitCode }) + "\n");
+  const line = JSON.stringify({ status: statusFor(String(result.reason)), ...result, exit_code: exitCode }) + "\n";
+  // An immediate exit can discard a pending pipe write. Emit just one result even if interrupted.
+  writingOutcome = true;
+  process.stdout.write(line, error => process.exit(error ? 1 : exitCode));
 }
 
 if (import.meta.main) {
   main()
-    .then((code) => { printOutcome(code); process.exit(code); })
+    .then(exitWithOutcome)
     .catch((e) => {
       err(`[harness] fatal: ${e instanceof Error ? e.message : String(e)}`);
       outcome ??= { reason: "fatal", error: e instanceof Error ? e.message : String(e) };
-      printOutcome(1);
-      process.exit(1);
+      exitWithOutcome(1);
     });
 }
 

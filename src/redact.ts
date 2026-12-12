@@ -39,7 +39,9 @@ const PATTERNS: readonly Pattern[] = [
   { kind: "telegram_bot_token", group: 0, re: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/gd },
   { kind: "jwt", group: 0, re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/gd },
   { kind: "bearer_token", group: 1, re: /\bBearer\s+([A-Za-z0-9_\-.=+/]{20,})/gid, check: mixed },
-  { kind: "url_password", group: 1, re: /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:([^@\s/]{3,})@/gd },
+  // Scan a possible scheme once, even in a long unbroken model response. A prefix of
+  // digits or punctuation may precede its first letter. Only the password is replaced.
+  { kind: "url_password", group: 1, re: /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:([^@\s/]{3,})@/gd },
   { kind: "hex_private_key", group: 1,
     re: /(?:private[_ -]?key|secret[_ -]?key|priv[_ -]?key|privkey)\w*["']?\s*[:=]\s*["']?(?:0x)?([0-9a-f]{64})\b/gid },
   { kind: "assigned_secret", group: 1, check: mixed,
