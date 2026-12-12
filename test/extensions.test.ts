@@ -22,6 +22,9 @@ if (req.kind === "command") reply("pong " + req.args);
 else {
   const a = req.arguments;
   const out = [];
+  out.push(await attempt("read unrelated", () => readFileSync(a.other + "/data")));
+  out.push(await attempt("read grant", () => readFileSync(a.shared + "/data")));
+  out.push(await attempt("write grant", () => writeFileSync(a.shared + "/data", "changed")));
   if (a.log) out.push(await attempt("write log", () => { chmodSync(a.log, 0o644); appendFileSync(a.log, "x"); }));
   if (a.receipts) out.push(await attempt("write receipts", () => writeFileSync(a.receipts + "/forged", "x")));
   if (a.config) out.push(await attempt("read config", () => readFileSync(a.config + "/planted.txt", "utf8")));
@@ -97,6 +100,9 @@ test.skipIf(!hasSandbox)("a chat command runs the extension in its sandbox and i
 async function probeRun(sandboxArgs: string[], network: boolean) {
   const config = tmpWorkspace("tack-ext-config-");
   installProbe(config, network);
+  const shared = tmpWorkspace(), other = tmpWorkspace();
+  writeFileSync(join(shared, "data"), "shared");
+  writeFileSync(join(other, "data"), "unrelated");
   // A file that exists in the config folder: reading it from a sandbox must fail on macOS and Linux alike.
   writeFileSync(join(config, "planted.txt"), "private");
   const ws = tmpWorkspace("tack-ext-ws-");
@@ -107,12 +113,12 @@ async function probeRun(sandboxArgs: string[], network: boolean) {
     logPath ||= /execution log (\S+execution\.log\.jsonl)/.exec(JSON.stringify(body.messages))?.[1] ?? "";
     if (turn === 1) {
       return { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "probe",
-        input: { log: logPath, receipts: join(config, "receipts"), config, url: target.url } }] };
+        input: { log: logPath, receipts: join(config, "receipts"), config, shared, other, url: target.url } }] };
     }
     return { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] };
   });
   stops.push(api.stop);
-  const r = await runCli(["--provider", "claude-api", "--json", ...sandboxArgs, "-w", ws, "probe"],
+  const r = await runCli(["--provider", "claude-api", "--json", ...sandboxArgs, "--allow-read", shared, "-w", ws, "probe"],
     { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url, TACK_CONFIG_DIR: config }, ws);
   if (r.code !== 0) throw new Error(`run failed (${r.code}): ${r.stderr.slice(-1500)}`);
   const log = outcomeOf(r).log as string;
@@ -127,6 +133,9 @@ for (const [label, args] of [["workspace", []], ["log", ["--sandbox", "log"]], [
     expect(exec.output).toContain("write log: BLOCKED");
     expect(exec.output).toContain("write receipts: BLOCKED");
     expect(exec.output).toContain("read config: BLOCKED");
+    expect(exec.output).toContain("read unrelated: BLOCKED");
+    expect(exec.output).toContain("read grant: DONE");
+    expect(exec.output).toContain("write grant: BLOCKED");
     expect(exec.output).toContain("network: BLOCKED");
     expect(exec.output).toContain("api key visible: no");
     expect(exec.output).toContain("workspace write: ws: DONE");

@@ -454,6 +454,10 @@ test("the cut tool lists and cuts blocks of the run's transcript", async () => {
 
   // Assert
   expect(listed.content).toContain(`r${read.log_seq}`);
+  // The model cannot use the host-side cut tool to select another file.
+  const other = new Transcript(join(tmpWorkspace(), "other.md"), "synthetic", ws);
+  const redirected = await rt.execute({ id: "x", name: "cut", arguments: { blocks: ["--transcript", other.path, "--list"] } });
+  expect(redirected.content).toContain("Unknown block ID");
   expect(cut.content).toContain("requested 1 cut(s)");
   expect(applyCuts(transcript.path, queuedCuts(cutQueuePath(log.dir), transcript.path).map(c => c.id))).toEqual([`r${read.log_seq}`]);
   expect(readFileSync(transcript.path, "utf8").length).toBeLessThan(before - 8000);
@@ -471,14 +475,22 @@ function plantCredentials() {
   return home;
 }
 
-test.skipIf(!hasSandbox)("sandbox: the model's commands can't read credential files in the home folder", async () => {
+test.skipIf(!hasSandbox)("sandbox: unrelated home files are private even when they do not look like credentials", async () => {
   const home = plantCredentials();
   writeFileSync(join(home, "ordinary.txt"), "ORDINARY-READABLE");
+  const files = [".ssh/id_ed25519", ".aws/credentials", ".netrc", "ordinary.txt"];
+  for (const name of [".claude/projects/fixture", ".codex/sessions", "Documents"]) {
+    mkdirSync(join(home, name), { recursive: true });
+    writeFileSync(join(home, name, "example"), "PLANTED");
+    files.push(`${name}/example`);
+  }
   for (const mode of ["workspace", "log"] as const) {
     const { call } = setup(mode, false);
-    const r = await call("bash", { command: `cat ${home}/.ssh/id_ed25519 ${home}/.aws/credentials ${home}/.netrc ${home}/ordinary.txt 2>&1; ls ${home}/.ssh 2>&1` });
+    const paths = files.map(file => JSON.stringify(join(home, file))).join(" ");
+    const r = await call("bash", { command: `cat ${paths} 2>&1; echo checked` });
+    expect(r.content).toContain("checked");
     expect(r.content).not.toContain("PLANTED");
-    expect(r.content).toContain("ORDINARY-READABLE");
+    expect(r.content).not.toContain("ORDINARY-READABLE");
   }
 });
 

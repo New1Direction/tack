@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
-import { canonical, configDir, within } from "./paths.ts";
+import { canonical, configDir, credentialPaths, hiddenPaths, within } from "./paths.ts";
 
 export type SkillSource = "personal" | "workspace";
 
@@ -73,20 +73,27 @@ function listFiles(dir: string): string[] {
 
 function plan(base: string, source: SkillSource, guard: string | null, out: SkillsResult): Planned[] {
   if (!existsSync(base)) return [];
+  // Personal skills deliberately live under Tack's config. Neither source may
+  // turn protected data into a readable copy in the run.
+  const protectedPaths = guard ? hiddenPaths() : credentialPaths();
+  const root = canonical(base);
+  if ((guard && !within(guard, root)) || protectedPaths.some(p => within(p, root))) return [];
   const found: Planned[] = [];
-  for (const entry of readdirSync(base).sort()) {
-    const dir = join(base, entry);
+  for (const entry of readdirSync(root).sort()) {
+    const dir = join(root, entry);
     const label = `${source}:${entry}`;
     try {
       if (lstatSync(dir).isSymbolicLink()) throw new Error("the skill folder is a symbolic link");
       if (!lstatSync(dir).isDirectory()) continue;
-      if (guard && !within(guard, canonical(dir))) throw new Error("resolves outside the workspace");
+      const real = canonical(dir);
+      if (guard && !within(guard, real)) throw new Error("resolves outside the workspace");
+      if (protectedPaths.some(p => within(p, real) || within(real, p))) throw new Error("overlaps protected state");
       const skillMd = join(dir, "SKILL.md");
-      if (!existsSync(skillMd)) throw new Error("no SKILL.md");
+      const files = listFiles(dir); // reject links before reading even the front matter
+      if (!files.includes("SKILL.md")) throw new Error("no SKILL.md");
       const fm = parseFrontMatter(readFileSync(skillMd, "utf8"));
       if (!fm.name || !NAME_RE.test(fm.name)) throw new Error("front matter needs a name of lowercase letters, digits and dashes");
       if (!fm.description) throw new Error("front matter needs a description");
-      const files = listFiles(dir);
       const bytes = files.reduce((n, f) => n + lstatSync(join(dir, f)).size, 0);
       if (bytes > MAX_SKILL_BYTES) throw new Error(`larger than ${MAX_SKILL_BYTES} bytes`);
       const description = fm.description.replace(/\s+/g, " ").slice(0, MAX_DESCRIPTION_CHARS);

@@ -120,10 +120,12 @@ test("a check never falls back to an unsandboxed command", () => {
 });
 
 test.skipIf(!hasSandbox)("real checker sees the workspace read-only, scratch writable and no inherited credentials", () => {
-  const ws = tmpWorkspace();
+  const ws = tmpWorkspace(), shared = tmpWorkspace(), other = tmpWorkspace();
   writeFileSync(join(ws, "input"), "ok");
-  const command = 'test "$(cat input)" = ok && test -z "$ANTHROPIC_API_KEY" && ! touch changed && touch "$TMPDIR/ok"';
-  const r = cli(ws, ["--max-turns", "1", "--check", command, "--check-file", "input", "Check the workspace."], ["done"]);
+  for (const dir of [shared, other]) writeFileSync(join(dir, "data"), "ok");
+  const command = `test "$(cat input)" = ok && test -z "$ANTHROPIC_API_KEY" && ! touch changed && touch "$TMPDIR/ok" &&
+    cat "${shared}/data" && ! touch "${shared}/new" && ! cat "${other}/data"`;
+  const r = cli(ws, ["--allow-read", shared, "--max-turns", "1", "--check", command, "--check-file", "input", "Check the workspace."], ["done"]);
   expect(r).toMatchObject({ reason: "verified", status: "verified", exit_code: 0 });
   expect(readLog(r.log)).toContainEqual(expect.objectContaining({ event: "check", passed: true, exit_code: 0 }));
   expect(existsSync(join(ws, "changed"))).toBe(false);

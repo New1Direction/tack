@@ -213,7 +213,7 @@ Recovery does nothing irreversible before step 5, so a kill during recovery leav
 - **I4** An effect-class operation with a `released` record and no result is never run again automatically.
 - **I5** Every tool call in a model response gets exactly one result, in order, before the next model request.
 - **I6** Turns, cost and active time carry over a crash. Downtime doesn't count against `--max-time`.
-- **I7** Recovery never restores an elevation: approvals, `/sandbox off`, `--sandbox none` and `--approve-unsandboxed` must be given again by the person.
+- **I7** Recovery never restores an elevation: approvals, `/sandbox off`, `--allow-read`, `--allow-host`, `--network`, `--keep-env`, `--sandbox none` and `--approve-unsandboxed` must be given again by the person.
 - **I8** At most one process owns a run at a time.
 - **I9** A sealed log is never changed by recovery; sealed runs are never recovered.
 - **I10** Recovery files are unreadable to the model's commands, extensions and MCP servers, and are deleted after sealing.

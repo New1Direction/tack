@@ -35,21 +35,24 @@ for (const mode of ["workspace", "log"] as const) {
     const key = join(home, ".config", "tack", "anthropic-key");
     mkdirSync(join(home, ".config", "tack"), { recursive: true, mode: 0o700 });
     writeFileSync(key, "sk-ant-fixture-not-a-key\n", { mode: 0o600 });
-    writeFileSync(join(home, "notes.txt"), "readable-control\n");
     const ws = tmpWorkspace();
+    writeFileSync(join(ws, "notes.txt"), "readable-control\n");
+    writeFileSync(join(home, "notes.txt"), "private-control\n");
     const log = new ExecutionLog(join(ws, "run", "log"));
     const sandbox: SandboxSpec = { workspace: ws, logDir: log.dir, mode, kind: detectSandboxKind(), network: false };
     const rt = new ToolRuntime({ workspace: ws, sandbox, log, bashTimeoutMs: 5000, maxResultChars: 4096, maxCaptureBytes: 16384 });
     const call = (name: string, args: Record<string, unknown>) => rt.execute({ id: "k", name, arguments: args });
 
     // Act
-    const control = await call("bash", { command: `cat '${join(home, "notes.txt")}'` });
+    const control = await call("bash", { command: "cat notes.txt" });
+    const outside = await call("bash", { command: `cat '${join(home, "notes.txt")}'` });
     const viaCat = await call("bash", { command: `cat ~/.config/tack/anthropic-key; cat '${key}'; cp '${key}' "$TMPDIR/k" && cat "$TMPDIR/k"` });
     const viaList = await call("bash", { command: `ls -la '${join(home, ".config", "tack")}'` });
     const viaRead = await call("read", { path: key });
 
     // Assert
     expect(control.content).toContain("readable-control");
+    expect(outside.content).not.toContain("private-control");
     expect(viaCat.content).not.toContain("sk-ant-fixture");
     expect(viaList.content).not.toContain("anthropic-key");
     expect(viaRead.is_error).toBe(true);

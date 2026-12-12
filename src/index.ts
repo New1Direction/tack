@@ -1,6 +1,5 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
-import { VERSION } from "./version.ts";
 import { acceptance, checkFeedback, runCheck, statusFor, type Acceptance, type CheckResult } from "./check.ts";
 import { instructionsSection, loadProjectInstructions } from "./project-instructions.ts";
 import { migrateConfig } from "./config-migrate.ts";
@@ -28,7 +27,7 @@ import { AccountModels } from "./providers/account-models.ts";
 import { effortLevels } from "./providers/effort.ts";
 import { runNote } from "./run-note.ts";
 import { installSkills, skillsSection } from "./skills.ts";
-import { ExtensionHost, extensionsDir, installExtensions } from "./extensions.ts";
+import { ExtensionHost, extensionsDir, installExtensions, isolatedSpec } from "./extensions.ts";
 import { loadMcpConfig, McpBroker, mcpClientCli, mcpConfigCli, mcpSection, type McpServerConfig } from "./mcp.ts";
 import { readSecrets, secretCli } from "./secrets.ts";
 import { netBridge } from "./net-bridge.ts";
@@ -36,6 +35,7 @@ import { NetProxy, parseHostRule, type HostRule } from "./net-proxy.ts";
 import { formatRuns, listRuns, openSession, parentRecord, verifyChain, type Session } from "./session.ts";
 import { assertWorkspace, detectSandboxKind, probeSandbox, type SandboxMode, type SandboxSpec } from "./sandbox.ts";
 import { FileTools, TACK_CLI, ToolRuntime, type ToolRuntimeOptions } from "./tools.ts";
+import { readGrants } from "./read-policy.ts";
 import { sandboxNote } from "./sandbox-command.ts";
 import { IMAGE_PART_SYNTAX, Transcript } from "./transcript.ts";
 import { contextTokens, emptyUsage, type ProviderName, type Message, type ModelResponse, type ToolCall, type ToolDefinition, type ToolResult, type Usage } from "./types.ts";
@@ -104,6 +104,7 @@ Options
   --max-tokens <n>       Output token cap per reply (claude-api). Default 32000
   --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
+  --allow-read DIR       Also allow read-only access to this directory (relative to workspace; repeatable)
   --cut-nudge            From 40k tokens, suggest cutting the 3 largest older blocks (again every +30k, at most 3 times)
   --json                 For CI: print one JSON line with the outcome on stdout (other output goes to stderr)
   --no-cut               Disable the cut command and its prompt guidance
@@ -152,6 +153,9 @@ function num(v: string | undefined, name: string, def: number): number {
 
 const err = (s: string) => process.stderr.write(`${s}\n`);
 
+// In source builds version.ts imports ../package.json. Sandboxed helpers (cut,
+// MCP, file tools, net-bridge) need only src/, never the surrounding checkout.
+const version = async () => (await import("./version.ts")).VERSION;
 
 async function main(): Promise<number> {
   if (Bun.argv[2] === "cut") {
@@ -221,6 +225,7 @@ async function main(): Promise<number> {
       "no-shell": { type: "boolean" },
       "approve-unsandboxed": { type: "boolean" },
       "keep-env": { type: "string", multiple: true },
+      "allow-read": { type: "string", multiple: true },
       "allow-host": { type: "string", multiple: true },
       "chain-only": { type: "boolean" },
       "no-network": { type: "boolean" },
@@ -247,7 +252,7 @@ async function main(): Promise<number> {
     return 0;
   }
   if (values.version) {
-    process.stdout.write(`${VERSION}\n`);
+    process.stdout.write(`${await version()}\n`);
     return 0;
   }
 
@@ -288,7 +293,7 @@ async function main(): Promise<number> {
   if (cmd === "recover" && positionals.length <= 2) {
     if (values.check !== undefined || values["check-file"]) throw new Error("Recovery uses the original checks. Start a new run to change them.");
     const { recoverCli } = await import("./recover-cli.ts");
-    const code = await recoverCli(values, arg, VERSION, run, result => { outcome = result; });
+    const code = await recoverCli(values, arg, await version(), run, result => { outcome = result; });
     if (code === 3) outcome ??= { reason: "halted" };
     return code;
   }
@@ -466,6 +471,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   if (hostRules.length && values.network) throw new Error("--allow-host limits the network to those hosts; leave out --network");
   if (hostRules.length && requested === "none") throw new Error("--allow-host needs the sandbox to enforce it; it can't be used with --sandbox none");
   if (requested !== "none") assertWorkspace(workspace);
+  const allowRead = readGrants(workspace, (values["allow-read"] as string[] | undefined) ?? []);
   if (privateDirs().some(p => within(p, workspace))) throw new Error("Choose a workspace outside Tack's private config");
   // The Linux sandbox masks this directory before the first tool runs.
   mkdirSync(receiptStore(), { recursive: true, mode: 0o700 });
@@ -492,14 +498,18 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const endpoint = await proxy.start(kind === "bwrap");
     proxySpec = { ...endpoint, hosts: allowHosts, ...(endpoint.socket ? { bridge: [...TACK_CLI, "net-bridge"] } : {}) };
   }
-  const spec: SandboxSpec = { mode: requested, kind, workspace, logDir: log.dir, network: !!values.network, proxy: proxySpec };
+  const spec: SandboxSpec = { mode: requested, kind, workspace, allowRead, logDir: log.dir, network: !!values.network, proxy: proxySpec };
   const problem = probeSandbox(spec);
   if (problem) throw new Error(`Workspace sandbox unavailable: ${problem}`);
   const transcript = new Transcript(join(runDir, "transcript.md"), session ? session.parent.task : task, workspace, spec, recovered?.checkpointText);
   if (session) transcript.seed(session.body);
   // A recovered run keeps the skill copies it started with; its prompt is the recorded one.
   const skills = values["no-skills"] || recovered ? { skills: [], skipped: [] } : installSkills(workspace, join(runDir, "skills"));
-  if (!recovered) transcript.appendNotes([runNote(runId, log.path, transcript.path, skills.skills.length ? join(runDir, "skills") : undefined)]);
+  if (!recovered) transcript.appendNotes([
+    runNote(runId, log.path, transcript.path, skills.skills.length ? join(runDir, "skills") : undefined),
+    ...(requested === "none" ? [] : ["Reads are limited to the workspace, system and runtime resources" +
+      (allowRead.length ? ` and these read-only directories: ${JSON.stringify(allowRead)}` : "") + "."]),
+  ]);
   if (plan && !recovered) transcript.appendNotes([
     "Before accepting a final reply Tack will run this read-only check without network access: " +
     JSON.stringify(plan.command) + ". Fix failures when reported. Leave these pinned files unchanged: " +
@@ -528,6 +538,12 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   for (const s of installed.skipped) warnings.push(`extension ${s.path} not loaded: ${s.reason}`);
   const extensions = installed.extensions.length ? new ExtensionHost(installed.extensions, spec) : undefined;
   const mcpServers = loadMcpServers(values["no-mcp"] === true, !!spec.kind, shell, warnings);
+  if (requested === "none" && (extensions || Object.keys(mcpServers).length)) {
+    // Opting out for the shell must not opt out of the isolation check for other processes.
+    assertWorkspace(workspace);
+    const problem = probeSandbox(isolatedSpec(spec, false));
+    if (problem) throw new Error(`Extension/MCP sandbox unavailable: ${problem}`);
+  }
   const runtime = new ToolRuntime({
     extensions,
     hiddenEnv: [...installed.extensions.flatMap((e) => e.secrets), ...Object.values(mcpServers).flatMap((s) => s.secrets)],
@@ -579,7 +595,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     if (diff.length) {
       mcp?.stop(); proxy?.stop();
       throw new Error(`can't continue: tools differ from the ones the run started with (${diff.join(", ")}). ` +
-        `If the run had --allow-host, --network, --sandbox or --approve-unsandboxed, pass them to tack recover again.`);
+        `Pass any required --allow-read, --allow-host, --keep-env, --network, --sandbox or --approve-unsandboxed flags to tack recover again.`);
     }
   }
   if (!knownPrice && !isSub) warnings.push(`no price known for ${model}; --max-cost is not enforced (pass --price)`);
@@ -596,7 +612,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     workspace,
     task: session ? session.parent.task : task,
     ...(session ? { message: task, parent: parentRecord(session) } : {}),
-    sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network, allowed_hosts: allowHosts,
+    sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network, allowed_hosts: allowHosts, allowed_read: allowRead,
       escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny", shell },
     limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
     cut: values["no-cut"] ? "off" : { timing, turns_left: fixedTurnsLeft ?? "estimated" },
@@ -619,7 +635,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   // The recovery journal: everything a later `tack recover` needs, written before Tack acts on it.
   const rj = recovered?.rj ?? RunJournal.start(runId, {
     acceptance: plan,
-    version: VERSION, workspace, run_dir: runDir, task: session ? session.parent.task : task, chat: !!chat,
+    version: await version(), workspace, run_dir: runDir, task: session ? session.parent.task : task, chat: !!chat,
     values: Object.fromEntries(Object.entries(values).filter(([k]) => !["resume", "branch", "at", "task-file"].includes(k))),
     model, provider: providerName, price: priceOverride ?? null, extended_ttl: extendedTtl(cacheTtl),
     sandbox: { requested }, extensions: installed.extensions.map((e) => e.name), mcp: Object.keys(mcpServers),
@@ -629,7 +645,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   });
   if (recovered) {
     rj.record("run", "recovered", { turn: recovered.turn });
-    log.append({ event: "recovery", ...recovered.report, elevations_dropped: recovered.report.elevations_dropped ?? [] });
+    log.append({ event: "recovery", ...recovered.report, allowed_read: allowRead, elevations_dropped: recovered.report.elevations_dropped ?? [] });
   } else {
     rj.checkpoint(0, transcript.path, log, 1);
   }
@@ -1080,7 +1096,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
         checkGroup = pgid;
         rj.record(op, "released", { pgid, at: Date.now() }, "full");
       },
-    });
+    }, undefined, allowRead);
     checkGroup = undefined;
     log.append({ event: "check", turn, op, killed_process_groups: killed, ...check });
     crashPoint("check.after-result");

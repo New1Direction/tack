@@ -57,6 +57,6 @@ class Isolation(unittest.TestCase):
         pathlib.Path(os.environ["TMPDIR"], "scratch").write_text("ok")
 ` };
   const result = await hiddenTests(ws, { ...task, hidden });
-  expect(result.pass).toBe(true);
+  expect(result.pass, result.tail).toBe(true);
   expect(existsSync(join(ws, "tests_hidden"))).toBe(false);
 }, 30_000);

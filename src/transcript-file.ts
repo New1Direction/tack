@@ -26,18 +26,20 @@ export function withTranscriptLock<T>(path: string, work: () => T): T {
   } finally { closeSync(fd); }
 }
 
-function withRegularFile<T>(path: string, flags: number, op: (fd: number, size: number) => T): T {
+export function withRegularFile<T>(path: string, flags: number, op: (fd: number, size: number) => T): T {
   const fd = openSync(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.nlink !== 1) throw new Error("Transcript must be a regular file with one hard link");
+    if (!st.isFile() || st.nlink !== 1) throw new Error("Expected a regular file with one hard link");
     return op(fd, st.size);
   } finally { closeSync(fd); }
 }
 
-export function readTranscript(path: string): string {
+export function readRegularFile(path: string): string {
   return withRegularFile(path, constants.O_RDONLY, fd => readFileSync(fd, "utf8"));
 }
+
+export const readTranscript = readRegularFile;
 
 export function appendTranscript(path: string, chunk: string, pinned: string): void {
   withTranscriptLock(path, () => withRegularFile(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT, (fd, size) => {

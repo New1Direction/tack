@@ -12,7 +12,7 @@ import { ExecutionLog } from "./log.ts";
 import { Journal, JournalError, recoveryDir, recoveryRoot, type JournalRecord } from "./journal.ts";
 import { describeHolder, RunJournal, RunLock, sha256, type ToolClass } from "./durable.ts";
 import { readTarget, targetHash, type RawResult } from "./tools.ts";
-import { canonical } from "./paths.ts";
+import { canonical, hiddenPaths, within } from "./paths.ts";
 import { crashPoint } from "./crash.ts";
 import { estimateCostUsd, type Rates } from "./pricing.ts";
 import { emptyUsage, type ProviderOutput, type Usage } from "./types.ts";
@@ -60,7 +60,7 @@ export interface Recovered {
 }
 
 /** Elevations: never carried over a crash. The person passes them to `tack recover` again if wanted. */
-export const ELEVATIONS = ["sandbox", "network", "allow-host", "keep-env", "approve-unsandboxed"] as const;
+export const ELEVATIONS = ["sandbox", "network", "allow-host", "allow-read", "keep-env", "approve-unsandboxed"] as const;
 
 export class Halt extends Error {
   constructor(message: string, readonly unknownOps: string[] = []) { super(message); }
@@ -154,9 +154,14 @@ function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, kill
       const edit = rec.edit as { path: string; before: string; after: string; output: string } | undefined;
       if (!edit) verdict = { kind: "rerun", why: "the edit could not write, so it had no effect" };
       else {
-        const now = targetHash(readTarget(edit.path));
+        // The path may now be a symlink. Recovery has no authority to read outside
+        // the original workspace, even if an edit was once run with /sandbox off.
+        const path = canonical(edit.path);
+        const permitted = within(String(rj.records[0]!.workspace), path) && !hiddenPaths().some(p => within(p, path));
+        const now = permitted ? targetHash(readTarget(path)) : null;
         if (now === edit.after && edit.after !== edit.before) verdict = { kind: "applied", output: edit.output, why: `${edit.path} already has the edit's result` };
         else if (now === edit.before) verdict = { kind: "rerun", why: `${edit.path} is unchanged; the edit did not apply` };
+        else if (!permitted) why = `${edit.path} is outside the permitted edit scope`;
         else why = `${edit.path} matches neither the hash before the edit nor the one it would produce`;
       }
     } else if (cls === "effect" || cls === "escape") {

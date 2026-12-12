@@ -60,13 +60,13 @@ export function changedPin(workspace: string, plan: Acceptance): string | undefi
  * Give the checker its own empty workspace. The actual project is outside that
  * write boundary, including the agent's scratch space, requests, and log.
  */
-export async function isolatedCommand(cwd: string, argv: string[], timeoutMs: number, gate?: ProcOptions["gate"]) {
+export async function isolatedCommand(cwd: string, argv: string[], timeoutMs: number, gate?: ProcOptions["gate"], allowRead: readonly string[] = []) {
   const deadline = performance.now() + timeoutMs;
   const kind = detectSandboxKind();
   if (!kind) throw new Error("Checks require an OS sandbox");
   const workspace = canonical(mkdtempSync(join(tmpdir(), "tack-check-")));
   const logDir = join(workspace, "check", "log");
-  const spec: SandboxSpec = { kind, mode: "workspace", workspace, logDir, network: false };
+  const spec: SandboxSpec = { kind, mode: "workspace", workspace, logDir, network: false, allowRead: [canonical(cwd), ...allowRead] };
   let group: number | undefined;
   try {
     mkdirSync(logDir, { recursive: true });
@@ -89,7 +89,7 @@ export async function isolatedCommand(cwd: string, argv: string[], timeoutMs: nu
 }
 
 export async function runCheck(workspace: string, plan: Acceptance, timeoutMs: number,
-  gate: ProcOptions["gate"], execute = isolatedCommand): Promise<CheckResult> {
+  gate: ProcOptions["gate"], execute = isolatedCommand, allowRead: readonly string[] = []): Promise<CheckResult> {
   const start = performance.now();
   const failure = (output: string, blocked = false): CheckResult => ({
     passed: false, exit_code: null, duration_ms: Math.round(performance.now() - start), output, blocked,
@@ -97,7 +97,7 @@ export async function runCheck(workspace: string, plan: Acceptance, timeoutMs: n
   try {
     const before = changedPin(workspace, plan);
     if (before) return failure("Pinned file changed or missing: " + before);
-    const r = await execute(workspace, ["/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c", plan.command], timeoutMs, gate);
+    const r = await execute(workspace, ["/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c", plan.command], timeoutMs, gate, allowRead);
     if (r.spawnError) return failure(r.spawnError, true);
     const after = changedPin(workspace, plan);
     if (after) return failure("Pinned file changed or missing: " + after);
