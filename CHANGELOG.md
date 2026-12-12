@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- **Gemini plan** (`--provider gemini-sub`) runs the official Gemini CLI with your existing sign-in. Tack never reads or copies your Google credentials. The CLI runs in a private, empty directory with its own tools, hooks, extensions, skills and tool discovery disabled. A token-protected local MCP server routes tool calls through Tack's sandbox and execution log.
+  The CLI waits for tool results and resumes its session for follow-up messages. After a cut, summary, branch or recovery, Tack starts a fresh CLI session with the conversation as text. The CLI reports token counts once per answer and provides no cost estimate.
 - Unattended runs and the GitHub Action can require a successful `--check` before accepting a final answer. Pin criteria with `--check-file`. JSON includes a separate completion status.
 - Added a 20-case benchmark comparing ordinary runs and checked runs with held-out regression assertions.
+
+### Fixed
 
 - Recovery verifies the original workspace and waits for every surviving command group to exit, including background jobs from completed calls.
 - Cuts and branches share run-qualified IDs. Cuts use net byte savings, and the read tool can page through long execution log entries.

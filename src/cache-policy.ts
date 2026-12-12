@@ -22,12 +22,13 @@ export const TTL_MS: Readonly<Record<CacheTtl, number>> = { "5m": 5 * MINUTE, "1
  * Cache lifetimes each provider offers, default first.
  * Anthropic: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
  * OpenAI: https://developers.openai.com/api/docs/guides/prompt-caching ("30m" default, "12h" in the Responses API).
- * The ChatGPT subscription backend is not documented, so it keeps the default.
+ * The ChatGPT subscription backend is not documented, so it keeps the default. The Gemini CLI caches on its own.
  */
 export const CACHE_TTLS: Readonly<Record<BuiltinProvider, readonly CacheTtl[]>> = {
   "claude-api": ["5m", "1h"],
   "openai-api": ["30m", "12h"],
   "chatgpt-sub": ["30m"],
+  "gemini-sub": ["auto"],
 };
 
 /** Cache lifetimes a provider offers, default first. Catalog and openai-compatible providers cache on their own. */

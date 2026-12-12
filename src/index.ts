@@ -82,7 +82,8 @@ const USAGE = `Tack
   tack secret set NAME | list | rm NAME   Secrets for extensions and MCP servers (value on stdin)
 
 Options
-  --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt). Default claude-api
+  --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt)
+                         | gemini-sub (Gemini plan, through the signed-in Gemini CLI). Default claude-api
                          Also any provider from tack providers, or openai-compatible with --base-url
   --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}; catalog providers: their first model
   --base-url <url>       The provider's API address. Required for openai-compatible
@@ -93,7 +94,7 @@ Options
   --check <command>      Require a passing read-only sandboxed check before success (unattended)
   --check-file <path>    Pin a workspace file by hash before the task starts (repeatable, requires --check)
   --max-turns <n>        Default 100
-  --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub)
+  --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub or gemini-sub)
   --max-time <minutes>   Default 120
   --bash-timeout <ms>    Default bash timeout. Default 120000
   --max-tokens <n>       Output token cap per reply (claude-api). Default 32000
@@ -397,7 +398,8 @@ export async function run(values: Values, task: string, chat?: Chat,
   const maxTokens = Math.floor(num(values["max-tokens"] as string, "max-tokens", 32_000));
   const maxResultChars = Math.floor(num(values["max-result-chars"] as string, "max-result-chars", 20_000));
   const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : catalogRates(providerName, model);
-  const isSub = providerName === "chatgpt-sub";
+  const isSub = providerName === "chatgpt-sub" || providerName === "gemini-sub";
+  const subscriptionName = providerName === "gemini-sub" ? "Gemini plan" : "ChatGPT plan";
 
   const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
   const plan = recovered ? recovered.meta.acceptance as Acceptance | undefined
@@ -862,7 +864,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   /** Spend so far, as the meters show it. */
   const costLabel = (): string => {
     const amount = `$${cost.toFixed(4)}`;
-    return isSub ? `~${amount} API-equivalent (billed to ChatGPT plan)` : amount;
+    return isSub ? `~${amount} API-equivalent (billed to ${subscriptionName})` : amount;
   };
 
   /**
@@ -1076,7 +1078,7 @@ export function providersListing(name?: string): string {
   if (!name) {
     const rows = PROVIDERS.map((p) => {
       const c = CATALOG[p];
-      const key = c ? c.keyEnv : p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "openai-api" ? "OPENAI_API_KEY" : p === "chatgpt-sub" ? "tack login chatgpt" : "--base-url, OPENAI_COMPATIBLE_API_KEY";
+      const key = c ? c.keyEnv : p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "openai-api" ? "OPENAI_API_KEY" : p === "chatgpt-sub" ? "tack login chatgpt" : p === "gemini-sub" ? "signed-in Gemini CLI" : "--base-url, OPENAI_COMPATIBLE_API_KEY";
       return `${p}\t${c ? c.name : "built in"}\t${key}\t${c ? Object.keys(c.models).length + " models" : ""}`;
     });
     return `provider\tname\tkey\tmodels\n${rows.join("\n")}\n`;
