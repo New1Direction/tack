@@ -5,12 +5,24 @@ Tack's claim is that the model **can't escape** its sandbox, **can't lie** about
 ## What is enforced
 
 **Commands run in an OS sandbox, on by default.** Every `bash` command the model runs goes through `sandbox-exec` on macOS or bubblewrap on Linux.
-- It can write only to the workspace and the run's scratch folder. Writes to any `.git` folder, earlier runs, the current run's log and transcript, and Tack's config are refused.
+- **Reads are opt-in outside the project.** The default `workspace` sandbox (also `--sandbox log`) can read the workspace, a small set of system and runtime paths, and directories the person names with `--allow-read DIR`. Other projects, personal documents, temporary files outside the project, and Claude Code and Codex histories are not ambient inputs. Network access does not grant filesystem access.
+- It can write only to the workspace and the run's scratch and request folders. Writes to any `.git` folder, earlier runs, the current run's log and transcript, and Tack's config are refused.
 - Network is off unless you start Tack with `--network` (everything) or `--allow-host` (only the hosts you list). With `--allow-host`, the sandbox can reach nothing but a proxy Tack runs outside it. The proxy lets a connection through only to a listed host, refuses a listed name that resolves to a local or cloud-metadata address, and logs every attempt, allowed or refused, in the sealed log.
 - Tack's config folder (`~/.config/tack`: keys, receipts, secrets) can't be read at all.
 - Credential files in your home folder can't be read either: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.netrc`, `~/.npmrc`, `~/.config/gh`, `~/.config/gcloud`, shell histories, browser profiles, the macOS keychains and similar.
-- If the sandbox can't start (for example, bubblewrap is missing on Linux), Tack refuses to run rather than running without it.
+- The protected paths include `~/.claude`, `~/.claude.json`, `~/.codex` and any `CLAUDE_CONFIG_DIR` and `CODEX_HOME` set when Tack starts. Protected paths take precedence over grants. See [paths.ts](src/paths.ts) for the list.
+- Before starting a sandboxed run, Tack verifies scratch reads and writes, denied writes to its log and run directory, and a denied read of a fresh file outside the policy. If the backend is missing, the probe cannot run, or any check fails, Tack refuses to proceed. It does not retry failed launches without the sandbox.
 - Enforced by: the operating system, set up by Tack before the model's first command.
+
+### Read boundary
+
+[read-policy.ts](src/read-policy.ts) defines the paths used by both [OS backends](src/sandbox.ts) and Tack's own path checks. `read`, `search`, `edit` and image loading check resolved paths, then run under the OS policy. A symlink to a file outside the permitted trees doesn't make that file readable. The shell, extensions, MCP servers and acceptance check get the same read grants. The checker always sees the project read-only and uses its own writable scratch directory.
+
+- **macOS:** the Seatbelt profile denies file reads and execution by default, then allows named trees and exact files. It grants metadata access to ancestors for traversal and access to the root directory itself for the dynamic loader, not recursive access to `/` or `/System`. The OS shared library cache, standard binaries and libraries remain available.
+- **Linux:** `/usr/bin/bwrap` starts with an empty root, a private process namespace and fresh `/proc` and `/dev`. Tack mounts the workspace with the existing write restrictions, binds only listed runtime resources and grants read-only, and remounts the root read-only. It does not mount the host root, home or temporary tree. With `--allow-host`, the relay gets the proxy socket, not its parent directory.
+- **Runtime:** the list includes core commands, libraries, selected loader, locale, DNS and TLS resources, and the exact Tack/Bun executable. Running from source additionally exposes Tack's `src/` tree, not the enclosing checkout. Being on `PATH` does not grant file access.
+
+`--allow-read DIR` is repeatable. Use an existing directory outside the workspace, absolute or relative to `--workspace`. Tack resolves it at startup and records the canonical path in `run_start.sandbox.allowed_read`. It rejects a home or its ancestors, overlaps with protected state or the writable workspace, and system pseudo-filesystems. The grant includes **all** contents of that tree, including future files, for all sandboxed tools. It cannot enable writes or networking. Grant only the smallest necessary tree, e.g. an external dependency or an MCP server's install directory. Recovery requires fresh grants and logs them. Dropping a grant doesn't erase content already in a transcript, log or saved result.
 
 **Only you can loosen it.**
 - The model can ask to run one command outside the sandbox, with a reason. You approve by typing `yes` and Enter as separate keystrokes; a paste never approves, and anything else denies. Unattended runs deny unless started with `--approve-unsandboxed`.
@@ -33,13 +45,13 @@ Tack's claim is that the model **can't escape** its sandbox, **can't lie** about
 - Each gets a clean environment with only the secrets it names.
 - Extensions load only from `~/.config/tack/extensions`, never from the workspace.
 
-**The file tools follow the same rules,** even under `--sandbox none`: `read` and `edit` refuse Tack's config, credential files, the log and the transcript.
+**With the OS sandbox explicitly off, the workspace read boundary is off too.** Direct file-tool path checks still refuse private Tack state and known credential locations, and refuse writes to the transcript and log. These checks alone do not confine shell commands or recursive tools.
 
 **Text can't drive your terminal.** Escape sequences, control characters and text-direction overrides are removed from everything the model and tools write before it's shown. A reply can't write your clipboard, paint a fake approval prompt or hide a link's target.
 
 ## What is not enforced
 
-- **Reading everything else.** Hiding works from a list of known credential locations. Any other file you can read, such as documents or other projects, the model can read too, and what it reads goes to the model provider. A credential kept somewhere unusual isn't hidden. For untrusted work, run Tack as a user, or in a container, without access to files it shouldn't see.
+- **Secrets inside permitted trees.** This is a path policy, not content classification. A project `.env`, a copy or hard link already in a readable tree, a mounted directory inside it, or a secret in an unrecognized location inside a grant can be read. Choose the workspace and grants accordingly. Runtime files and their installation paths must be trustworthy; the sandbox is not a defense against another host process replacing them. Names or metadata for path traversal may be visible. For stronger separation, use a dedicated user or VM.
 - **Credentials with ordinary names.** The environment filter goes by name and known value patterns, so a secret in a variable like `MY_APP_CONFIG` with an unrecognized format still gets through. Start Tack from a clean environment for untrusted work.
 - **The provider.** Everything in the context is sent to the model provider you chose.
 - **The Gemini CLI itself** (`--provider gemini-sub`). It runs as you, outside the sandbox, because it needs your Google sign-in and the network. Tack switches off all of its own tools, hooks, extensions, skills and tool discovery through system settings that override yours, runs it from a private empty folder so a workspace's `.gemini` settings don't apply, and allows it only Tack's MCP server, behind a token. That relies on the CLI honouring those settings, checked against version 0.73.0; a CLI that ignored them could act outside Tack's sandbox and log.

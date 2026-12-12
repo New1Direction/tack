@@ -1,10 +1,10 @@
-import { appendFileSync, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { constants, mkdirSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { requestsDir } from "./sandbox.ts";
 import type { PendingCut } from "./cache-policy.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { HEADER_RE, PIN_END, parseMeta, resultRefs, unescapeBody } from "./transcript.ts";
-import { readTranscript, replaceTranscript, withTranscriptLock } from "./transcript-file.ts";
+import { readRegularFile, readTranscript, replaceTranscript, withRegularFile, withTranscriptLock } from "./transcript-file.ts";
 
 interface Block {
   kind: "TOOL_CALL" | "TOOL_RESULT";
@@ -168,7 +168,8 @@ function requestCuts(path: string, ids: readonly string[], queue: string): strin
   const unknown = ids.find(id => !known.has(id));
   if (unknown) throw new Error("Unknown block ID: " + unknown);
   mkdirSync(dirname(queue), { recursive: true, mode: 0o700 });
-  appendFileSync(queue, ids.join("\n") + "\n");
+  withRegularFile(queue, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND,
+    fd => writeFileSync(fd, ids.join("\n") + "\n"));
   return `requested ${ids.length} cut(s). Before your next turn Tack applies each cut that pays for itself now ` +
     "(the tokens it removes, re-read every turn, cost more than rewriting the cached prompt after it). " +
     "The rest wait for the next task or an expired cache. Nothing is lost either way.\n";
@@ -182,7 +183,7 @@ export const tokensOf = (bytes: number) => Math.ceil(bytes / 4);
 /** The queued cuts that can still be made, with their sizes. IDs already cut or gone are dropped. */
 export function queuedCuts(queue: string, transcriptPath: string): PendingCut[] {
   if (!existsSync(queue)) return [];
-  const ids = new Set(readFileSync(queue, "utf8").split("\n").filter(Boolean));
+  const ids = new Set(readRegularFile(queue).split("\n").filter(Boolean));
   const path = resolve(transcriptPath);
   return withTranscriptLock(path, () => {
     const text = readTranscript(path);
@@ -199,6 +200,6 @@ export function applyCuts(transcriptPath: string, ids: readonly string[]): strin
 
 /** Replaces the queue with the given IDs, or removes it when there are none. */
 export function setQueue(queue: string, ids: readonly string[]): void {
-  if (ids.length) writeFileSync(queue, ids.join("\n") + "\n");
+  if (ids.length) replaceTranscript(queue, ids.join("\n") + "\n");
   else rmSync(queue, { force: true });
 }

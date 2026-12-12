@@ -18,7 +18,8 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { dirname, join } from "node:path";
 import { isolatedEnv, isolatedSpec, parseSecretNames } from "./extensions.ts";
 import type { ExecutionLog } from "./log.ts";
-import { configDir } from "./paths.ts";
+import { canonical, configDir } from "./paths.ts";
+import { readRegularFile } from "./transcript-file.ts";
 import { killGroup } from "./proc.ts";
 import { requestsDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import { readSecrets } from "./secrets.ts";
@@ -268,7 +269,7 @@ export class McpBroker {
     private readonly approve?: (request: EscapeRequest) => Promise<EscapeDecision>,
   ) {
     for (const [name, config] of Object.entries(configs)) this.servers.set(name, new McpServer(name, config, run));
-    this.dir = mcpRequests(log.dir);
+    this.dir = mcpRequests(canonical(log.dir));
   }
 
   /** Called just before a tool call is sent to a server; a throw stops the call. Set by the run for its journal. */
@@ -278,6 +279,7 @@ export class McpBroker {
   isStarted(name: string): boolean { return !!this.servers.get(name)?.started; }
 
   start(): void {
+    if (canonical(this.dir) !== this.dir) throw new Error("Unsafe sandbox MCP directory");
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.timer = setInterval(() => void this.poll(), POLL_MS);
     this.timer.unref?.();
@@ -300,7 +302,7 @@ export class McpBroker {
         const path = join(this.dir, file);
         let request: McpRequest;
         try {
-          request = JSON.parse(readFileSync(path, "utf8"));
+          request = JSON.parse(readRegularFile(path));
         } catch {
           continue; // still being written
         } finally {
@@ -308,8 +310,9 @@ export class McpBroker {
         }
         const reply = await this.handle(request);
         const out = join(this.dir, `${id}.reply.json`);
-        writeFileSync(out + ".part", JSON.stringify(reply));
-        renameSync(out + ".part", out);
+        const tmp = join(this.dir, `${randomUUID()}.part`);
+        writeFileSync(tmp, JSON.stringify(reply), { flag: "wx" });
+        renameSync(tmp, out);
       }
     } finally {
       this.busy = false;

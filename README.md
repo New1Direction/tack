@@ -2,7 +2,7 @@
 
 **A terminal coding agent, in the spirit of [pi](https://github.com/earendil-works/pi), that can't escape, can't lie about what it did, and can forget without losing anything.**
 
-Tack works in your repository in a chat or on a single task. Every command it runs is in an OS sandbox that's on by default (`sandbox-exec` on macOS, bubblewrap on Linux), so it can write only to the workspace and reaches the network only if you allow it. Everything it does goes into a sealed, hash-chained log that the model can't change and that you check with `tack verify`. And Tack manages the model's context itself: old tool output can be cut down to a pointer into the log, and the harness, not the model, decides when a cut pays for itself.
+Tack works in your repository in a chat or on a single task. Every command it runs is in an OS sandbox that's on by default (`sandbox-exec` on macOS, bubblewrap on Linux), so it reads project files rather than your whole computer, writes only in the workspace and reaches the network only if you allow it. Everything it does goes into a sealed, hash-chained log that the model can't change and that you check with `tack verify`. And Tack manages the model's context itself: old tool output can be cut down to a pointer into the log, and the harness, not the model, decides when a cut pays for itself.
 
 - **Providers:** the Anthropic and OpenAI APIs, a ChatGPT subscription, a Gemini plan, Google Gemini, OpenRouter, and 21 more (Groq, DeepSeek, Fireworks, Vercel AI Gateway, MiniMax, Together, Cerebras and others) with per-model prices and prompt caching.
 - **Sessions:** resume or branch any past run in a new run; the parent's log stays sealed and `tack verify` checks the whole chain.
@@ -16,7 +16,7 @@ Tack works in your repository in a chat or on a single task. Every command it ru
 
 ## Install
 
-Tack runs on macOS and Linux. On Linux, install bubblewrap to enable shell sandboxing ([get bubblewrap](https://github.com/containers/bubblewrap)).
+Tack runs on macOS and Linux. On Linux, install bubblewrap at `/usr/bin/bwrap` for sandboxing ([get bubblewrap](https://github.com/containers/bubblewrap)).
 
 With [Bun](https://bun.com/) installed, one command puts `tack` on your `PATH`:
 
@@ -204,7 +204,7 @@ tack recover last
 - Before each model call and tool call, Tack writes what it's about to do to a recovery journal, and the result before anything depends on it. Recovery restores the transcript as the interrupted request saw it, reuses saved model answers and tool results, and continues.
 - **Nothing that may have run is repeated automatically.** Reads and searches run again; an edit is checked against the file's hash before and after; a command that never started runs; a command that started but whose result wasn't saved stops recovery with **outcome unknown**, naming the call. You decide: `--resolve t3.c0=skip` (continue; the model is told the outcome is unknown) or `--resolve t3.c0=rerun` (run it again, accepting a possible duplicate).
 - `--on-unknown halt|skip|retry` at the start of a run sets that answer for bash and MCP calls in advance (default `halt`). It's recorded in the log and can't be changed by `tack recover`.
-- Permissions are never carried over: `--network`, `--allow-host`, `--keep-env`, `--approve-unsandboxed` and `--sandbox` must be passed to `tack recover` again, and approvals are asked again. A run started with `--sandbox none` needs `--recover-unsandboxed`.
+- Permissions are never carried over: `--network`, `--allow-host`, `--allow-read`, `--keep-env`, `--approve-unsandboxed` and `--sandbox` must be passed to `tack recover` again, and approvals are asked again. A run started with `--sandbox none` needs `--recover-unsandboxed`.
 - Recovery uses the original workspace, even when you run `tack recover last -w /path/to/project` from elsewhere. A moved or copied run cannot be recovered in a different workspace.
 - Only one process can own a run. Any surviving command or background child blocks replay, even if its parent shell already returned. `--kill-orphans` stops the group and checks that it exited. An unfinished call still has an unknown outcome.
 - Ctrl-C ends a run and seals it. SIGTERM and SIGHUP (shutdown, closed terminal) leave it recoverable.
@@ -262,6 +262,14 @@ With `upload-log: "true"` the action uploads `.harness/runs` (transcript and sea
 
 What the sandbox, the sealed log and the other protections guarantee, and where each one stops, is in [SECURITY.md](SECURITY.md).
 
+The default sandbox reads only the workspace, essential system and runtime paths, and directories you explicitly share. It does not expose your other projects, documents, Claude Code or Codex sessions. To share an external library or a tool installation, pass `--allow-read` once per directory:
+
+```sh
+tack -w ./app --allow-read ../shared-lib --allow-read /opt/example-sdk "Run the tests"
+```
+
+Paths are relative to the workspace unless absolute. Choose existing directories separate from the workspace; a home directory or a grant overlapping protected credentials or Tack state is refused. Grants are **read-only**, also apply to images, extensions, MCP servers and checks, and do not enable networking. Re-grant them on `tack recover`. A tool on `PATH` or a symlinked dependency outside the workspace may need a grant for its actual installation directory. Keep secrets out of the project and granted directories: anything read can reach the model provider.
+
 Network is off by default. `--network` turns it all on; `--allow-host` allows only the hosts you list, for example to install packages:
 
 ```sh
@@ -275,7 +283,7 @@ Inside the sandbox, package-manager caches (npm, pip, Yarn, Bun, Go, uv and anyt
 
 The model's commands can't read credential files in your home folder (`~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles, keychains and similar) and don't get credential-looking environment variables such as `GITHUB_TOKEN`. `--keep-env NAME` passes one variable through when a task needs it.
 
-Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata, home tool installations and the execution log are read-only. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](src/sandbox.ts)
+Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata and the execution log are read-only. Protected home tool installations are not writable. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](src/sandbox.ts)
 
 While the sandbox is on, the model can ask to run one command outside it with the `bash_outside_sandbox` tool, giving a reason. In a chat, Tack shows the command and reason and waits: type `yes` and press Enter to approve that one command. Anything else denies it, including Enter alone, Esc or pasted text. Unattended runs deny every request unless started with `--approve-unsandboxed`. The log records each request and decision before anything runs.
 

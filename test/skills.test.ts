@@ -56,6 +56,26 @@ test("skills are copied read-only with a hash; bad ones are skipped with a reaso
   expect(again.skills.find((s) => s.name === "lint")!.sha256).toBe(r.skills.find((s) => s.name === "lint")!.sha256);
 });
 
+test("project skills cannot copy private state into the readable run directory", () => {
+  const ws = tmpWorkspace(), project = workspaceSkillsDir(ws), dest = join(tmpWorkspace(), "skills");
+  const configured = process.env.CODEX_HOME;
+  try {
+    const dir = skill(project, "sample", "name: sample\ndescription: A project skill");
+    skill(project, "ordinary", "name: ordinary\ndescription: A safe sibling");
+    process.env.CODEX_HOME = join(dir, "private");
+    mkdirSync(process.env.CODEX_HOME);
+    writeFileSync(join(process.env.CODEX_HOME, "data"), "synthetic");
+    const result = installSkills(ws, dest);
+    expect(result.skills.filter(s => s.source === "workspace").map(s => s.name)).toEqual(["ordinary"]);
+    expect(result.skipped.find(s => s.path === "workspace:sample")?.reason).toContain("protected");
+    process.env.CODEX_HOME = project;
+    expect(installSkills(ws, join(tmpWorkspace(), "skills")).skills.some(s => s.source === "workspace")).toBe(false);
+  } finally {
+    if (configured === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = configured;
+  }
+});
+
 test("the index lists names and descriptions only, under 50 tokens per skill", () => {
   const long = "word ".repeat(200);
   const ws = tmpWorkspace();

@@ -461,7 +461,8 @@ export class ToolRuntime extends FileTools {
         case "cut": {
           const list = call.arguments.list === true;
           const ids = Array.isArray(call.arguments.blocks) ? call.arguments.blocks.map(String) : [];
-          output = cutCommand(list ? ["--list"] : ids, this.env);
+          // Block IDs are data, not options for the host-side CLI.
+          output = cutCommand(list ? ["--list"] : ["--", ...ids], this.env);
           break;
         }
         case "read":
@@ -544,8 +545,8 @@ export class ToolRuntime extends FileTools {
   editPlan(call: ToolCall): { path: string; before: string; after: string; output: string } | null {
     try {
       const p = this.resolvePath(this.str(call.arguments, "path", true)!);
-      checkPath(this.sandbox, p, true);
-      const current = readTarget(p);
+      const target = checkPath(this.sandbox, p, true);
+      const current = readTarget(target);
       const plan = planEdit(p, current, this.str(call.arguments, "new_text", true)!, this.str(call.arguments, "old_text", false), call.arguments.replace_all === true);
       return { path: p, before: targetHash(current), after: sha256(plan.content), output: plan.output };
     } catch {

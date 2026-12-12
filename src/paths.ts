@@ -41,6 +41,7 @@ const CREDENTIAL_PATHS = [
   ".yarnrc.yml", ".gem/credentials", ".cargo/credentials", ".cargo/credentials.toml", ".terraform.d/credentials.tfrc.json",
   ".config/gh", ".config/gcloud", ".config/git/credentials", ".config/hub", ".config/op", ".config/doctl",
   ".config/heroku", ".config/netlify", ".config/vercel", ".config/fly", ".fly", ".wrangler", ".config/.wrangler",
+  ".claude", ".claude.json", ".codex", ".gemini", ".config/claude", ".config/codex",
   ".password-store", ".local/share/keyrings", ".mozilla", ".config/google-chrome", ".config/chromium",
   ".config/BraveSoftware", ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history",
   "Library/Keychains", "Library/Cookies", "Library/Application Support/Google/Chrome",
@@ -49,7 +50,9 @@ const CREDENTIAL_PATHS = [
 ];
 
 export function credentialPaths(): string[] {
-  return [...new Set(homePaths().flatMap(home => CREDENTIAL_PATHS.map(rel => canonical(join(home, rel)))))];
+  const paths = homePaths().flatMap(home => CREDENTIAL_PATHS.map(rel => join(home, rel)));
+  for (const dir of [process.env.CLAUDE_CONFIG_DIR, process.env.CODEX_HOME]) if (dir) paths.push(dir);
+  return [...new Set(paths.map(p => canonical(p)))];
 }
 
 /** Everything the model must not read: Tack's private config and credential locations. */

@@ -243,9 +243,28 @@ test("--on-unknown is fixed at run start: recover refuses to change it, and the 
   expect(bad.stderr).toContain("halt, skip or retry");
 }, SLOW);
 
+ts("pending reads use only grants explicitly given to recovery", async () => {
+  const shared = mkdtempSync(join(tmpdir(), "tack-shared-"));
+  const path = join(shared, "data");
+  writeFileSync(path, "GRANTED-MARKER");
+  for (const regrant of [false, true]) {
+    const args = ["--allow-read", shared];
+    const c = await crashed("model.after-save:1", args, [[{ name: "read", input: { path } }]]);
+    try {
+      expect((await c.recover(regrant ? args : [])).code).toBe(0);
+      const entries = logOf(c.ws);
+      expect(entries.find(e => e.event === "recovery")!.allowed_read).toHaveLength(regrant ? 1 : 0);
+      const result = entries.find(e => e.event === "tool_exec")!;
+      expect(result.is_error).toBe(!regrant);
+      expect(String(result.output).includes("GRANTED-MARKER")).toBe(regrant);
+    } finally { c.mock.stop(); }
+  }
+}, SLOW);
+
 ts("an MCP call is journaled before it is sent, and a halt names it", async () => {
   const config = mkdtempSync(join(tmpdir(), "tack-durable-mcp-"));
-  const server = join(config, "mock-mcp.js");
+  const ws = workspace();
+  const server = join(ws, "mock-mcp.js");
   writeFileSync(server, `
 let buf = "";
 process.stdin.setEncoding("utf8").on("data", (c) => { buf += c; let i;
@@ -257,7 +276,6 @@ process.stdin.setEncoding("utf8").on("data", (c) => { buf += c; let i;
   writeFileSync(join(config, "mcp.json"), JSON.stringify({ servers: { alpha: { command: ["bun", server], policy: "allow" } } }), { mode: 0o600 });
   const script = [[{ name: "bash", input: { command: `tack mcp alpha echo --json '{"text":"hi"}'` } }]];
   const env = { TACK_CONFIG_DIR: config };
-  const ws = workspace();
   const mock = startMock(script);
   const killed = await tack([...base(ws), ...sandboxArgs, TASK], envFor(mock.url, { ...env, TACK_CRASH_AT: "mcp.after-sent:1" }), ws);
   expect(killed.signal).toBe("SIGKILL");
