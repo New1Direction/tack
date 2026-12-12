@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.7.0
 
 ### Added
 
+- Tack now checks each request against the model's context window. Long sessions keep the pinned task, latest instructions and recent tool calls together. Use `--context-window` to set a limit for a custom endpoint.
+- The default sandbox restricts reads to the workspace and essential runtime paths. Use `--allow-read` to share additional directories.
 - Click to position the cursor in a draft or change the model and reasoning effort below the input box. Use `/effort` or `/reasoning` from the keyboard. Model selection checks the active account where supported, with GPT-6.3 Astra included in offline suggestions and cost estimates.
 - Chat has a searchable `/` menu. Use `/model` to switch models while keeping context, `/help` for commands and shortcuts, `/compact` for an on-demand summary and `/clear` to start a fresh run. Unknown commands stay local.
 - **Gemini plan** (`--provider gemini-sub`) runs the official Gemini CLI with your existing sign-in. Tack never reads or copies your Google credentials. The CLI runs in a private, empty directory with its own tools, hooks, extensions, skills and tool discovery disabled. A token-protected local MCP server routes tool calls through Tack's sandbox and execution log.
@@ -13,6 +15,7 @@
 
 ### Fixed
 
+- Recovery stops when a command was released but its result is missing, even if power was lost before the command left any evidence. Tack refuses to release a command if the journal cannot be fully synced.
 - Recovery verifies the original workspace and waits for every surviving command group to exit, including background jobs from completed calls.
 - Cuts and branches share run-qualified IDs. Cuts use net byte savings, and the read tool can page through long execution log entries.
 - Tack skips summaries after the cost or turn limit. Explicit provider refusals fail unattended runs and preserve the provider’s explanation.

@@ -169,8 +169,9 @@ function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, kill
       settleable = true;
       if (!released) verdict = { kind: "rerun", why: "the command was never released past its start gate, so it never ran" };
       else if (killed.includes(op)) why = "its process group was still running and was killed by --kill-orphans; it may have taken partial effect";
-      else if (!existsSync(rj.markerPath(op))) verdict = { kind: "rerun", why: "the gate was released but never started the command" };
-      else why = "the command started, and Tack stopped before its result was saved";
+      // A durable release is permission to start. Missing filesystem evidence
+      // after a power loss cannot establish that a command never ran.
+      else why = "the command was released and may have run, but no result was saved";
       const sent = rj.records.filter((r) => r.state === "sent" && r.op.startsWith(`${op}.mcp`));
       if (why && sent.length) why += `; it had sent ${sent.map((r) => `MCP ${String(r.server)} ${String(r.tool)}`).join(", ")}`;
     } else why = `${call.name} is an extension tool; nothing is known about its effects`;
@@ -275,7 +276,7 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   const fromLogState = fromLog(log, beforeTurn, meta.model as string, rates ?? undefined, !!meta.extended_ttl,
     waiting ? last.log_seq as number : undefined);
   const selection = requested.findLast(r => r.state === "waiting");
-  const active = selection ? { ...meta, model: selection.model, provider: selection.provider,
+  const active = selection ? { ...meta, model: selection.model, provider: selection.provider, contextWindow: selection.contextWindow,
     values: { ...meta.values as Values, provider: selection.provider, model: selection.model,
       price: selection.price, "cache-ttl": selection.cacheTtl, effort: selection.effort } } : meta;
   const replaySummary = (journal.find(`t${turn}.x`, "answered")?.n ?? -1) > (last?.n ?? -1);

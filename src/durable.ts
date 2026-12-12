@@ -101,7 +101,7 @@ export class RunJournal {
   get records(): readonly JournalRecord[] { return this.journal.records; }
 
   /**
-   * Saves the transcript exactly as the coming model request will see it, then records the request.
+   * Saves the full transcript from which the bounded request is built, then records the request.
    * The previous checkpoint is kept until this record is on disk.
    */
   checkpoint(turn: number, transcriptPath: string, log: ExecutionLog, attempt: number): void {
@@ -110,7 +110,7 @@ export class RunJournal {
 
   /** The user changed the chat between requests. Recovery must wait here, without calling a model. */
   waiting(turn: number, transcriptPath: string, log: ExecutionLog, selection: {
-    provider: string; model: string; price?: string; cacheTtl: string; effort?: string;
+    provider: string; model: string; price?: string; cacheTtl: string; effort?: string; contextWindow: number;
   }): void {
     const name = `checkpoint-${turn}-${this.records.length}.md`;
     this.saveCheckpoint(name, transcriptPath, log, `t${turn}.chat`, "waiting", { turn, ...selection });
@@ -133,13 +133,6 @@ export class RunJournal {
 
   record(op: string, state: string, data: Record<string, unknown> = {}, sync: SyncLevel = "data"): JournalRecord {
     return this.journal.append(op, state, data, sync);
-  }
-
-  /** Where the bash gate marks that a command actually started. */
-  markerPath(op: string): string {
-    const ops = join(this.dir, "ops");
-    if (!existsSync(ops)) mkdirSync(ops, { mode: 0o700 });
-    return join(ops, `${op}.started`);
   }
 
   /** After the run is sealed: the raw recovery data is no longer needed. */

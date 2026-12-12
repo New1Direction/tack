@@ -11,6 +11,7 @@ import { estimateTurnsLeft, pastRunTurns } from "./turns-left.ts";
 import { applyCuts, cutCommand, cutQueuePath, largestBlocks, queuedCuts, setQueue } from "./cut.ts";
 import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
 import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } from "./compact.ts";
+import { ContextLimit, contextBudget, estimateRequest, fitRequest, isOverflow, requiredReplay } from "./context-window.ts";
 import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
@@ -101,7 +102,7 @@ Options
   --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub or gemini-sub)
   --max-time <minutes>   Default 120
   --bash-timeout <ms>    Default bash timeout. Default 120000
-  --max-tokens <n>       Output token cap per reply (claude-api). Default 32000
+  --max-tokens <n>       Reserve per reply, capped where supported. Default up to 32000 or 1/4 of the window
   --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
   --allow-read DIR       Also allow read-only access to this directory (relative to workspace; repeatable)
@@ -117,6 +118,7 @@ Options
   --cut-turns-left <n>   Turns left assumed by the cut check. Default: the lower of turns so far and the median left in earlier runs here
   --cache-ttl <ttl>      Prompt cache lifetime: claude-api 5m (default) | 1h; openai-api 30m (default) | 12h
   --drop-thinking        At each new chat message, stop replaying earlier turns' reasoning when that pays for itself (off by default)
+  --context-window <n>   Override context capacity in tokens for this run (default: discovered, catalog or 128000)
   --compact-at <tokens>  Once context reaches this, summarize older turns and keep the last quarter of it (at most 20k tokens)
   --network              Enable tool network access (default off)
   --no-shell             Only read and edit (plus a cut tool): no bash, search or commands outside the sandbox
@@ -221,6 +223,7 @@ async function main(): Promise<number> {
       "no-mcp": { type: "boolean" },
       plain: { type: "boolean" },
       "compact-at": { type: "string" },
+      "context-window": { type: "string" },
       network: { type: "boolean" },
       "no-shell": { type: "boolean" },
       "approve-unsandboxed": { type: "boolean" },
@@ -454,7 +457,14 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   if (!["halt", "skip", "retry"].includes(onUnknown)) throw new Error(`--on-unknown must be halt, skip or retry, got "${onUnknown}"`);
   const maxTimeMs = num(values["max-time"] as string, "max-time", 120) * 60_000;
   const bashTimeoutMs = Math.floor(num(values["bash-timeout"] as string, "bash-timeout", 120_000));
-  const maxTokens = Math.floor(num(values["max-tokens"] as string, "max-tokens", 32_000));
+  const outputCap = values["max-tokens"] === undefined ? undefined : num(values["max-tokens"] as string, "max-tokens", 0);
+  const windowOverride = values["context-window"] === undefined ? undefined : num(values["context-window"] as string, "context-window", 0);
+  const budgetFor = (name: string, id: string) => {
+    const saved = recovered?.meta;
+    const previous = saved?.provider === name && saved.model === id ? saved.contextWindow as number | undefined : undefined;
+    return contextBudget(name, id, outputCap, windowOverride, account?.contextWindow(name, id) ?? previous);
+  };
+  let budget = budgetFor(providerName, model);
   const maxResultChars = Math.floor(num(values["max-result-chars"] as string, "max-result-chars", 20_000));
   const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
   const plan = recovered ? recovered.meta.acceptance as Acceptance | undefined
@@ -563,7 +573,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   mcp?.start();
   let progress: CommandProgress | undefined;
   const connect = (name: string, id: string, ttl: CacheTtl) => createProvider(name, id, {
-    maxTokens,
+    maxTokens: budgetFor(name, id).output,
     baseUrl: values["base-url"] as string | undefined,
     cacheTtl: ttl,
     runId,
@@ -614,7 +624,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     ...(session ? { message: task, parent: parentRecord(session) } : {}),
     sandbox: { requested, mode: spec.mode, kind: spec.kind, network: spec.network, allowed_hosts: allowHosts, allowed_read: allowRead,
       escape: chat?.approve ? "ask" : values["approve-unsandboxed"] ? "approve_all" : "deny", shell },
-    limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens, maxResultChars },
+    limits: { maxTurns, maxCost, maxTimeMs, bashTimeoutMs, maxTokens: budget.output, contextWindow: budget.window, maxResultChars },
     cut: values["no-cut"] ? "off" : { timing, turns_left: fixedTurnsLeft ?? "estimated" },
     drop_thinking: !!values["drop-thinking"],
     project_instructions: values["no-project-instructions"] ? "off" : project.files,
@@ -634,7 +644,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   if (prepare && !recovered) await prepare(transcript, runtime, log);
   // The recovery journal: everything a later `tack recover` needs, written before Tack acts on it.
   const rj = recovered?.rj ?? RunJournal.start(runId, {
-    acceptance: plan,
+    acceptance: plan, contextWindow: budget.window,
     version: await version(), workspace, run_dir: runDir, task: session ? session.parent.task : task, chat: !!chat,
     values: Object.fromEntries(Object.entries(values).filter(([k]) => !["resume", "branch", "at", "task-file"].includes(k))),
     model, provider: providerName, price: priceOverride ?? null, extended_ttl: extendedTtl(cacheTtl),
@@ -753,7 +763,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   const stop = (reason: string, message: string): number => {
     emit({type:"Failed",msg:message});
     chat?.close();
-    finish(reason);
+    finish(reason, reason === "context_limit" ? { error: message } : {});
     err(`[harness] stopped: ${message}`);
     out(`Run stopped by the runtime: ${message}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
     return 2;
@@ -783,8 +793,12 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
         let answer: { text: string; usage: Usage; stopReason?: string };
         if (saved) answer = saved as unknown as typeof answer;
         else {
+          const input: Message[] = [{ role: "user", content: [{ type: "text", text: head }] }];
+          if (estimateRequest(SUMMARY_PROMPT, input, []) > budget.input) {
+            throw new ContextLimit("Summary input exceeds the context budget. Automatic windowing will keep the original transcript.");
+          }
           rj.record(op, "requested", { turn });
-          const r = await provider.call(SUMMARY_PROMPT, [{ role: "user", content: [{ type: "text", text: head }] }], [], effort);
+          const r = await provider.call(SUMMARY_PROMPT, input, [], effort);
           crashPoint("compaction.after-call");
           answer = { text: r.text, usage: r.usage, stopReason: r.stopReason };
           rj.record(op, "answered", { turn, ...answer });
@@ -878,7 +892,6 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     crashPoint(`tool.after-intent`);
     const gated = cls === "effect" || cls === "escape";
     const raw = await runtime.perform(call, gated ? {
-      marker: rj.markerPath(op),
       release: (pgid) => { rj.record(op, "released", { pgid, at: Date.now() }, "full"); crashPoint("tool.after-release"); },
     } : undefined);
     crashPoint(`tool.before-done`);
@@ -917,14 +930,42 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       // Older journals also classified Anthropic refusals as a normal end.
       return saved.rawStopReason === "refusal" ? { ...saved, stopReason: "refusal" } : saved;
     }
-    const attempt = rj.records.filter((r) => r.op === op && r.state === "requested").length + 1;
+    const retry = rj.journal.find(op, "context_retry");
+    const learned = rj.records.findLast(r => r.state === "context_retry" && r.model === model && r.provider === providerName);
+    const limit = Math.min(budget.input, Number(learned?.limit ?? budget.input));
+    const fit = (cap: number, smaller: boolean) => {
+      const view = fitRequest(systemPrompt, messages, runtime.definitions, cap);
+      if (view.messages !== messages) {
+        const detail = { turn, window: budget.window, input_limit: cap, estimated_before: view.before,
+          estimated_after: view.after, omitted_rounds: view.omitted, shortened_results: view.shortened };
+        logOnce(smaller ? op + ".retry" : op, { event: "context_window", ...detail });
+        chat?.activity(`Fitted context to ~${view.after} tokens. Full transcript retained.`);
+      }
+      return view;
+    };
+    let view = fit(limit, !!retry);
+    const attempt = rj.records.filter(r => r.op === op && r.state === "requested").length + 1;
     rj.checkpoint(turn, transcript.path, log, attempt);
     crashPoint("model.before-call");
-    const resp = await provider.call(systemPrompt, messages, runtime.definitions, effort, {
+    const call = () => provider.call(systemPrompt, view.messages, runtime.definitions, effort, {
       onTokens: (tokens_delta) => { crashPoint("model.streaming"); emit({ type: "Streaming", tokens_delta }); },
       onText: (delta) => chat?.replyDelta?.(delta),
       onRestart: () => chat?.replyReset?.(),
     });
+    let resp: ModelResponse;
+    try { resp = await call(); }
+    catch (error) {
+      if (retry || !isOverflow(error)) throw error;
+      // Only an explicit rejection can be retried. Record the smaller budget
+      // before the retry so a crash cannot grant another reduction attempt.
+      const smaller = Math.floor(view.after * 0.7);
+      view = fit(smaller, true);
+      rj.record(op, "context_retry", { turn, limit: smaller, model, provider: providerName });
+      logOnce(op, { event: "context_retry", turn, input_limit: smaller });
+      chat?.replyReset?.();
+      resp = await call();
+    }
+    if (view.messages !== messages) resp = { ...resp, providerOutput: requiredReplay(resp.providerOutput) };
     crashPoint("model.after-call");
     const kept = resp.stopReason === "max_tokens" && resp.toolCalls.length ? resp.toolCalls.slice(0, -1) : resp.toolCalls;
     const keyed = resp.stopReason === "end" && kept.length && resp.providerOutput;
@@ -1007,7 +1048,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
         const result = await compact(turn, contextTokens(resp.usage), Math.min(compactAt ?? size, size), true);
         updateMeter();
         if (rj.journal.find(`t${turn}.x`, "answered")) rj.waiting(turn, transcript.path, log, {
-          provider: providerName, model, price: values.price as string | undefined, cacheTtl, effort,
+          provider: providerName, model, price: values.price as string | undefined, cacheTtl, effort, contextWindow: budget.window,
         });
         return result;
       };
@@ -1020,7 +1061,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
           if (value === effort) return;
           log.append({ event: "effort_change", turn, provider: providerName, model, effort: value ?? "default", by: "user" });
           rj.waiting(turn, transcript.path, log, {
-            provider: providerName, model, price: values.price as string | undefined, cacheTtl, effort: value,
+            provider: providerName, model, price: values.price as string | undefined, cacheTtl, effort: value, contextWindow: budget.window,
           });
           values.effort = effort = value;
         },
@@ -1031,13 +1072,16 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
             try {
               rj.record(`t${turn}.d`, "reasoning_dropped", { turn: turn + 1 });
               log.append({ event: "model_change", from, ...next, turn, cache_ttl: config.cacheTtl, effort: nextEffort, by: "user" });
-              rj.waiting(turn, transcript.path, log, { ...next, cacheTtl: config.cacheTtl, effort: nextEffort });
+              rj.waiting(turn, transcript.path, log, {
+                ...next, cacheTtl: config.cacheTtl, effort: nextEffort, contextWindow: budgetFor(next.provider, next.model).window,
+              });
             } catch (e) {
               candidate.close?.();
               throw e;
             }
             provider.close?.();
             provider = candidate;
+            budget = budgetFor(next.provider, next.model);
             ({ providerName, model, priceOverride, isSub, cacheTtl, knownPrice } = config);
           });
           values.effort = effort = nextEffort;
@@ -1091,7 +1135,6 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     rj.record(op, "checking", { turn });
     emit({ type: "ToolStart", name: "check", args_short: "" });
     check = await runCheck(workspace, plan, Math.min(bashTimeoutMs, remaining()), {
-      marker: rj.markerPath(op),
       release: pgid => {
         checkGroup = pgid;
         rj.record(op, "released", { pgid, at: Date.now() }, "full");
@@ -1200,7 +1243,11 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const messages = loadContext(turn, replaying);
     let resp: ModelResponse;
     try { resp = await askModel(turn, op, replaying, messages); }
-    catch (e) { return providerFailed(turn, e); }
+    catch (e) {
+      if (e instanceof ContextLimit) return stop("context_limit", e.message);
+      if (isOverflow(e)) return stop("context_limit", "The provider rejected the reduced request. Set a smaller --context-window or shorten the input.");
+      return providerFailed(turn, e);
+    }
     const { calls, notes } = recordAnswer(turn, op, resp);
     if (resp.stopReason === "refusal" || (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0)) {
       if (plan && resp.stopReason !== "refusal") {

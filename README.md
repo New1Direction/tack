@@ -111,6 +111,10 @@ After a resume, `r12` refers to this run. Earlier blocks appear as `r12@RUN` or 
 
 With `--no-shell`, the model can read a full log entry by passing the path to `execution.log.jsonl`, `offset` equal to the sequence number and `limit: 1` to `read`. If the response includes `next_column`, pass that number as `column` on the next read of the same entry.
 
+**Automatic context management** runs before each model call, even with `--no-cut`. Tack uses a window reported by the model picker, the bundled catalog or a working default of 128,000 tokens. For a local model with an 8K window, pass `--context-window 8192`. Tack reserves space for the reply (by default up to 32,000 tokens or a quarter of the window, whichever is smaller) and a 10% margin. The estimate includes instructions, tool definitions, images, reasoning and the newest tool results.
+
+If needed, Tack omits older complete rounds from the request and marks shortened tool results. It keeps the original task, latest user request and matching tool calls and results. This step leaves the transcript intact and costs no extra summary call. The log records `context_window` with the estimated sizes. If the endpoint explicitly rejects the context length, Tack tries a smaller request once and remembers the reduced budget for that model during this run. If essential input cannot fit, Tack stops with `context_limit`. Token counts are estimates, so set an explicit window when your endpoint has a smaller limit.
+
 `--cut-nudge` reminds the model once context reaches 40,000 tokens, listing the three largest blocks it has already seen and the exact command to cut them. It repeats after each further 30,000 tokens, at most three times. `--compact-at <tokens>` takes the other approach: past that size, Tack has the model summarize older turns and keeps the most recent quarter of that size (at most 20,000 tokens) as it was.
 
 When a cut takes effect is the harness's decision, not the model's. Inside a run, `tack cut` and the `cut` tool only record the request; before the next request Tack applies each cut that pays for itself now: `removed tokens × turns left × read price > tokens after the cut × (write price − read price)`, with prices per model as multiples of its input price (`src/pricing.ts`, with links to both providers' price pages) and turns left guessed low: the lower of the turns taken so far and the median turns earlier runs in this workspace still had at that point (`--cut-turns-left` sets it by hand). A cut near the end of the transcript usually pays; a deep one usually waits until the next task or until the cache has expired, when the rewrite costs nothing extra. `--cut-timing immediate` applies every cut at once (the eval uses this, to measure cutting itself) and `deferred` always waits. `--cache-ttl` picks the cache lifetime: `5m` or `1h` on claude-api, `30m` or `12h` on openai-api. The nudge lists only cuts that would apply now. These settings come from flags read once at startup; nothing the model runs inside the sandbox can change them.
@@ -202,7 +206,7 @@ tack recover last
 ```
 
 - Before each model call and tool call, Tack writes what it's about to do to a recovery journal, and the result before anything depends on it. Recovery restores the transcript as the interrupted request saw it, reuses saved model answers and tool results, and continues.
-- **Nothing that may have run is repeated automatically.** Reads and searches run again; an edit is checked against the file's hash before and after; a command that never started runs; a command that started but whose result wasn't saved stops recovery with **outcome unknown**, naming the call. You decide: `--resolve t3.c0=skip` (continue; the model is told the outcome is unknown) or `--resolve t3.c0=rerun` (run it again, accepting a possible duplicate).
+- **Recovery stops on uncertain commands by default.** Reads and searches run again. Tack checks edits against file hashes. A command can run automatically only if the journal proves it was never released. Once released, a command without a saved result has **outcome unknown**, even if power failed before the command began. Inspect the effects before choosing `--resolve t3.c0=skip` to continue or `--resolve t3.c0=rerun` to accept a possible duplicate.
 - `--on-unknown halt|skip|retry` at the start of a run sets that answer for bash and MCP calls in advance (default `halt`). It's recorded in the log and can't be changed by `tack recover`.
 - Permissions are never carried over: `--network`, `--allow-host`, `--allow-read`, `--keep-env`, `--approve-unsandboxed` and `--sandbox` must be passed to `tack recover` again, and approvals are asked again. A run started with `--sandbox none` needs `--recover-unsandboxed`.
 - Recovery uses the original workspace, even when you run `tack recover last -w /path/to/project` from elsewhere. A moved or copied run cannot be recovered in a different workspace.
@@ -246,7 +250,7 @@ The JSON `status` gives the overall outcome. The `reason` provides the detail. W
 The GitHub Action installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed.
 
 ```yaml
-- uses: New1Direction/tack@v0.6.0
+- uses: New1Direction/tack@v0.7.0
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   with:

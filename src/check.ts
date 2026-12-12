@@ -25,7 +25,7 @@ export function statusFor(reason: string) {
   switch (reason) {
     case "verified": return "verified";
     case "completed": return "unverified";
-    case "max_cost": case "max_turns": case "max_time": return "budget_exhausted";
+    case "max_cost": case "max_turns": case "max_time": case "context_limit": return "budget_exhausted";
     case "refusal": case "check_blocked": case "halted": return "blocked";
     default: return "failed";
   }

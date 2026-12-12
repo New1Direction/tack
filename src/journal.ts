@@ -28,6 +28,7 @@ export class JournalError extends Error {}
 export class Journal {
   readonly records: JournalRecord[] = [];
   private head = GENESIS;
+  private failed = false;
   private constructor(readonly path: string, private readonly fd: number) {}
 
   /** A new journal for a new run. Fails if one exists. */
@@ -73,16 +74,23 @@ export class Journal {
    * written before it. Other records use fsync: enough for a process kill, the fault that matters most.
    */
   append(op: string, state: string, data: Record<string, unknown> = {}, sync: SyncLevel = "data"): JournalRecord {
+    if (this.failed) throw new JournalError("journal write failed earlier, reopen the run with tack recover");
     const body = { n: this.records.length + 1, op, state, ts: new Date().toISOString(), ...data } as JournalRecord;
     const json = JSON.stringify(body);
     const hash = hashOf(this.head, json);
     const line = JSON.stringify({ ...body, prev: this.head, hash }) + "\n";
     crashPoint("journal.before-write");
-    writeSync(this.fd, line, null, "utf8");
+    // Never release a command after a short write. Leave a torn tail for open()
+    // to discard and fail the current operation before the gate receives go.
+    this.failed = true;
+    if (writeSync(this.fd, line, null, "utf8") !== Buffer.byteLength(line)) {
+      throw new JournalError("incomplete journal write");
+    }
     crashPoint("journal.before-sync");
     syncFd(this.fd, sync);
     this.records.push(body);
     this.head = hash;
+    this.failed = false;
     return body;
   }
 
