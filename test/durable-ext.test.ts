@@ -4,10 +4,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { counter, logOf, runDirOf, startMock, tack, TASK, workspace } from "./durable-harness.ts";
-import { hasLoopback, hasSandbox } from "./host.ts";
+import { hasSandbox } from "./host.ts";
 
 // Extensions only load with the OS sandbox, so these need it.
-const ts = hasLoopback && hasSandbox ? test : test.skip;
+const ts = hasSandbox ? test : test.skip;
 const SLOW = 120_000;
 
 /** An extension tool that increments a counter in the workspace: an effect Tack knows nothing about. */

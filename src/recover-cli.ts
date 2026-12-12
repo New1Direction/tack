@@ -22,7 +22,9 @@ export const HALTED = 3;
 const err = (s: string) => process.stderr.write(s + "\n");
 
 function exitFor(reason: string): number {
-  return reason === "completed" ? 0 : reason === "provider_error" ? 1 : 2;
+  if (reason === "verified" || reason === "completed") return 0;
+  if (reason === "interrupted") return 130;
+  return ["max_time", "max_cost", "max_turns"].includes(reason) ? 2 : 1;
 }
 
 /** Parses repeated --resolve op=skip|rerun. */
@@ -36,13 +38,17 @@ export function parseResolve(raw: string[]): Map<string, string> {
   return m;
 }
 
-/** The run was sealing when it stopped: finish exactly that, with its original reason. */
-function finalize(r: Recovered): number {
-  const reason = String(r.rj.journal.latest("end")!.reason);
+type Report = (result: Record<string, unknown>) => void;
+
+/** The run was sealing when it stopped. Preserve the committed outcome. */
+function finalize(r: Recovered, report: Report): number {
+  const end = r.rj.journal.latest("end")!;
+  const reason = String(end.reason);
   if (r.log.opSeq("end", "run_end") === undefined) {
-    r.log.append({ event: "run_end", op: "end", reason, finished_by_recovery: true, ...r.report });
+    r.log.append({ event: "run_end", op: "end", reason, status: end.status, check: end.check, finished_by_recovery: true, ...r.report });
   }
   r.log.seal();
+  report((end.outcome as Record<string, unknown> | undefined) ?? { reason, run_id: r.runId, log: r.log.path });
   r.rj.discard();
   err(`[tack] run ${r.runId} had already ended (${reason}); its log is now sealed.`);
   return exitFor(reason);
@@ -71,7 +77,7 @@ function discard(runDir: string, runId: string): number {
   return 0;
 }
 
-export async function recoverCli(values: Values, ref: string | undefined, version: string, run: RunFn): Promise<number> {
+export async function recoverCli(values: Values, ref: string | undefined, version: string, run: RunFn, report: Report): Promise<number> {
   const workspace = canonical(resolve((values.workspace as string | undefined) ?? "."));
   sweepRecovery();
   if (!ref) {
@@ -97,7 +103,9 @@ export async function recoverCli(values: Values, ref: string | undefined, versio
     lock.release();
     const end = readFileSync(sealedLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>).find((e) => e.event === "run_end");
     err(`[tack] run ${runId} had already finished and been sealed; its leftover recovery data is deleted.`);
-    return exitFor(String(end?.reason ?? "completed"));
+    const reason = String(end?.reason ?? "unknown");
+    report({ reason, check: end?.check, run_id: runId, log: sealedLog });
+    return exitFor(reason);
   }
 
   let prepared;
@@ -112,7 +120,7 @@ export async function recoverCli(values: Values, ref: string | undefined, versio
     err(`[tack] ${e.message}`);
     return HALTED;
   }
-  if ("finalize" in prepared) return finalize(prepared.finalize);
+  if ("finalize" in prepared) return finalize(prepared.finalize, report);
   const r = prepared.recovered;
   const isChat = !!r.meta.chat;
   if (isChat && !(process.stdin.isTTY && process.stdout.isTTY)) {
@@ -121,6 +129,8 @@ export async function recoverCli(values: Values, ref: string | undefined, versio
     return HALTED;
   }
   const { values: v, dropped } = recoveryValues(r.meta.values as Values, values);
+  // The original -w may be relative or omitted. prepareRecovery verified the absolute path.
+  v.workspace = String(r.meta.workspace);
   // A /sandbox off from the chat is a permission too: the recovered run starts with the sandbox on.
   if (isChat && sandboxWasOff(r.log)) dropped.push("sandbox-off-in-chat");
   if (!existsSync(join(runDir, "transcript.md"))) err(`[tack] transcript missing; restoring it from the checkpoint`);

@@ -178,7 +178,8 @@ function toResponse(data: AnthropicMessage): ModelResponse {
   const stopReason =
     raw === "max_tokens" || raw === "model_context_window_exceeded"
       ? "max_tokens"
-      : ["end_turn", "tool_use", "stop_sequence", "refusal"].includes(raw)
+      : raw === "refusal" ? "refusal"
+      : ["end_turn", "tool_use", "stop_sequence"].includes(raw)
         ? "end"
         : "other";
   const u = data.usage ?? {};

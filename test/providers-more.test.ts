@@ -1,4 +1,5 @@
 /** Gemini (native API) and the Anthropic-format catalog providers: OpenRouter, Fireworks, MiniMax, Vercel. */
+import { serveMock } from "./mock-transport.ts";
 import { afterAll, expect, test } from "bun:test";
 import { CATALOG, catalogModel } from "../src/providers/catalog.ts";
 import { applyGeminiChunk, geminiResponse, toGeminiContents } from "../src/providers/gemini.ts";
@@ -7,6 +8,7 @@ import { ChatCompletionsProvider } from "../src/providers/chat-completions.ts";
 import { GeminiProvider } from "../src/providers/gemini.ts";
 import { createProvider, defaultModel } from "../src/providers/index.ts";
 import { anthropicServer, chatServer } from "./mock-apis.ts";
+import { fixtureSandbox } from "./host.ts";
 import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: (() => void)[] = [];
@@ -79,14 +81,13 @@ test("gemini: streamed text joins, signatures and thoughts are kept apart from t
   expect(r.stopReason).toBe("end");
   expect(r.providerOutput?.[0]?.parts).toHaveLength(2);
   expect(geminiResponse({ ...s, finish: "MAX_TOKENS" }).stopReason).toBe("max_tokens");
-  expect(geminiResponse({ ...s, finish: "SAFETY" }).stopReason).toBe("other");
+  expect(geminiResponse({ ...s, finish: "SAFETY" }).stopReason).toBe("refusal");
 });
 
 /** A Gemini API mock: checks the key header and the request shape, streams scripted parts as SSE. */
 function geminiServer(script: (turn: number, body: Json) => Json[]) {
   const rec = { bodies: [] as Json[], errors: [] as string[], paths: [] as string[] };
-  const server = Bun.serve({
-    hostname: "127.0.0.1", port: 0,
+  const server = serveMock({
     async fetch(req) {
       const url = new URL(req.url);
       rec.paths.push(url.pathname + url.search);
@@ -102,7 +103,7 @@ function geminiServer(script: (turn: number, body: Json) => Json[]) {
       return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, rec, stop: () => server.stop(true) };
+  return { url: server.url, rec, stop: server.stop };
 }
 
 test("gemini: a full run with a tool call, the thought signature echoed back, and cost from the catalog", async () => {
@@ -114,7 +115,7 @@ test("gemini: a full run with a tool call, the thought signature echoed back, an
     return [{ text: "Done." }];
   });
   stops.push(api.stop);
-  const r = await runCli(["--provider", "gemini", "--base-url", api.url, "--json", "-w", ws, "say hi"], { GEMINI_API_KEY: "test-key" }, ws);
+  const r = await runCli([...fixtureSandbox, "--provider", "gemini", "--base-url", api.url, "--json", "-w", ws, "say hi"], { GEMINI_API_KEY: "test-key" }, ws);
   expect(api.rec.errors).toEqual([]);
   expect(r.code).toBe(0);
   const outcome = outcomeOf(r);
@@ -133,7 +134,7 @@ test("an Anthropic-format model on OpenRouter runs through the Messages API with
     ? { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "bash", input: { command: "echo or-ok" } }] }
     : { stop_reason: "end_turn", content: [{ type: "text", text: "Finished." }] });
   stops.push(api.stop);
-  const r = await runCli(["--provider", "openrouter", "--model", "anthropic/claude-fable-5", "--base-url", api.url, "--json", "-w", ws, "go"],
+  const r = await runCli([...fixtureSandbox, "--provider", "openrouter", "--model", "anthropic/claude-fable-5", "--base-url", api.url, "--json", "-w", ws, "go"],
     { OPENROUTER_API_KEY: "test-key" }, ws);
   expect(api.rec.errors).toEqual([]);
   expect(r.code).toBe(0);
@@ -147,7 +148,7 @@ test("a Chat Completions model on OpenRouter still goes to /chat/completions", a
   const ws = tmpWorkspace("tack-openrouter-chat-");
   const api = chatServer(() => ({ content: "Chat ok." }));
   stops.push(api.stop);
-  const r = await runCli(["--provider", "openrouter", "--base-url", api.url, "--json", "-w", ws, "go"], { OPENROUTER_API_KEY: "test-key" }, ws);
+  const r = await runCli([...fixtureSandbox, "--provider", "openrouter", "--base-url", api.url, "--json", "-w", ws, "go"], { OPENROUTER_API_KEY: "test-key" }, ws);
   expect(api.rec.errors).toEqual([]);
   expect(outcomeOf(r).result).toBe("Chat ok.");
   expect(api.rec.bodies[0]!.model).toBe("~anthropic/claude-sonnet-latest");

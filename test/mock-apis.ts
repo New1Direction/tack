@@ -3,6 +3,7 @@
  * request shapes the real APIs reject, so a passing e2e run means the harness
  * produced valid requests every turn.
  */
+import { serveMock } from "./mock-transport.ts";
 import { createHash } from "node:crypto";
 
 type Json = Record<string, any>;
@@ -68,9 +69,7 @@ export interface Recorded {
 
 export function anthropicServer(script: (turn: number, body: Json) => Json): { url: string; rec: Recorded; stop: () => void } {
   const rec: Recorded = { bodies: [], errors: [] };
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const server = serveMock({
     async fetch(req) {
       if (req.headers.get("x-api-key") !== "test-key") return new Response("bad key", { status: 401 });
       const body = (await req.json()) as Json;
@@ -93,7 +92,7 @@ export function anthropicServer(script: (turn: number, body: Json) => Json): { u
       }
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, rec, stop: () => server.stop(true) };
+  return { url: server.url, rec, stop: server.stop };
 }
 
 /** The event sequence the Messages API streams for a whole message: text and tool input arrive in small pieces. */
@@ -155,9 +154,7 @@ export function responsesServer(opts: {
 }): { url: string; rec: Recorded & { unauthorized: number }; stop: () => void } {
   const rec = { bodies: [] as Json[], errors: [] as string[], unauthorized: 0 };
   let dropped = false;
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const server = serveMock({
     async fetch(req) {
       if (!opts.token(req.headers.get("authorization"))) {
         rec.unauthorized++;
@@ -183,7 +180,7 @@ export function responsesServer(opts: {
       return sse([{ type: "response.created", response: {} }, { type: "response.output_text.delta", delta: "x" }, completed]);
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, rec, stop: () => server.stop(true) };
+  return { url: server.url, rec, stop: server.stop };
 }
 
 function jwt(claims: Json): string {
@@ -299,9 +296,7 @@ export function validateChat(body: Json): string | null {
 export function chatServer(script: (turn: number, body: Json) => ChatTurn, key = "test-key"): { url: string; rec: Recorded & { headers: Headers[] }; stop: () => void } {
   const rec = { bodies: [] as Json[], errors: [] as string[], headers: [] as Headers[] };
   const enc = new TextEncoder();
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+  const server = serveMock({
     async fetch(req) {
       if (new URL(req.url).pathname !== "/v1/chat/completions") return new Response("not found", { status: 404 });
       if (req.headers.get("authorization") !== `Bearer ${key}`) return new Response("bad key", { status: 401 });
@@ -334,5 +329,5 @@ export function chatServer(script: (turn: number, body: Json) => ChatTurn, key =
       return new Response(stream, { headers: { "content-type": "text/event-stream" } });
     },
   });
-  return { url: `http://127.0.0.1:${server.port}/v1`, rec, stop: () => server.stop(true) };
+  return { url: server.url + "/v1", rec, stop: server.stop };
 }

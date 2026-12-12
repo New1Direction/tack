@@ -1,4 +1,5 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { hasLoopback } from "./host.ts";
 import { connect } from "node:net";
 import { hostAllowed, NetProxy, parseHostRule, type NetEvent } from "../src/net-proxy.ts";
 
@@ -21,12 +22,18 @@ test("allow-list rules: exact hosts, subdomain wildcards, ports", () => {
 });
 
 // A local upstream, listed by IP (local addresses are only allowed that way).
-const upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => new Response(`upstream saw ${new URL(r.url).pathname}`) });
-const upstreamPort = upstream.port!;
+const proxyTest = test.skipIf(!hasLoopback);
 const events: NetEvent[] = [];
-const proxy = new NetProxy(["127.0.0.1:" + upstreamPort, "localhost:" + upstreamPort].map(parseHostRule), (e) => events.push(e));
-const endpoint = await proxy.start(false);
-afterAll(() => { proxy.stop(); upstream.stop(); });
+let upstreamPort: number, endpoint: Awaited<ReturnType<NetProxy["start"]>>;
+let upstream: ReturnType<typeof Bun.serve> | undefined, proxy: NetProxy | undefined;
+beforeAll(async () => {
+  if (!hasLoopback) return;
+  upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => new Response(`upstream saw ${new URL(r.url).pathname}`) });
+  upstreamPort = upstream.port!;
+  proxy = new NetProxy(["127.0.0.1:" + upstreamPort, "localhost:" + upstreamPort].map(parseHostRule), (e) => events.push(e));
+  endpoint = await proxy.start(false);
+});
+afterAll(() => { proxy?.stop(); upstream?.stop(); });
 
 /** Sends raw bytes to the proxy and returns everything it answers. */
 function raw(request: string): Promise<string> {
@@ -44,19 +51,19 @@ function raw(request: string): Promise<string> {
   });
 }
 
-test("plain HTTP to an allowed host goes through; the request is rewritten to origin form", async () => {
+proxyTest("plain HTTP to an allowed host goes through; the request is rewritten to origin form", async () => {
   const r = await raw(`GET http://127.0.0.1:${upstreamPort}/hello?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: x\r\n\r\n`);
   expect(r).toContain("200 OK");
   expect(r).toContain("upstream saw /hello");
 });
 
-test("CONNECT to an allowed host opens a tunnel", async () => {
+proxyTest("CONNECT to an allowed host opens a tunnel", async () => {
   const r = await raw(`CONNECT 127.0.0.1:${upstreamPort} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
   expect(r).toContain("200 Connection Established");
   expect(r).toContain("upstream saw /tunneled");
 });
 
-test("hosts not on the list, other ports and names that resolve to local addresses are refused and logged", async () => {
+proxyTest("hosts not on the list, other ports and names that resolve to local addresses are refused and logged", async () => {
   events.length = 0;
   expect(await raw(`CONNECT example.invalid:443 HTTP/1.1\r\n\r\n`)).toContain("403 Forbidden");
   expect(await raw(`CONNECT 127.0.0.1:${upstreamPort + 1} HTTP/1.1\r\n\r\n`)).toContain("not on the allow-list");
@@ -66,7 +73,7 @@ test("hosts not on the list, other ports and names that resolve to local address
   expect(events.map((e) => [e.host, e.allowed])).toEqual([["example.invalid", false], ["127.0.0.1", false], ["localhost", false]]);
 });
 
-test("a socket-file endpoint works too (what Linux uses)", async () => {
+proxyTest("a socket-file endpoint works too (what Linux uses)", async () => {
   const p = new NetProxy([parseHostRule("127.0.0.1:" + upstreamPort)], () => {});
   const ep = await p.start(true);
   try {

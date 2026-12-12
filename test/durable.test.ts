@@ -1,11 +1,9 @@
 import { expect, test } from "bun:test";
 import { scenario, counter, effects, logFacts, journalOf, FINAL } from "./durable-harness.ts";
-import { hasLoopback } from "./host.ts";
 
-const t = hasLoopback ? test : test.skip;
 const SLOW = 120_000;
 
-t("key test: a bash increment killed before its result is saved runs once; two recoveries halt with outcome unknown", async () => {
+test("key test: a bash increment killed before its result is saved runs once; two recoveries halt with outcome unknown", async () => {
   // t1.c0 is the increment of A; die after it ran, before its result is journaled.
   const o = await scenario({ crashAt: "tool.before-done:1", haltAttempts: 2 });
   expect(o.end).toBe("halted");
@@ -19,7 +17,7 @@ t("key test: a bash increment killed before its result is saved runs once; two r
   expect(o.invalidRequests).toBe(0);
 }, SLOW);
 
-t("a halted run continues after --resolve skip, and the increment still ran once", async () => {
+test("a halted run continues after --resolve skip, and the increment still ran once", async () => {
   const o = await scenario({ crashAt: "tool.before-done:1", resolve: "skip" });
   expect(o.end).toBe("completed");
   expect(counter(o.ws, "A")).toBe(1);
@@ -29,21 +27,21 @@ t("a halted run continues after --resolve skip, and the increment still ran once
   expect(journalOf(o.ws)).toEqual([]); // raw journal deleted after sealing
 }, SLOW);
 
-t("a bash call killed before its gate released never ran, so recovery runs it with no human", async () => {
+test("a bash call killed before its gate released never ran, so recovery runs it with no human", async () => {
   const o = await scenario({ crashAt: "tool.after-intent:1" });
   expect(o.end).toBe("completed");
   expect(counter(o.ws, "A")).toBe(1);
   expect(effects(o.ws)).toEqual(["A", "B"]);
 }, SLOW);
 
-t("a model answer saved before the kill is never requested again", async () => {
+test("a model answer saved before the kill is never requested again", async () => {
   const o = await scenario({ crashAt: "model.after-save:2" });
   expect(o.end).toBe("completed");
   expect(o.repeatedRecorded).toBe(0);
   expect(effects(o.ws)).toEqual(["A", "B"]);
 }, SLOW);
 
-t("an uninterrupted run seals, deletes its journal and answers the final text", async () => {
+test("an uninterrupted run seals, deletes its journal and answers the final text", async () => {
   const o = await scenario({});
   expect(o.end).toBe("completed");
   expect(o.procs[0]!.stdout).toContain(FINAL);

@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cutAtTurn, parseBranchPoint, resolveRun } from "../src/session.ts";
 import { anthropicServer } from "./mock-apis.ts";
+import { fixtureSandbox } from "./host.ts";
 import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: Array<() => void> = [];
@@ -71,12 +72,12 @@ test("resume continues a run in a new run, records its parent and never changes 
   // Arrange: a finished parent run
   const ws = tmpWorkspace("tack-resume-");
   const first = scripted(["echo parent-step"]);
-  const parent = outcomeOf(await runCli(["--provider", "claude-api", "--json", "-w", ws, "original task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
+  const parent = outcomeOf(await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "-w", ws, "original task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
   const parentBytes = readFileSync(parent.log, "utf8");
 
   // Act
   const second = scripted([]);
-  const r = await runCli(["--provider", "claude-api", "--json", "--resume", "last", "-w", ws, "follow-up question"], { ...ENV, ANTHROPIC_BASE_URL: second.url }, ws);
+  const r = await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "--resume", "last", "-w", ws, "follow-up question"], { ...ENV, ANTHROPIC_BASE_URL: second.url }, ws);
 
   // Assert
   expect(r.code).toBe(0);
@@ -102,11 +103,11 @@ test("resume continues a run in a new run, records its parent and never changes 
 test("a branch copies the transcript only up to the named turn", async () => {
   const ws = tmpWorkspace("tack-branch-");
   const first = scripted(["echo turn-one", "echo turn-two"]);
-  const parent = outcomeOf(await runCli(["--provider", "claude-api", "--json", "-w", ws, "two steps"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
+  const parent = outcomeOf(await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "-w", ws, "two steps"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
   const seqs = readLog(parent.log).filter((e) => e.event === "tool_exec").map((e) => e.seq as number);
 
   const second = scripted([]);
-  const r = await runCli(["--provider", "claude-api", "--json", "--branch", parent.run_id.slice(-8), "--at", `c${seqs[0]}`, "-w", ws, "try another way"],
+  const r = await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "--branch", parent.run_id.slice(-8), "--at", `c${seqs[0]}`, "-w", ws, "try another way"],
     { ...ENV, ANTHROPIC_BASE_URL: second.url }, ws);
 
   expect(r.code).toBe(0);
@@ -120,9 +121,9 @@ test("a branch copies the transcript only up to the named turn", async () => {
 test("a changed parent log is caught: resume refuses it and verify fails through the child", async () => {
   const ws = tmpWorkspace("tack-tamper-");
   const first = scripted(["echo honest"]);
-  const parent = outcomeOf(await runCli(["--provider", "claude-api", "--json", "-w", ws, "task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
+  const parent = outcomeOf(await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "-w", ws, "task"], { ...ENV, ANTHROPIC_BASE_URL: first.url }, ws));
   const second = scripted([]);
-  const child = outcomeOf(await runCli(["--provider", "claude-api", "--json", "--resume", "last", "-w", ws, "more"], { ...ENV, ANTHROPIC_BASE_URL: second.url }, ws));
+  const child = outcomeOf(await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "--resume", "last", "-w", ws, "more"], { ...ENV, ANTHROPIC_BASE_URL: second.url }, ws));
 
   chmodSync(parent.log, 0o644);
   writeFileSync(parent.log, readFileSync(parent.log, "utf8").replace("honest", "edited"));
@@ -132,7 +133,7 @@ test("a changed parent log is caught: resume refuses it and verify fails through
   expect(verify.stdout).toMatch(new RegExp(`parent ${parent.run_id}: FAIL`));
 
   const third = scripted([]);
-  const refused = await runCli(["--provider", "claude-api", "--resume", parent.run_id, "-w", ws, "again"], { ...ENV, ANTHROPIC_BASE_URL: third.url }, ws);
+  const refused = await runCli([...fixtureSandbox, "--provider", "claude-api", "--resume", parent.run_id, "-w", ws, "again"], { ...ENV, ANTHROPIC_BASE_URL: third.url }, ws);
   expect(refused.code).toBe(1);
   expect(refused.stderr).toContain("its log does not verify");
   expect(third.rec.bodies).toHaveLength(0);

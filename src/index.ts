@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
 import { VERSION } from "./version.ts";
+import { acceptance, checkFeedback, runCheck, statusFor, type Acceptance, type CheckResult } from "./check.ts";
 import { instructionsSection, loadProjectInstructions } from "./project-instructions.ts";
 import { migrateConfig } from "./config-migrate.ts";
 import { decideDropThinking } from "./thinking.ts";
@@ -8,7 +9,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync
 import { join, resolve } from "node:path";
 import { cacheCosts, cacheTtlsFor, CUT_TIMINGS, cutPaysNow, decideCuts, extendedTtl, type CacheTtl, type CutTiming } from "./cache-policy.ts";
 import { estimateTurnsLeft, pastRunTurns } from "./turns-left.ts";
-import { applyCuts, cutCommand, cutQueuePath, largestBlocks, queuedCuts, setQueue, tokensOf } from "./cut.ts";
+import { applyCuts, cutCommand, cutQueuePath, largestBlocks, queuedCuts, setQueue } from "./cut.ts";
 import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
 import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } from "./compact.ts";
 import { CommandProgress } from "./anim/command.ts";
@@ -50,8 +51,8 @@ Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enfo
 The execution log is read-only and records every tool call and its full result; the latest run note in your context gives its path${shell ? ' (in commands, "$TACK_LOG")' : ""}. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
 Your context is kept in the transcript file that note names. It is read-only to you; Tack writes it. The task block at the top is pinned. The execution log remains independent of context changes. To view an image, write ${IMAGE_PART_SYNTAX} in your reply.
 ${!cutEnabled ? '' : shell
-    ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Recover originals with jq from "$TACK_LOG".'
-    : 'For room or focus, use the cut tool: {"list": true} shows blocks (chars, estimated suffix tokens), {"blocks": ["r8", "c12"]} cuts them. Batch recent large results. Deep cuts rebuild any cached suffix. Recover originals by reading the execution log.'}
+    ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Use jq on "$TACK_LOG" for this run. For cN@RUN or rN@RUN use entry N in that earlier run’s log.'
+    : 'For room or focus, use the cut tool: {"list": true} shows blocks (chars, estimated suffix tokens), {"blocks": ["r8", "c12"]} cuts them. Batch recent large results. Deep cuts rebuild any cached suffix. For cN@RUN or rN@RUN use the earlier run’s log. Read full log entries with offset=seq and limit=1. Pass next_column as column for later pages.'}
 After each turn, a meter reports turn, context size, tokens, cost and elapsed time.
 ${interactive
     ? "You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
@@ -89,6 +90,8 @@ Options
                          Supported levels depend on the model. Omit for the provider default.
   -w, --workspace <dir>  Default: current directory
   --task-file <path>     Read the task from a file instead of the arguments
+  --check <command>      Require a passing read-only sandboxed check before success (unattended)
+  --check-file <path>    Pin a workspace file by hash before the task starts (repeatable, requires --check)
   --max-turns <n>        Default 100
   --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub)
   --max-time <minutes>   Default 120
@@ -163,8 +166,8 @@ async function main(): Promise<number> {
     return secretCli(Bun.argv.slice(3));
   }
   if (Bun.argv[2] === "__file-tool") {
-    const { name, arguments: args } = JSON.parse(await Bun.stdin.text());
-    process.stdout.write(await new FileTools(process.cwd()).fileCall(name, args));
+    const { name, arguments: args, pageLimit } = JSON.parse(await Bun.stdin.text());
+    process.stdout.write(await new FileTools(process.cwd(), pageLimit).fileCall(name, args));
     return 0;
   }
   // Move old settings only from a top-level command: never from tack cut or file tools run inside a sandbox,
@@ -186,6 +189,8 @@ async function main(): Promise<number> {
       effort: { type: "string" },
       workspace: { type: "string", short: "w" },
       "task-file": { type: "string" },
+      check: { type: "string" },
+      "check-file": { type: "string", multiple: true },
       "max-turns": { type: "string" },
       "max-cost": { type: "string" },
       "on-unknown": { type: "string" },
@@ -276,8 +281,11 @@ async function main(): Promise<number> {
     return 0;
   }
   if (cmd === "recover" && positionals.length <= 2) {
+    if (values.check !== undefined || values["check-file"]) throw new Error("Recovery uses the original checks. Start a new run to change them.");
     const { recoverCli } = await import("./recover-cli.ts");
-    return recoverCli(values, arg, VERSION, run);
+    const code = await recoverCli(values, arg, VERSION, run, result => { outcome = result; });
+    if (code === 3) outcome ??= { reason: "halted" };
+    return code;
   }
   if (positionals.length <= 2 && cmd === "verify") {
     // Never start a run from a verify with a missing or empty path.
@@ -301,6 +309,7 @@ async function main(): Promise<number> {
   if (session) err(`[tack] continuing run ${session.parent.runId}${session.at === null ? "" : ` up to the turn of r${session.at}`}`);
 
   if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
+    if (values.check !== undefined || values["check-file"]) throw new Error("--check needs an unattended task");
     const name = (values.provider ?? "claude-api") as ProviderName;
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
     const chat = await openChatView(resolve(values.workspace ?? "."), values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
@@ -391,6 +400,11 @@ export async function run(values: Values, task: string, chat?: Chat,
   const isSub = providerName === "chatgpt-sub";
 
   const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
+  const plan = recovered ? recovered.meta.acceptance as Acceptance | undefined
+    : acceptance(workspace, values.check as string | undefined, values["check-file"] as string[] | undefined);
+  if (plan && (chat || requested === "none" || values["approve-unsandboxed"])) {
+    throw new Error("--check requires an unattended run with the OS sandbox enabled and no unsandboxed commands");
+  }
   if (!["workspace", "log", "none"].includes(requested)) throw new Error("--sandbox must be workspace, log or none");
   if (values.network && values["no-network"]) throw new Error("Conflicting network options");
   if (requested === "none" && !values.network) throw new Error("--sandbox none requires --network");
@@ -434,6 +448,11 @@ export async function run(values: Values, task: string, chat?: Chat,
   // A recovered run keeps the skill copies it started with; its prompt is the recorded one.
   const skills = values["no-skills"] || recovered ? { skills: [], skipped: [] } : installSkills(workspace, join(runDir, "skills"));
   if (!recovered) transcript.appendNotes([runNote(runId, log.path, transcript.path, skills.skills.length ? join(runDir, "skills") : undefined)]);
+  if (plan && !recovered) transcript.appendNotes([
+    "Before accepting a final reply Tack will run this read-only check without network access: " +
+    JSON.stringify(plan.command) + ". Fix failures when reported. Leave these pinned files unchanged: " +
+    JSON.stringify(plan.files.map(f => f.path)),
+  ]);
   if (session) transcript.appendUser(task);
   const warnings: string[] = [];
   if (values["no-cut"] && values["cut-nudge"]) throw new Error("--cut-nudge requires cut to be enabled");
@@ -500,6 +519,11 @@ export async function run(values: Values, task: string, chat?: Chat,
   if (recovered) {
     // The tools must be exactly the ones the model was given; otherwise the environment or permissions changed.
     const was = (recovered.meta.tools as ToolDefinition[]);
+    // Older v0.6 journals predate paging. Rebuild their original schema before
+    // comparing every tool, and keep sending that same schema for the run.
+    const previous = was.find(d => d.name === "read")?.input_schema.properties as Record<string, unknown> | undefined;
+    const current = runtime.definitions.find(d => d.name === "read")?.input_schema.properties as Record<string, unknown> | undefined;
+    if (previous && current && !Object.hasOwn(previous, "column")) delete current.column;
     const diff = [...new Set([...was, ...runtime.definitions].map((d) => d.name))].filter((n) =>
       JSON.stringify(was.find((d) => d.name === n)) !== JSON.stringify(runtime.definitions.find((d) => d.name === n)));
     if (diff.length) {
@@ -513,6 +537,7 @@ export async function run(values: Values, task: string, chat?: Chat,
 
   if (!recovered) log.append({
     event: "run_start",
+    acceptance: plan,
     run_id: runId,
     on_unknown: onUnknown,
     env_removed: runtime.removedEnv,
@@ -544,6 +569,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   if (prepare && !recovered) await prepare(transcript, runtime, log);
   // The recovery journal: everything a later `tack recover` needs, written before Tack acts on it.
   const rj = recovered?.rj ?? RunJournal.start(runId, {
+    acceptance: plan,
     version: VERSION, workspace, run_dir: runDir, task: session ? session.parent.task : task, chat: !!chat,
     values: Object.fromEntries(Object.entries(values).filter(([k]) => !["resume", "branch", "at", "task-file"].includes(k))),
     model, provider: providerName, price: priceOverride ?? null, extended_ttl: extendedTtl(cacheTtl),
@@ -573,6 +599,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   const emit = (event: AnimEvent) => chat ? chat.event(event) : progress?.event(event);
   const total: Usage = recovered ? { ...recovered.restore.total } : emptyUsage();
   let cost = recovered?.restore.cost ?? 0;
+  const atCostLimit = () => !isSub && knownPrice && cost >= maxCost;
   let missingCacheReads = recovered?.restore.missingCacheReads ?? 0;
   const unaccountedCalls = recovered?.restore.unaccountedCalls ?? 0;
   for (const [key, output] of recovered?.restore.outputs ?? []) transcript.restoreOutput(key, output);
@@ -580,20 +607,28 @@ export async function run(values: Values, task: string, chat?: Chat,
   const logOnce = (op: string, event: Record<string, unknown> & { event: string }): number =>
     log.opSeq(op, event.event) ?? log.append({ ...event, op });
   let stopping = false;
+  let check: CheckResult | undefined;
+  let checkGroup: number | undefined;
+  const cancelCheck = () => {
+    if (checkGroup) try { process.kill(-checkGroup, "SIGKILL"); } catch { /* already gone */ }
+  };
 
   const finish = (reason: string, extra: Record<string, unknown> = {}) => {
+    cancelCheck();
     progress?.close();
     mcp?.stop();
     proxy?.stop();
     const killed = runtime.cleanup();
     const intact = log.verifyNow();
-    outcome = { run_id: runId, reason, turns: extra.turn ?? lastTurn, cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
+    const status = statusFor(reason);
+    const evidence = check && { passed: check.passed, exit_code: check.exit_code, duration_ms: check.duration_ms, timed_out: check.timed_out };
+    outcome = { run_id: runId, reason, status, check: evidence, turns: extra.turn ?? lastTurn, cost_usd: knownPrice ? Number(cost.toFixed(6)) : null,
       result: finalText, error: extra.error ?? null, log_intact: intact, transcript: transcript.path, log: log.path };
-    rj.record("end", "finishing", { reason });
+    rj.record("end", "finishing", { reason, status, check: evidence, outcome });
     crashPoint("finish.before-run-end");
     logOnce("end", {
       event: "run_end",
-      reason,
+      reason, status, check: evidence,
       ...(unaccountedCalls ? { model_calls_unaccounted: unaccountedCalls, cost_is_lower_bound: true } : {}),
       killed_process_groups: killed,
       totals: total,
@@ -625,6 +660,7 @@ export async function run(values: Values, task: string, chat?: Chat,
   };
   /** SIGTERM and SIGHUP (a shutdown, a closed terminal) leave the run unsealed for tack recover. */
   const onSuspend = (sig: string) => {
+    cancelCheck();
     if (stopping) process.exit(sig === "SIGHUP" ? 129 : 143);
     stopping = true;
     chat?.close();
@@ -666,17 +702,19 @@ export async function run(values: Values, task: string, chat?: Chat,
     try {
       const done = await compactTranscript(transcript.path, keepRecentTokens(threshold) * BYTES_PER_TOKEN, async (head) => {
         const saved = rj.journal.find(op, "answered");
-        let text: string, usage: Usage;
-        if (saved) ({ text, usage } = saved as unknown as { text: string; usage: Usage });
+        let answer: { text: string; usage: Usage; stopReason?: string };
+        if (saved) answer = saved as unknown as typeof answer;
         else {
           rj.record(op, "requested", { turn });
           const r = await provider.call(SUMMARY_PROMPT, [{ role: "user", content: [{ type: "text", text: head }] }], [], effort);
           crashPoint("compaction.after-call");
-          rj.record(op, "answered", { turn, text: r.text, usage: r.usage });
-          ({ text, usage } = r);
+          answer = { text: r.text, usage: r.usage, stopReason: r.stopReason };
+          rj.record(op, "answered", { turn, ...answer });
         }
+        const { text, usage } = answer;
         addUsage(usage);
         logOnce(op, { event: "compaction_call", turn, usage });
+        if (answer.stopReason === "refusal") throw new Error("Provider refused to summarize the context");
         return text;
       });
       crashPoint("compaction.after-replace");
@@ -791,7 +829,11 @@ export async function run(values: Values, task: string, chat?: Chat,
     emit({type:"Thinking"});
     lastCallAt = Date.now();
     taskStart = false;
-    if (answered) return answered.response as ModelResponse; // never ask for a response already saved
+    if (answered) {
+      const saved = answered.response as ModelResponse;
+      // Older journals also classified Anthropic refusals as a normal end.
+      return saved.rawStopReason === "refusal" ? { ...saved, stopReason: "refusal" } : saved;
+    }
     const attempt = rj.records.filter((r) => r.op === op && r.state === "requested").length + 1;
     rj.checkpoint(turn, transcript.path, log, attempt);
     crashPoint("model.before-call");
@@ -843,6 +885,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     });
     const notes: string[] = [];
     const calls = [...resp.toolCalls];
+    if (resp.stopReason === "refusal") calls.length = 0;
     if (resp.stopReason === "max_tokens" && calls.length) {
       // The last call may be cut off mid-arguments. Running half an edit is worse than running nothing.
       const cut = calls.pop()!;
@@ -859,19 +902,21 @@ export async function run(values: Values, task: string, chat?: Chat,
    * for the next message. Returns an exit code, or null when the chat continues with a new message.
    */
   const endOfAnswer = async (turn: number, resp: ModelResponse): Promise<number | null> => {
-    emit({type:"Done"});
+    const refused = resp.stopReason === "refusal";
+    emit(refused ? {type:"Failed", msg:"Provider refused the request"} : {type:"Done"});
+    const reply = resp.text.trim() || (refused ? "Provider refused the request." : "");
     if (chat) {
-      chat.reply(resp.text.trim());
+      chat.reply(reply);
       chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
     } else {
       progress?.close();
       err(`[meter] turn ${turn} | tokens in ${fmtTok(contextTokens(total))} out ${fmtTok(total.outputTokens)} | cost ${knownPrice ? costLabel() : "unknown"} | elapsed ${fmtDur(performance.now() - started)}`);
-      finalText = resp.text.trim();
+      finalText = reply;
       out(`${finalText}\n`);
     }
     if (chat) {
       if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
-      if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached`);
+      if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached`);
       const next = await readChatMessage(chat, (command) => {
         if (command === "status") return `Sandbox is ${runtime.sandboxOn ? "on" : "off"}.`;
         const on = command === "on";
@@ -887,10 +932,47 @@ export async function run(values: Values, task: string, chat?: Chat,
         return null;
       }
     }
-    finish("completed", { turn });
+    if (plan && !refused && !check?.passed) throw new Error("Missing a passing check");
+    finish(refused ? "refusal" : plan ? "verified" : "completed", { turn });
     finished = true;
     await progress?.landing();
-    return 0;
+    return refused ? 1 : 0;
+  };
+
+  /** A read-only check can be repeated after interruption. Never reuse a pass against a changed workspace. */
+  const verifyAnswer = async (turn: number): Promise<"pass" | "retry" | number> => {
+    if (!plan) return "pass";
+    const remaining = () => Math.floor(maxTimeMs - (performance.now() - started));
+    if (remaining() <= 0) return stop("max_time", "Time limit reached before verification");
+    const killed = runtime.cleanup();
+    const op = `t${turn}.v`;
+    rj.record(op, "checking", { turn });
+    emit({ type: "ToolStart", name: "check", args_short: "" });
+    check = await runCheck(workspace, plan, Math.min(bashTimeoutMs, remaining()), {
+      marker: rj.markerPath(op),
+      release: pgid => {
+        checkGroup = pgid;
+        rj.record(op, "released", { pgid, at: Date.now() }, "full");
+      },
+    });
+    checkGroup = undefined;
+    log.append({ event: "check", turn, op, killed_process_groups: killed, ...check });
+    crashPoint("check.after-result");
+    emit({ type: "ToolEnd", ok: check.passed });
+    progress?.message(`[check] ${check.passed ? "passed" : "failed"} in ${check.duration_ms}ms`);
+    if (remaining() <= 0) return stop("max_time", "Time limit reached during verification");
+    if (check.passed) return "pass";
+    if (!check.blocked) {
+      if (atCostLimit()) return stop("max_cost", "Cost limit reached with a failing check");
+      if (turn < maxTurns) {
+        transcript.appendUser(checkFeedback(check, maxResultChars));
+        return "retry";
+      }
+    }
+    const error = check.blocked ? "Could not run the required check" : "Required check failed";
+    finish(check.blocked ? "check_blocked" : "check_failed", { turn, error });
+    err(`[check] ${error}. See ${log.path}`);
+    return 1;
   };
 
   /** Runs the turn's tool calls in order, each as a durable operation. */
@@ -950,7 +1032,9 @@ export async function run(values: Values, task: string, chat?: Chat,
     for (const r of results) if (r.log_seq !== undefined) blockTurn.set(r.log_seq, turn);
     const contextNow = contextTokens(resp.usage);
     maybeNudge(turn, contextNow);
-    if (compactAt !== undefined && contextNow >= compactAt) await compact(turn, contextNow, compactAt);
+    if (compactAt !== undefined && contextNow >= compactAt && turn < maxTurns && !atCostLimit()) {
+      await compact(turn, contextNow, compactAt);
+    }
     if (chat) chat.meter(fmtTok(contextTokens(total) + total.outputTokens), knownPrice && !isSub ? `$${cost.toFixed(4)}` : "");
     else progress!.message(`[meter] ${meter}`);
   };
@@ -960,12 +1044,20 @@ export async function run(values: Values, task: string, chat?: Chat,
     if (performance.now() - started >= maxTimeMs) return stop("max_time", `time limit of ${fmtDur(maxTimeMs)} reached`);
     const replaying = !!recovered && turn === recovered.turn;
     const op = `t${turn}.m`;
+    if (atCostLimit() && !(replaying && rj.journal.find(op, "answered"))) {
+      return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
+    }
     const messages = loadContext(turn, replaying);
     let resp: ModelResponse;
     try { resp = await askModel(turn, op, replaying, messages); }
     catch (e) { return providerFailed(turn, e); }
     const { calls, notes } = recordAnswer(turn, op, resp);
-    if (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0) {
+    if (resp.stopReason === "refusal" || (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0)) {
+      if (plan && resp.stopReason !== "refusal") {
+        const verdict = await verifyAnswer(turn);
+        if (verdict === "retry") continue;
+        if (verdict !== "pass") return verdict;
+      }
       const code = await endOfAnswer(turn, resp);
       if (code === null) continue;
       return code;
@@ -975,7 +1067,7 @@ export async function run(values: Values, task: string, chat?: Chat,
     }
     const results = await runTools(turn, calls, resp);
     await afterTools(turn, resp, results, notes);
-    if (!isSub && knownPrice && cost >= maxCost) return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
+    if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached ($${cost.toFixed(4)})`);
   }
   return stop("max_turns", `turn limit of ${maxTurns} reached`);
 }
@@ -1003,7 +1095,8 @@ let jsonOutput = false;
 const out = (text: string) => (jsonOutput ? process.stderr : process.stdout).write(text);
 function printOutcome(exitCode: number): void {
   if (!jsonOutput) return;
-  process.stdout.write(JSON.stringify({ ...(outcome ?? { reason: "not_started" }), exit_code: exitCode }) + "\n");
+  const result = outcome ?? { reason: "not_started" };
+  process.stdout.write(JSON.stringify({ status: statusFor(String(result.reason)), ...result, exit_code: exitCode }) + "\n");
 }
 
 if (import.meta.main) {

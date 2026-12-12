@@ -1,14 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { hasSandbox } from "./host.ts";
 import { detectSandboxKind, type SandboxSpec } from "../src/sandbox.ts";
 import { sniffImage, Transcript } from "../src/transcript.ts";
 import { tmpWorkspace, writePng } from "./helpers.ts";
 
 const oldConfig = process.env.TACK_CONFIG_DIR;
 afterEach(() => { process.env.TACK_CONFIG_DIR = oldConfig; });
-
-const hasSandbox = detectSandboxKind() !== null;
 
 /** A run whose model reply carries an image tag; returns what the next request would show. */
 let runs = 0;

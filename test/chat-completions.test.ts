@@ -4,6 +4,7 @@ import { CATALOG, catalogRates } from "../src/providers/catalog.ts";
 import { applyChunk, ChatCompletionsProvider, finishResponse, toChatMessages } from "../src/providers/chat-completions.ts";
 import { createProvider, defaultModel, PROVIDERS } from "../src/providers/index.ts";
 import { chatServer } from "./mock-apis.ts";
+import { fixtureSandbox } from "./host.ts";
 import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
 const stops: Array<() => void> = [];
@@ -92,7 +93,7 @@ test("a full run on a catalog provider: tool call, reasoning replayed, cost from
   stops.push(api.stop);
 
   // Act
-  const r = await runCli(["--provider", "deepseek", "--model", "deepseek-flash", "--base-url", api.url, "--json", "-w", ws, "list files"], { DEEPSEEK_API_KEY: "test-key" }, ws);
+  const r = await runCli([...fixtureSandbox, "--provider", "deepseek", "--model", "deepseek-flash", "--base-url", api.url, "--json", "-w", ws, "list files"], { DEEPSEEK_API_KEY: "test-key" }, ws);
 
   // Assert
   expect(api.rec.errors).toEqual([]);

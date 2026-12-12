@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { installSkills, MAX_DESCRIPTION_CHARS, parseFrontMatter, personalSkillsDir, skillsSection, workspaceSkillsDir } from "../src/skills.ts";
-import { hasLoopback, hasSandbox } from "./host.ts";
+import { hasSandbox } from "./host.ts";
 import { anthropicServer } from "./mock-apis.ts";
 import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 
@@ -69,7 +69,7 @@ test("the index lists names and descriptions only, under 50 tokens per skill", (
   expect(skillsSection([])).toBe("");
 });
 
-test.skipIf(!hasLoopback)("a run lists skills, the model reads one, and can't change its copy", async () => {
+test.skipIf(!hasSandbox)("a run lists skills, the model reads one, and can't change its copy", async () => {
   // Arrange
   const ws = tmpWorkspace("tack-skills-e2e-");
   skill(workspaceSkillsDir(ws), "greet", "name: greet\ndescription: How to greet people", "SKILL-BODY-MARKER: say hello twice");
@@ -98,7 +98,7 @@ test.skipIf(!hasLoopback)("a run lists skills, the model reads one, and can't ch
   expect(system).not.toContain(skillsDir);
   expect(results[0]).toContain("SKILL-BODY-MARKER");
   expect(results[1]).toContain("Permission denied");
-  if (hasSandbox) expect(results[2]).not.toContain("WROTE");
+  expect(results[2]).not.toContain("WROTE");
   expect(readFileSync(`${skillsDir}/greet/SKILL.md`, "utf8")).toContain("say hello twice");
   expect(readFileSync(`${skillsDir}/greet/SKILL.md`, "utf8")).not.toContain("changed");
   const start = readLog(outcomeOf(r).log)[0]!;

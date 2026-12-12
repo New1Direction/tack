@@ -14,7 +14,8 @@ import { recoveryDir } from "../src/journal.ts";
 import { ExecutionLog } from "../src/log.ts";
 import { validateAnthropic } from "./mock-apis.ts";
 import { CLI, tmpWorkspace } from "./helpers.ts";
-import { hasSandbox } from "./host.ts";
+import { serveMock, spawnFixture } from "./mock-transport.ts";
+import { fixtureSandbox, hasSandbox } from "./host.ts";
 
 export interface Call { name: string; input: Record<string, unknown> }
 /** Step k (from 1) is the tool calls of turn k; after the last step the model answers FINAL. */
@@ -72,8 +73,7 @@ function reply(step: number, calls: Call[] | undefined, summary: boolean): Recor
 
 export function startMock(script: Script = SCRIPT, opts: { delayMs?: number } = {}) {
   const requests: MockRequest[] = [];
-  const server = Bun.serve({
-    port: 0, hostname: "127.0.0.1",
+  const server = serveMock({
     async fetch(req) {
       const body = await req.json() as Record<string, any>;
       const summary = body.system?.[0]?.text === SUMMARY_PROMPT;
@@ -85,14 +85,14 @@ export function startMock(script: Script = SCRIPT, opts: { delayMs?: number } = 
       return sse(reply(step, script[step - 1], summary), opts.delayMs ?? 0);
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, requests, stop: () => server.stop(true) };
+  return { ...server, requests };
 }
 
 export interface Proc { code: number | null; signal: string | null; stdout: string; stderr: string; startedAt: number; ms: number }
 
 export async function tack(args: string[], env: Record<string, string | undefined>, cwd: string): Promise<Proc> {
   const startedAt = Date.now();
-  const p = Bun.spawn(["bun", CLI, ...args], { cwd, env: env as Record<string, string>, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const p = spawnFixture(CLI, args, env, cwd);
   const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   await p.exited;
   return { code: p.exitCode, signal: p.signalCode === null ? null : String(p.signalCode), stdout, stderr, startedAt, ms: Date.now() - startedAt };
@@ -100,7 +100,7 @@ export async function tack(args: string[], env: Record<string, string | undefine
 
 export const TASK = "Follow the steps.";
 /** Run flags: the real sandbox where this machine has one. */
-export const sandboxArgs = hasSandbox ? [] : ["--sandbox", "none", "--network"];
+export const sandboxArgs = fixtureSandbox;
 export const recoverArgs = hasSandbox ? [] : ["--recover-unsandboxed", "--sandbox", "none", "--network"];
 
 export function workspace(): string {
@@ -218,6 +218,9 @@ export async function reference(): Promise<Reference> {
   const o = await scenario({});
   if (o.end !== "completed") throw new Error(`reference run did not complete: ${o.procs[0]!.stderr.slice(-500)}`);
   const f = logFacts(o.ws);
+  if (f.end?.reason !== "completed" || finalAnswer(f.log) !== FINAL || o.procs[0]!.stdout.trim() !== FINAL) {
+    throw new Error("Reference run exited without recording and printing the scripted final answer");
+  }
   return { toolOps: f.toolOps, effects: effects(o.ws), usageSum: f.usageSum, modelTurns: f.modelTurns,
     notes: readFileSync(join(o.ws, "notes.txt"), "utf8"), final: finalAnswer(f.log) };
 }
@@ -244,6 +247,7 @@ export function check(o: Outcome, ref: Reference): Check {
   let lostConfirmedOps = 0, wrongOrder = false, accountingError = false, correct = false;
   if (o.end === "completed") {
     const f = logFacts(o.ws);
+    if (f.end?.reason !== "completed") v.push("missing completed run_end");
     // Every operation of the reference ran and was logged once, in the same order.
     lostConfirmedOps = ref.toolOps.filter((op) => !f.toolOps.includes(op)).length;
     if (lostConfirmedOps) v.push(`lost operations: ${ref.toolOps.filter((op) => !f.toolOps.includes(op)).join(",")}`);
@@ -277,7 +281,7 @@ export async function tracePoints(): Promise<string[]> {
   try {
     const p = await tack(["--provider", "claude-api", "--model", "claude-sonnet-5-5", "--price", "3,15", "-w", ws, "--compact-at", "2500", ...sandboxArgs, TASK],
       { ...process.env, ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: mock.url, TACK_CRASH_TRACE: file }, ws);
-    if (p.code !== 0) throw new Error("trace run failed");
+    if (p.code !== 0 || p.stdout.trim() !== FINAL || logFacts(ws).end?.reason !== "completed") throw new Error("trace run failed");
     return readFileSync(file, "utf8").split("\n").filter(Boolean);
   } finally { mock.stop(); }
 }

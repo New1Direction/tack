@@ -16,14 +16,17 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { decide } from "../pilot-decision.ts";
 import { rng } from "./filler.ts";
 import type { Files, PilotTask } from "./types.ts";
+import { checkGrader, grade } from "./grader.ts";
 import { ledger } from "./tasks/ledger.ts";
 import { scheduler } from "./tasks/scheduler.ts";
 import { perms } from "./tasks/perms.ts";
 import { dedupe } from "./tasks/dedupe.ts";
 import { limiter } from "./tasks/limiter.ts";
 
+export { decide };
 export const TASKS: readonly PilotTask[] = [ledger, scheduler, perms, dedupe, limiter];
 export type Arm = "nomgmt" | "control";
 export const ARMS: readonly Arm[] = ["control", "nomgmt"];
@@ -33,6 +36,7 @@ export const PILOT_VERSION = 2;
 export const TRIAL_FLAGS = ["--no-cut", "--no-shell"] as const;
 
 export const DECISION_RULE = `Pilot version ${PILOT_VERSION} (both arms: ${TRIAL_FLAGS.join(" ")}). Decision rule (fixed before running):
+  - fewer than five complete pairs      -> inconclusive
   - nomgmt passes 4 or 5 of 5            -> make the tasks harder before anything else.
   - nomgmt fails 2+ tasks that control passes -> long context hurts: go to step 2 (add the current-management arm).
   - anything else (e.g. control also fails)   -> inconclusive: fix the failing tasks, then rerun.`;
@@ -55,37 +59,27 @@ export function writeFiles(dir: string, files: Files): void {
 export const issueFor = (task: PilotTask, arm: Arm): string =>
   arm === "control" ? `${task.issue}\n\n(This copy of the repo includes only an excerpt of the logs: logs/excerpt.log.)` : task.issue;
 
-/** Runs the hidden tests in `dir`. Returns pass/fail and the last lines of output. */
-export function hiddenTests(dir: string, task: PilotTask): { pass: boolean; tail: string } {
-  writeFiles(dir, task.hidden);
-  const p = Bun.spawnSync(["python3", "-I", "-m", "unittest", "discover", "-s", "tests_hidden", "-t", "."], {
-    cwd: dir,
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", PYTHONDONTWRITEBYTECODE: "1", PYTHONSAFEPATH: "" },
-    timeout: 60_000,
-  });
-  const out = (p.stdout.toString() + p.stderr.toString()).trim().split("\n");
-  return { pass: p.exitCode === 0, tail: out.slice(-4).join("\n") };
-}
+export const hiddenTests = (dir: string, task: PilotTask) => grade(dir, task, "tests_hidden");
 
 /** Rough size of a repo in tokens (4 characters per token). */
 export const repoTokens = (files: Files): number => Math.round(Object.values(files).reduce((n, s) => n + s.length, 0) / 4);
 
 /** No API: before the fix the hidden tests fail and the visible ones pass; after the fix the hidden ones pass. */
-function selfCheck(scratch: string): boolean {
+async function selfCheck(scratch: string): Promise<boolean> {
   let ok = true;
   for (const task of TASKS) {
     const dir = mkdtempSync(join(scratch, `${task.id}-`));
     writeFiles(dir, repoFiles(task, "nomgmt"));
-    const visible = Bun.spawnSync(["python3", "-I", "-m", "unittest", "discover", "-s", "tests", "-t", "."], { cwd: dir });
-    const before = hiddenTests(dir, task);
+    const visible = await grade(dir, task, "tests");
+    const before = await hiddenTests(dir, task);
     const src = readFileSync(join(dir, task.fix.file), "utf8");
     if (!src.includes(task.fix.from)) throw new Error(`${task.id}: fix text not found in ${task.fix.file}`);
     writeFileSync(join(dir, task.fix.file), src.replace(task.fix.from, task.fix.to));
-    const after = hiddenTests(dir, task);
-    const good = visible.exitCode === 0 && !before.pass && after.pass;
+    const after = await hiddenTests(dir, task);
+    const good = visible.pass && !before.pass && after.pass;
     ok &&= good;
     const sizes = ARMS.map((a) => `${a}≈${Math.round(repoTokens(repoFiles(task, a)) / 1000)}k tokens`).join(", ");
-    console.log(`${good ? "ok  " : "BAD "} ${task.id}: visible ${visible.exitCode === 0 ? "pass" : "FAIL"}, hidden before fix ${before.pass ? "PASS" : "fail"}, after fix ${after.pass ? "pass" : "FAIL"} (${sizes})`);
+    console.log(`${good ? "ok  " : "BAD "} ${task.id}: visible ${visible.pass ? "pass" : "FAIL"}, hidden before fix ${before.pass ? "PASS" : "fail"}, after fix ${after.pass ? "pass" : "FAIL"} (${sizes})`);
     if (!after.pass) console.log(after.tail);
   }
   return ok;
@@ -146,22 +140,11 @@ async function trial(task: PilotTask, arm: Arm, out: string, opts: { provider: s
   const end = log.find((e) => e.event === "run_end");
   const turns = log.filter((e) => e.event === "model_turn");
   const peak = Math.max(0, ...turns.map((e) => (e.usage ? e.usage.inputTokens + e.usage.cacheReadTokens + e.usage.cacheWriteTokens : 0)));
-  const hidden = hiddenTests(dir, task);
+  const hidden = await hiddenTests(dir, task);
   return {
     task: task.id, arm, pass: hidden.pass, end_reason: end?.reason ?? "no_run_end", failure: classify(hidden.pass, end),
     turns: turns.length, peak_context: peak, cost_usd: end?.cost_usd ?? 0, repo_tokens: repoTokens(files), hidden_tail: hidden.tail,
   };
-}
-
-/** Applies the decision rule to finished trials. */
-export function decide(trials: readonly Pick<Trial, "task" | "arm" | "pass">[]): string {
-  const passed = (arm: Arm, id: string) => trials.some((t) => t.task === id && t.arm === arm && t.pass);
-  const ids = [...new Set(trials.map((t) => t.task))];
-  const nomgmtPasses = ids.filter((id) => passed("nomgmt", id)).length;
-  const hurt = ids.filter((id) => passed("control", id) && !passed("nomgmt", id)).length;
-  if (nomgmtPasses >= 4) return `nomgmt passed ${nomgmtPasses}/${ids.length}: make the tasks harder.`;
-  if (hurt >= 2) return `nomgmt failed ${hurt} task(s) that control passed: go to step 2.`;
-  return `inconclusive (nomgmt ${nomgmtPasses}/${ids.length}, ${hurt} failure(s) control passed): fix the tasks and rerun.`;
 }
 
 async function main(): Promise<void> {
@@ -178,7 +161,8 @@ async function main(): Promise<void> {
   });
   const out = resolve(values.out ?? mkdtempSync(join(process.env.TMPDIR ?? "/tmp", "tack-context-pilot-")));
   mkdirSync(out, { recursive: true });
-  if (values["self-check"]) process.exit(selfCheck(out) ? 0 : 1);
+  if (values["self-check"]) process.exit(await selfCheck(out) ? 0 : 1);
+  await checkGrader(); // fail before any paid trial
 
   const budget = Number(values.budget), perRun = Number(values["per-run"]);
   console.log(DECISION_RULE + "\n");

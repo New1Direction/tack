@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Unattended runs and the GitHub Action can require a successful `--check` before accepting a final answer. Pin criteria with `--check-file`. JSON includes a separate completion status.
+- Added a 20-case benchmark comparing ordinary runs and checked runs with held-out regression assertions.
+
+- Recovery verifies the original workspace and waits for every surviving command group to exit, including background jobs from completed calls.
+- Cuts and branches share run-qualified IDs. Cuts use net byte savings, and the read tool can page through long execution log entries.
+- Tack skips summaries after the cost or turn limit. Explicit provider refusals fail unattended runs and preserve the provider’s explanation.
+- The pilots require complete pairs. The reading grader parses literal tables, and the coding grader runs tests in a disposable OS sandbox.
+
 ## v0.6.0
 
 More providers, and crash recovery for chats and runs with extensions.

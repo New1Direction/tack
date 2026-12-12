@@ -54,7 +54,7 @@ class RunList implements Component {
       const index = first + i;
       const reason = this.reasons[index]!;
       // Color the outcome column only; the rest stays plain.
-      const colored = line.replace(reason, reason === "completed" ? green(reason) : red(reason));
+      const colored = line.replace(reason, reason === "completed" || reason === "verified" ? green(reason) : red(reason));
       out.push(index === this.selected ? cyan("❯ ") + bold(colored) : "  " + colored);
     });
     if (rows.length > visible) out.push(dim(`  ${this.selected + 1} of ${rows.length}`));

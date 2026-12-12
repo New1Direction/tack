@@ -16,11 +16,13 @@
  *
  * The decision rule is fixed here, before any run, and saved with the results.
  */
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { lstatSync, realpathSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { decide } from "../pilot-decision.ts";
 import { buildTasks, TASKS, type Files, type ReadingTask, type Table } from "./tasks.ts";
 
+export { decide };
 export type Arm = "nomgmt" | "control";
 export const ARMS: readonly Arm[] = ["control", "nomgmt"];
 export const PILOT_VERSION = 3;
@@ -28,6 +30,7 @@ export const TRIAL_FLAGS = ["--no-cut", "--no-shell"] as const;
 
 export const DECISION_RULE = `Reading pilot (version ${PILOT_VERSION}; both arms: ${TRIAL_FLAGS.join(" ")}). Decision rule (fixed before running):
   A task passes only when every entry of its table is right; the share of right entries is recorded too.
+  - fewer than five complete pairs      -> inconclusive
   - nomgmt passes 4 or 5 of 5            -> long context did not hurt at ~100k: make the tasks harder (more or longer documents).
   - nomgmt fails 2+ tasks that control passes -> long context hurts: go to step 2 (add the current-management arm).
   - anything else (e.g. control also fails)   -> inconclusive: fix the failing tasks, then rerun.`;
@@ -44,7 +47,8 @@ export function repoFiles(task: ReadingTask, arm: Arm): Files {
 }
 
 export const issueFor = (task: ReadingTask, arm: Arm): string =>
-  arm === "control" ? `${task.issue}\n\n(This copy of the repo has only the sentences that matter from each document, in docs/FACTS.md, under each document's path.)` : task.issue;
+  task.issue + " Use one literal Python dictionary of strings. No imports or computed expressions." +
+  (arm === "control" ? "\n\n(This copy of the repo has only the sentences that matter from each document, in docs/FACTS.md, under each document's path.)" : "");
 
 export function writeFiles(dir: string, files: Files): void {
   for (const [path, body] of Object.entries(files)) {
@@ -60,14 +64,36 @@ export function score(task: ReadingTask, got: Table | null): { right: number; to
   return { right: keys.length - wrong.length, total: keys.length, wrong };
 }
 
-/** Imports the module in `dir` with Python and returns its dict, or null if it doesn't load. */
+// Only the trusted parser runs. The candidate is data on stdin, never imported or executed.
+const TABLE_PARSER = `
+import ast, json, sys
+body = ast.parse(sys.stdin.buffer.read().decode("utf-8")).body
+if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+    body = body[1:]
+assignment, = body
+if not isinstance(assignment, ast.Assign):
+    sys.exit(1)
+target, = assignment.targets
+if not isinstance(target, ast.Name) or target.id != sys.argv[1] or not isinstance(assignment.value, ast.Dict):
+    sys.exit(1)
+table = {}
+for k, v in zip(assignment.value.keys, assignment.value.values):
+    if not all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in (k, v)) or k.value in table:
+        sys.exit(1)
+    table[k.value] = v.value
+print(json.dumps(table))
+`;
+
 export function readTable(dir: string, task: ReadingTask): Table | null {
-  const mod = task.module.replace(/\.py$/, "").replaceAll("/", ".");
-  const p = Bun.spawnSync(["python3", "-I", "-c",
-    `import importlib, json, sys; sys.path.insert(0, ${JSON.stringify(dir)}); m = importlib.import_module(${JSON.stringify(mod)}); print(json.dumps({str(k): str(v) for k, v in getattr(m, ${JSON.stringify(task.variable)}).items()}))`],
-  { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", PYTHONDONTWRITEBYTECODE: "1" }, timeout: 30_000 });
-  if (p.exitCode !== 0) return null;
-  try { return JSON.parse(p.stdout.toString()) as Table; } catch { return null; }
+  try {
+    const file = join(realpathSync(dir), task.module);
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > 256 * 1024 || realpathSync(file) !== file) return null;
+    const p = Bun.spawnSync(["python3", "-I", "-S", "-c", TABLE_PARSER, task.variable], {
+      stdin: readFileSync(file), env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, timeout: 10_000,
+    });
+    return p.exitCode === 0 ? JSON.parse(p.stdout.toString()) as Table : null;
+  } catch { return null; }
 }
 
 const tokens = (files: Files) => Math.round(Object.values(files).reduce((n, s) => n + s.length, 0) / 4);
@@ -143,17 +169,6 @@ async function trial(task: ReadingTask, arm: Arm, out: string, opts: { provider:
   const pass = s.right === s.total;
   return { task: task.id, arm, pass, right: s.right, total: s.total, wrong: s.wrong, end_reason: end?.reason ?? "no_run_end",
     failure: classify(pass, end), turns: turns.length, peak_context: peak, cost_usd: end?.cost_usd ?? 0, repo_tokens: tokens(files) };
-}
-
-/** Applies the decision rule to finished trials. */
-export function decide(trials: readonly Pick<Trial, "task" | "arm" | "pass">[]): string {
-  const passed = (arm: Arm, id: string) => trials.some((t) => t.task === id && t.arm === arm && t.pass);
-  const ids = [...new Set(trials.map((t) => t.task))];
-  const nomgmtPasses = ids.filter((id) => passed("nomgmt", id)).length;
-  const hurt = ids.filter((id) => passed("control", id) && !passed("nomgmt", id)).length;
-  if (nomgmtPasses >= 4) return `nomgmt passed ${nomgmtPasses}/${ids.length}: make the tasks harder.`;
-  if (hurt >= 2) return `nomgmt failed ${hurt} task(s) that control passed: go to step 2.`;
-  return `inconclusive (nomgmt ${nomgmtPasses}/${ids.length}, ${hurt} failure(s) control passed): fix the tasks and rerun.`;
 }
 
 async function main(): Promise<void> {

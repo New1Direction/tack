@@ -1,3 +1,4 @@
+import { spawnFixture } from "./mock-transport.ts";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,12 +28,7 @@ export async function runCli(
   env: Record<string, string>,
   cwd: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(["bun", "run", CLI, ...args], {
-    cwd,
-    env: { ...process.env, TACK_CONFIG_DIR: TEST_CONFIG, ...env },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const proc = spawnFixture(CLI, args, { ...process.env, TACK_CONFIG_DIR: TEST_CONFIG, ...env }, cwd);
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),

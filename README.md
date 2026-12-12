@@ -86,6 +86,12 @@ jq 'select(.seq == 12) | {arguments, output}' "$TACK_LOG"
 
 `c12` shortens long string arguments, including both sides of a whole-file edit. `r12` replaces the result body with a log pointer. Outside a run the command validates every ID and atomically replaces the transcript. From another terminal, supply `--transcript FILE`. Use `--no-cut` for a run without the command or its prompt guidance.
 
+Tack skips cuts that would leave the transcript the same size or make it larger. Its savings estimate counts the UTF-8 bytes removed after replacing the content with a pointer.
+
+After a resume, `r12` refers to this run. Earlier blocks appear as `r12@RUN` or `c12@RUN`, where `RUN` is the original run ID. Use the exact ID from `cut --list` for both cuts and `--branch --at`. Look up entry 12 in that run’s log.
+
+With `--no-shell`, the model can read a full log entry by passing the path to `execution.log.jsonl`, `offset` equal to the sequence number and `limit: 1` to `read`. If the response includes `next_column`, pass that number as `column` on the next read of the same entry.
+
 `--cut-nudge` reminds the model once context reaches 40,000 tokens, listing the three largest blocks it has already seen and the exact command to cut them. It repeats after each further 30,000 tokens, at most three times. `--compact-at <tokens>` takes the other approach: past that size, Tack has the model summarize older turns and keeps the most recent quarter of that size (at most 20,000 tokens) as it was.
 
 When a cut takes effect is the harness's decision, not the model's. Inside a run, `tack cut` and the `cut` tool only record the request; before the next request Tack applies each cut that pays for itself now: `removed tokens × turns left × read price > tokens after the cut × (write price − read price)`, with prices per model as multiples of its input price (`src/pricing.ts`, with links to both providers' price pages) and turns left guessed low: the lower of the turns taken so far and the median turns earlier runs in this workspace still had at that point (`--cut-turns-left` sets it by hand). A cut near the end of the transcript usually pays; a deep one usually waits until the next task or until the cache has expired, when the rewrite costs nothing extra. `--cut-timing immediate` applies every cut at once (the eval uses this, to measure cutting itself) and `deferred` always waits. `--cache-ttl` picks the cache lifetime: `5m` or `1h` on claude-api, `30m` or `12h` on openai-api. The nudge lists only cuts that would apply now. These settings come from flags read once at startup; nothing the model runs inside the sandbox can change them.
@@ -180,16 +186,45 @@ tack recover last
 - **Nothing that may have run is repeated automatically.** Reads and searches run again; an edit is checked against the file's hash before and after; a command that never started runs; a command that started but whose result wasn't saved stops recovery with **outcome unknown**, naming the call. You decide: `--resolve t3.c0=skip` (continue; the model is told the outcome is unknown) or `--resolve t3.c0=rerun` (run it again, accepting a possible duplicate).
 - `--on-unknown halt|skip|retry` at the start of a run sets that answer for bash and MCP calls in advance (default `halt`). It's recorded in the log and can't be changed by `tack recover`.
 - Permissions are never carried over: `--network`, `--allow-host`, `--keep-env`, `--approve-unsandboxed` and `--sandbox` must be passed to `tack recover` again, and approvals are asked again. A run started with `--sandbox none` needs `--recover-unsandboxed`.
-- Only one process can own a run. A command still running from the crashed process stops recovery; `--kill-orphans` stops it (its outcome stays unknown).
+- Recovery uses the original workspace, even when you run `tack recover last -w /path/to/project` from elsewhere. A moved or copied run cannot be recovered in a different workspace.
+- Only one process can own a run. Any surviving command or background child blocks replay, even if its parent shell already returned. `--kill-orphans` stops the group and checks that it exited. An unfinished call still has an unknown outcome.
 - Ctrl-C ends a run and seals it. SIGTERM and SIGHUP (shutdown, closed terminal) leave it recoverable.
 - The journal holds raw model answers and tool output, so it lives in `~/.config/tack/recovery/`, hidden from the model, extensions and MCP servers. It's deleted when the run seals, by `tack recover <run> --discard`, or after 7 days untouched.
 - A chat recovers in a terminal and carries on where it stopped. A run with extensions recovers using the copies it started with; an extension call that may have taken effect halts until you `--resolve` it. Guarantees, limits and the crash tests: [DURABILITY.md](DURABILITY.md).
 
+## Require a passing check
+
+Give an unattended task a command that decides whether its output is acceptable. For example, to fix a parser while keeping an existing regression test intact, run
+
+```sh
+tack --json --max-cost 2 \
+  --check 'bun test test/parser.test.ts' --check-file test/parser.test.ts \
+  "Fix the parser bug"
+```
+
+When the model proposes a final answer, Tack stops its shell jobs and runs your command from the project root. A failed check sends bounded diagnostics back to the model if time, money and turns remain. The proposed answer stays in the log. A passing check releases the final answer. A refusal ends the run without running a check.
+
+Tack records the command and the SHA-256 of each `--check-file` before the first turn. Repeat the flag for additional files. If a pinned file changes, disappears, or becomes a link, the check fails. Recovery uses the original criteria. A new run, including a resume or branch, needs its own flags.
+
+The command runs in Bash with `pipefail`, a read-only project, a temporary home and scratch space, no network, and a minimal environment. Use `$TMPDIR` for artifacts. The timeout is bounded by `--bash-timeout` and the remaining run time. Checks require the OS sandbox and exclude `--approve-unsandboxed`. A `--no-shell` run still permits the caller's check.
+
+**What verified means.** The command exited successfully against the workspace at check time. Tack cannot determine whether a command covers the entire objective. Only files you explicitly pin are compared with their original contents. Pin test fixtures, configuration and scripts that define acceptance. Keep secrets out of the command and its output. The model can see both. Use `tack verify` separately to check the log's integrity.
+
 ## Run in CI
 
-`--json` prints exactly one line on stdout when the run ends: `reason`, `exit_code`, `result` (the final answer), `turns`, `cost_usd`, `log_intact`, and the transcript and log paths. Everything else goes to stderr. Exit codes: 0 completed, 1 failed, 2 stopped by a limit, 130 interrupted.
+`--json` prints exactly one line on stdout when the run ends: `reason`, `exit_code`, `result` (the final answer), `turns`, `cost_usd`, `log_intact`, and the transcript and log paths. Everything else goes to stderr. Exit codes: 0 completed, 1 failed, 2 stopped by a limit, 130 interrupted. A provider’s explicit refusal ends an unattended run with `reason` set to `refusal` and exit code 1. Tack keeps the explanation in `result` and discards any proposed tool calls from that reply.
 
-The repository is also a GitHub Action. It installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed:
+The JSON `status` gives the overall outcome. The `reason` provides the detail. When a check ran, `check` summarizes its last result. Each attempt has a separate `check` event in the log.
+
+| Status | Meaning | Example reason |
+| --- | --- | --- |
+| `verified` | The caller's check passed | `verified` |
+| `unverified` | The run finished without a caller check | `completed` |
+| `failed` | A required check failed on the last turn or the run failed | `check_failed` |
+| `budget_exhausted` | A run limit stopped further work | `max_cost` |
+| `blocked` | A refusal, unavailable checker or recovery halt prevented completion | `refusal` |
+
+The GitHub Action installs Tack and the Linux sandbox, runs the task and fails the step unless the run completed.
 
 ```yaml
 - uses: New1Direction/tack@v0.6.0
@@ -200,7 +235,7 @@ The repository is also a GitHub Action. It installs Tack and the Linux sandbox, 
     max-cost: "3"
 ```
 
-Inputs: `task`, `provider`, `model`, `max-cost`, `max-turns`, `args` (extra flags), `working-directory`, `upload-log`. Outputs: `reason`, `exit-code`, `result`, `log`.
+The action accepts `task`, `provider`, `model`, `max-cost`, `max-turns`, `args` (extra flags), `working-directory` and `upload-log`. It returns `reason`, `exit-code`, `result` and `log`. The development version also accepts `check` and `check-file` and returns `status`. Pin a revision containing those changes to use them. Only pass trusted workflow configuration to `check`.
 
 With `upload-log: "true"` the action uploads `.harness/runs` (transcript and sealed log) as an artifact, even when the run fails, so a reviewer can download it and run `tack verify --chain-only` on the log to confirm what the agent ran. It is off by default: **on a public repository, any GitHub user can download workflow artifacts**, and the log holds every command and its output. Known secret patterns are scrubbed, but that is not a guarantee that nothing private is in it. The action prints a warning when it uploads from a public repository.
 
@@ -229,7 +264,7 @@ In a chat you can also type `/sandbox off` to run without the sandbox for a whil
 
 Use `--network` to allow tool networking for a run. The legacy `--sandbox log` setting now uses workspace restrictions. Explicitly passing `--sandbox none --network` gives shell commands the host user's filesystem and network access.
 
-Use `--max-turns` and `--max-time` (minutes) to bound a run, and `--bash-timeout` (milliseconds) to limit a shell command. For API-key runs with known rates, `--max-cost` sets a limit on estimated spend. Use `--price` to supply custom rates. ChatGPT subscription runs display an API-equivalent cost estimate. Run `tack --help` for all options.
+Use `--max-turns` and `--max-time` (minutes) to bound a run, and `--bash-timeout` (milliseconds) to limit a shell command. For API-key runs with known rates, `--max-cost` stops new model requests, including summaries, once the estimate reaches the limit. A request already in progress can take the estimate over the limit. Use `--price` to supply custom rates. ChatGPT subscription runs display an API-equivalent cost estimate. Run `tack --help` for all options.
 
 ## Terminal display
 
@@ -277,7 +312,9 @@ bun test
 bun run typecheck
 ```
 
-On restricted hosts, the suite reports skips for tests that require loopback listeners or an OS sandbox. Use `TACK_REQUIRE_INTEGRATION=1 bun test` for a release check. This makes missing host capabilities fail the run.
+When loopback listeners are blocked, scripted provider and recovery tests stream the same mock replies over process IPC. If the OS sandbox cannot launch, only fixed test fixtures that do not depend on sandbox enforcement run with `--sandbox none --network`. Tests that need real sockets or sandbox enforcement report a skip.
+
+Use `TACK_REQUIRE_INTEGRATION=1 bun test` for a release check. CI requires real loopback listeners and a working native sandbox on macOS and Linux for both the suite and the recovery sweep.
 
 ### Context evaluation
 
@@ -288,6 +325,12 @@ The default task, `postmortem`, is a controlled harness for the context mechanis
 The defaults are a small pilot: one `postmortem` trial per arm on `chatgpt-sub`, with `--max-cost 3` per trial. Use `--trials`, `--tasks`, `--arms`, `--provider`, `--model` and `--max-cost` to change them. The `--max-cost` limit is enforced for API-key providers only. Each result records outcome, peak context, cut blocks, nudge turns, summaries, cache-hit turns and API-equivalent cost; the summary reports pass rate per task and arm. Trials stopped by a turn, time or cost limit are counted as `limit`, and interrupted trials as `aborted`. Neither counts toward the pass rate.
 
 Rerun with `--resume DIR` to reuse finished trials, for example to add trials with `--trials 3`. Resume refuses a directory started with a different provider, model, cost limit or eval protocol. Responses journals preserve an omitted cache counter as `null` in `model_turn.reported_cache`. An explicit zero means the endpoint reported zero for that request.
+
+### Pilot grading
+
+The [20-case bug benchmark](eval/bugs/README.md) measures cost per independently verified fix, completion errors, elapsed time and changes outside each task's expected files. Run `bun eval/bugs/run.ts --self-check` in a full clone to reproduce the failing and passing reference cases without an API.
+
+Both pilots require five complete control and full-run pairs for a comparative verdict. Partial runs still report individual scores. The reading pilot parses a literal dictionary without importing the submitted Python module. The coding pilot runs the tests in a disposable, read-only copy with separate scratch space and networking disabled. It requires a working OS sandbox, including for `--self-check`, and checks for one before starting paid trials.
 
 ### Findings so far
 

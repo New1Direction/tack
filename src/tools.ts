@@ -1,8 +1,8 @@
 import type { ExtensionHost } from "./extensions.ts";
 import { filterEnv } from "./env-filter.ts";
 import { CATALOG, OPENAI_COMPATIBLE_KEY_ENV } from "./providers/catalog.ts";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, extname, join, resolve } from "node:path";
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import type { ExecutionLog } from "./log.ts";
 import { canonical } from "./paths.ts";
 import { cutCommand, cutQueuePath } from "./cut.ts";
@@ -157,6 +157,7 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
         properties: {
           path: { type: "string", description: "File or directory path, absolute or relative to the workspace." },
           offset: { type: "integer", description: "First line to return, 1-based. Default 1." },
+          column: { type: "integer", description: "For execution.log.jsonl, read one full entry with offset=seq and limit=1. Start at column 1 or the previous page's next_column." },
           limit: { type: "integer", description: "Max lines to return. Default 400, max 2000." },
         },
         required: ["path"],
@@ -217,8 +218,36 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
   return opts.sandbox.mode === "none" ? tools : [...tools, ESCAPE_TOOL];
 }
 
+/** Keep only the requested page in memory, even for logs over 25 MiB. */
+async function logPage(path: string, seq: number, column: number, maxChars: number): Promise<string> {
+  const size = Math.max(2, Math.min(16_000, maxChars - 80));
+  let line = 1, skip = column - 1, page = "";
+  for await (const chunk of createReadStream(path, { encoding: "utf8" })) {
+    const text = String(chunk);
+    if (text.includes("\0")) throw new Error("Execution log must be text");
+    let start = 0;
+    while (line < seq) {
+      const nl = text.indexOf("\n", start);
+      if (nl < 0) break;
+      line++;
+      start = nl + 1;
+    }
+    if (line < seq) continue;
+    const end = text.indexOf("\n", start);
+    const data = text.slice(start, end < 0 ? undefined : end);
+    page += data.slice(skip, skip + size + 1 - page.length);
+    skip = Math.max(0, skip - data.length);
+    if (end >= 0 || page.length > size) break;
+  }
+  if (!page) return `No data at log seq=${seq} column=${column}`;
+  let length = Math.min(size, page.length);
+  if (/[\uD800-\uDBFF]/.test(page[length - 1]!)) length--;
+  const next = page.length > length ? ` next_column=${column + length}` : "";
+  return `log seq=${seq} column=${column}${next}\n${page.slice(0, length)}`;
+}
+
 export class FileTools {
-  constructor(protected readonly ws: string) {}
+  constructor(protected readonly ws: string, private readonly pageLimit = 20_000) {}
 
   fileCall(name: string, args: Record<string, unknown>): string | Promise<string> {
     switch (name) {
@@ -252,7 +281,7 @@ export class FileTools {
     return resolve(this.ws, raw);
   }
 
-  private read(args: Record<string, unknown>): string {
+  private read(args: Record<string, unknown>): string | Promise<string> {
     const p = this.resolvePath(this.str(args, "path", true)!);
     if (!existsSync(p)) throw new Error(`Not found: ${p}`);
     const st = statSync(p);
@@ -262,6 +291,11 @@ export class FileTools {
         .sort();
       const shown = entries.slice(0, 1000);
       return `Directory: ${p} (${entries.length} entries)\n${shown.join("\n")}${entries.length > shown.length ? `\n... ${entries.length - shown.length} more` : ""}`;
+    }
+    const offset = this.int(args, "offset", 1, 1, Number.MAX_SAFE_INTEGER);
+    const limit = this.int(args, "limit", 400, 1, 2000);
+    if (st.isFile() && basename(p) === "execution.log.jsonl" && (limit === 1 || args.column !== undefined)) {
+      return logPage(p, offset, this.int(args, "column", 1, 1, Number.MAX_SAFE_INTEGER), this.pageLimit);
     }
     if (st.size > MAX_READ_BYTES) {
       throw new Error(`${p} is ${st.size} bytes (limit ${MAX_READ_BYTES}). Use bash (sed -n, head, tail) to read parts.`);
@@ -277,8 +311,6 @@ export class FileTools {
     const lines = text.split("\n");
     if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
     const total = lines.length;
-    const offset = this.int(args, "offset", 1, 1, Number.MAX_SAFE_INTEGER);
-    const limit = this.int(args, "limit", 400, 1, 2000);
     if (offset > total) return `File: ${p} has ${total} lines; offset ${offset} is past the end.`;
     const slice = lines.slice(offset - 1, offset - 1 + limit);
     const body = slice
@@ -361,7 +393,7 @@ export class ToolRuntime extends FileTools {
   private sandbox: SandboxSpec;
 
   constructor(private readonly opts: ToolRuntimeOptions) {
-    super(resolve(opts.workspace));
+    super(resolve(opts.workspace), opts.maxResultChars);
     this.sandbox = opts.sandbox;
     this.definitions = [...buildToolDefinitions(opts), ...(opts.extensions?.definitions ?? [])];
     const hidden = new Set([...SECRET_ENV, ...(opts.hiddenEnv ?? [])]);
@@ -441,7 +473,7 @@ export class ToolRuntime extends FileTools {
             output = await this.fileCall(call.name, call.arguments);
           } else {
             const proc = await runProcess(wrapCommand(this.sandbox, [...cli, "__file-tool"]), {
-              cwd: this.ws, env: this.env, input: JSON.stringify(call), timeoutMs: 65_000, maxCaptureBytes: 32 << 20,
+              cwd: this.ws, env: this.env, input: JSON.stringify({ ...call, pageLimit: this.opts.maxResultChars }), timeoutMs: 65_000, maxCaptureBytes: 32 << 20,
             });
             if (proc.exitCode !== 0 || proc.timedOut) throw new Error(proc.spawnError ?? (proc.stderr.trim() || "File tool failed"));
             output = proc.stdout;

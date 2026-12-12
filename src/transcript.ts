@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { runNoteId } from "./run-note.ts";
 import { reasoningChars } from "./thinking.ts";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -57,6 +58,28 @@ export function parseMeta(raw: string | undefined): Record<string, string> {
     if (eq > 0) meta[pair.slice(0, eq)] = pair.slice(eq + 1);
   }
   return meta;
+}
+
+/**
+ * A log sequence belongs to one run. Derive its scope from the opening note so
+ * existing resumed transcripts work without rewriting prior messages or IDs.
+ * The current run keeps short IDs. Earlier ones use e.g. r3@<run-id>.
+ */
+export function resultRefs(text: string, headers: RegExpExecArray[], currentRun?: string): Map<number, string> {
+  const refs = new Map<number, string>();
+  const seen = new Set<string>();
+  let source: string | undefined;
+  for (const [i, h] of headers.entries()) {
+    if (h[1] === "METER") source = runNoteId(text.slice(h.index, headers[i + 1]?.index)) ?? source;
+    if (h[1] !== "TOOL_RESULT") continue;
+    const { seq } = parseMeta(h[2]);
+    if (!seq || !/^[1-9]\d*$/.test(seq)) continue;
+    const ref = source && source !== currentRun ? seq + "@" + source : seq;
+    if (seen.has(ref)) throw new Error("Ambiguous tool block r" + ref);
+    seen.add(ref);
+    refs.set(i, ref);
+  }
+  return refs;
 }
 
 export interface LoadResult {

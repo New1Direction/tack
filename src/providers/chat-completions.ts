@@ -60,6 +60,7 @@ export function toChatMessages(systemPrompt: string, messages: Message[], compat
 
 interface StreamState {
   text: string;
+  refused?: boolean;
   reasoning: string;
   calls: Map<number, { id: string; name: string; args: string }>;
   finish: string | null;
@@ -72,6 +73,10 @@ export function applyChunk(s: StreamState, chunk: Json): void {
   for (const choice of (chunk.choices as Json[] | undefined) ?? []) {
     const d = (choice.delta ?? {}) as Json;
     if (typeof d.content === "string") s.text += d.content;
+    if (typeof d.refusal === "string" && d.refusal) {
+      s.text += d.refusal;
+      s.refused = true;
+    }
     const reasoning = d.reasoning_content ?? d.reasoning;
     if (typeof reasoning === "string") s.reasoning += reasoning;
     for (const tc of (d.tool_calls as Json[] | undefined) ?? []) {
@@ -115,7 +120,8 @@ export function finishResponse(s: StreamState): ModelResponse {
     providerOutput: s.reasoning ? [{ type: RAW_ASSISTANT, message }] : undefined,
     reportedCache: { cached_tokens: cachedRaw === undefined ? null : cached, cache_write_tokens: null },
     usage: { inputTokens: Math.max(0, prompt - cached), cacheReadTokens: cached, cacheWriteTokens: 0, outputTokens: Number(u.completion_tokens ?? 0) },
-    stopReason: raw === "stop" || raw === "tool_calls" ? "end" : raw === "length" ? "max_tokens" : "other",
+    stopReason: s.refused || raw === "content_filter" ? "refusal"
+      : raw === "stop" || raw === "tool_calls" ? "end" : raw === "length" ? "max_tokens" : "other",
     rawStopReason: raw,
   };
 }
