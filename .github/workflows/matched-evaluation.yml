@@ -1,20 +1,21 @@
 name: Matched harness evaluation
 on:
+  workflow_dispatch:
   push:
     branches: [feat/paired-harness-benchmark]
 permissions:
   contents: read
 jobs:
   compare:
-    if: github.repository == 'New1Direction/tack'
+    if: github.repository == 'New1Direction/tack' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Run paired model tests'))
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 10
       matrix:
-        model: ['qwen3.5:9b']
-        part: [0]
+        model: ['qwen3.5:9b', 'qwen3:14b']
+        part: [0, 1, 2, 3, 4]
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 183
     env:
       MODEL: ${{ matrix.model }}
       PART: ${{ matrix.part }}
@@ -44,18 +45,22 @@ jobs:
         run: |
           bun test test/benchmark-tools.test.ts
           bun eval/bugs/compare.ts "$MODEL" probe
-      - name: Run local model against source fixtures
+      - name: Load the open model
+        id: weights
         run: |
           mkdir "$RUNNER_TEMP/ollama"
-          curl -fsSL --retry 2 https://ollama.com/download/ollama-linux-amd64.tar.zst |
+          curl -fsSL --max-time 240 --retry 2 https://ollama.com/download/ollama-linux-amd64.tar.zst |
             tar --zstd -xf - -C "$RUNNER_TEMP/ollama" --exclude='*cuda*' --exclude='*rocm*' --exclude='*vulkan*'
-          export PATH="$RUNNER_TEMP/ollama/bin:$PATH"
-          export OLLAMA_MODELS="$RUNNER_TEMP/weights"
-          export OLLAMA_NO_CLOUD=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=30m
-          ollama serve >"$RUNNER_TEMP/server.log" 2>&1 &
-          pid=$!
-          trap 'kill "$pid" || true' EXIT
-          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:11434/api/version
-          ollama pull "$MODEL" >"$RUNNER_TEMP/download.log" 2>&1 || { tail -c 240 "$RUNNER_TEMP/download.log"; exit 1; }
-          ollama list
-          bun eval/bugs/compare.ts "$MODEL" sample "$PART" 1
+          bash eval/bugs/with-model.sh download
+      - name: Evaluate task 1 of 4
+        if: always() && !cancelled() && steps.weights.outcome == 'success'
+        run: bash eval/bugs/with-model.sh "$((PART + 0))"
+      - name: Evaluate task 2 of 4
+        if: always() && !cancelled() && steps.weights.outcome == 'success'
+        run: bash eval/bugs/with-model.sh "$((PART + 5))"
+      - name: Evaluate task 3 of 4
+        if: always() && !cancelled() && steps.weights.outcome == 'success'
+        run: bash eval/bugs/with-model.sh "$((PART + 10))"
+      - name: Evaluate task 4 of 4
+        if: always() && !cancelled() && steps.weights.outcome == 'success'
+        run: bash eval/bugs/with-model.sh "$((PART + 15))"

@@ -14,7 +14,7 @@ export function normalize(format: Format, body: Message): Input {
   for (const t of body.tools ?? []) {
     const fn = t.function ?? t;
     if (fn.name && (fn.parameters || fn.input_schema)) {
-      tools.push({ name: fn.name, description: fn.description ?? "", parameters: fn.parameters ?? fn.input_schema } as Definition);
+      tools.push({ name: fn.name, description: fn.description ?? "", parameters: fn.parameters ?? fn.input_schema });
     }
   }
   const system = text(body.instructions ?? body.system);
@@ -111,6 +111,7 @@ export class TrialBridge {
     const format = path.endsWith("/chat/completions") ? "chat" : path.endsWith("/messages") ? "messages"
       : path.endsWith("/responses") ? "responses" : undefined;
     if (!format || req.method !== "POST") return new Response("Unsupported route",{status:404});
+    if (this.exhausted || this.error) return new Response("Trial closed",{status:400});
     try {
       const {messages,tools} = normalize(format, await req.json() as Message);
       let input = 0, output = 0;

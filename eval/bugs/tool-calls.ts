@@ -6,7 +6,7 @@ export interface Schema {
   items?: Schema;
   additionalProperties?: boolean;
 }
-export interface Definition { name: string; parameters?: Schema }
+export interface Definition { name: string; description?: string; parameters?: Schema }
 export interface Call { name: string; arguments: Record<string, unknown> }
 export class InvalidCall extends Error {}
 
@@ -78,8 +78,11 @@ export function decode(message: {content?: string | null; tool_calls?: unknown},
 
 export const CORRECTION = "The previous batch was invalid. No tools ran. Reissue the complete batch using the tool schemas.";
 export async function checkedReply<T>(request: (feedback?: string) => Promise<T>, check: (reply: T) => void) {
-  const reply = await request();
-  try { check(reply); return reply; }
+  try {
+    const reply = await request();
+    check(reply);
+    return reply;
+  }
   catch (e) {
     if (!(e instanceof InvalidCall)) throw e;
     const retry = await request(CORRECTION + " " + e.message);

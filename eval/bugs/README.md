@@ -43,3 +43,16 @@ A successful submission must exit normally, preserve the reproducer and pass the
 - `config.json` records the selected model, caps and task IDs. Each arm retains its workspace, log, transcript and stderr. Keep these private.
 - `trials.jsonl` records the outcome, cost, elapsed time including grading, changed files and files outside the declared scope. The latter is a review hint. A legitimate fix can touch additional files.
 - `summary.json` reports successes per attempted run, total estimated API spend divided by successes (including the cost of failed attempts), median elapsed milliseconds for successful runs, and false completions divided by all normal completions. Rates with an empty denominator are null. Limits count as unsuccessful attempts. Only complete pairs support a comparison.
+
+## Compare coding clients
+
+The separate `compare.ts` runner uses the same 20 starting revisions, visible checks and held-out assertions for Tack, Pi, Claude Code and Codex. Run the **Matched harness evaluation** workflow on a trusted revision with full Git history. Each job uses a local Ollama server on the disposable Linux runner. No subscription, cloud inference endpoint or repository secret is needed.
+
+- The order rotates by task. All four clients see the same issue, file hints, visible check and excerpt of the starting source. Each gets a fresh home and workspace.
+- The clients have different prompts and built-in tools. Tack and Pi use file tools. Claude Code has Read, Edit and Write. Codex uses its native tools inside the same outer isolation boundary. The comparison measures each client with the selected open weights. It says nothing about the vendors’ hosted models.
+- Each client runs under Bubblewrap with its own network namespace. Its loopback endpoint reaches only the adapter. Hidden tests, Git metadata, the runner home, the model server and other clients’ workspaces stay outside the sandbox. The grader runs in another sandbox on a fresh copy of submitted source.
+- Each trial gets four inference requests, at most 768 generated tokens per request, a 16,384-token model window and ten minutes. The common adapter validates the complete batch before forwarding any call. A malformed batch gets one correction within the same budget. A repeated invalid batch ends the trial. Transport errors are reported separately.
+- The score measures the submitted patch. An unchanged submission, altered reproducer or failing held-out check earns no pass. A final edit can pass even if the client later exhausts its response budget. Completion status, invalid calls and timeouts are recorded independently.
+- Job logs contain per-case counters and verdicts. Workspaces, transcripts, model output and submitted patches are discarded. Keep local results outside the checkout.
+
+To summarize a single model, concatenate its job logs with timestamps and log prefixes removed and pipe them to `bun eval/bugs/results.ts`. Only lines beginning with `CHECK ` are parsed. Duplicate observations are errors. A missing or unavailable observation excludes the entire task from every client’s denominator and makes the comparison inconclusive. Use one set of observations per revision and model.

@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
 import { checkedReply, decode, InvalidCall } from "../eval/bugs/tool-calls.ts";
+import { TrialBridge, MAX_REQUESTS } from "../eval/bugs/bridge.ts";
+import { applyChunk, finishResponse } from "../src/providers/chat-completions.ts";
+import { parseResponse } from "../src/providers/responses.ts";
+import { serveMock } from "./mock-transport.ts";
+import { fixtureSandbox } from "./host.ts";
+import { outcomeOf, readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { CLIENTS, summarizeMatched, type Measurement } from "../eval/bugs/results.ts";
 
 const tools = [{ name: "edit", parameters: { type: "object", properties: {
   path: { type: "string" }, new_text: { type: "string" },
@@ -50,4 +59,117 @@ test("transport failures never consume a formatting retry", async () => {
   let attempts = 0;
   await expect(checkedReply(async () => { attempts++; throw Error("offline"); }, () => {})).rejects.toThrow("offline");
   expect(attempts).toBe(1);
+});
+
+
+function request(route = "chat/completions") {
+  const body = route === "responses"
+    ? {input:[{role:"user",content:[{type:"input_text",text:"fix"}]}],tools:[{type:"function",...tools[0]}]}
+    : {messages:[{role:"user",content:"fix"}],tools:route === "messages"
+      ? [{name:"edit",input_schema:tools[0]!.parameters}] : [{type:"function",function:tools[0]}]};
+  return new Request("http://localhost/v1/"+route,{method:"POST",body:JSON.stringify(body)});
+}
+async function events(r: Response) {
+  expect(r.status).toBe(200);
+  return (await r.text()).split("\n").filter(l=>l.startsWith("data: {")).map(l=>JSON.parse(l.slice(6)));
+}
+
+test("Tack and Pi receive complete corrected arguments with combined request accounting", async () => {
+  let n = 0;
+  const bridge = new TrialBridge("fixture",async body => {
+    n++;
+    if (n===2) expect(body.messages.at(-1).content).toContain("No tools ran");
+    return {message: {content:n===1 ? broken : tag(JSON.stringify(good))},prompt_eval_count:18,eval_count:4};
+  });
+  const state: Parameters<typeof applyChunk>[0] = {text:"",reasoning:"",calls:new Map(),finish:null,usage:null};
+  for (const e of await events(await bridge.respond(request()))) applyChunk(state,e);
+  const out=finishResponse(state);
+  expect(out.toolCalls).toHaveLength(1);
+  expect(out.toolCalls[0]).toMatchObject(good);
+  expect(out.usage.inputTokens).toBe(36);
+  expect(out.usage.outputTokens).toBe(8);
+  expect(bridge.corrected).toBe(1);
+});
+
+test("Messages and Responses preserve exactly one validated tool call", async () => {
+  const bridge = new TrialBridge("fixture",async () => ({message:{tool_calls:[{function:good}]}}));
+  const blocks = await events(await bridge.respond(request("messages")));
+  expect(blocks.filter(e=>e.type==="content_block_start")).toHaveLength(1);
+  expect(blocks[1].content_block.name).toBe("edit");
+  expect(JSON.parse(blocks[2].delta.partial_json)).toEqual(good.arguments);
+  const responses = await events(await bridge.respond(request("responses")));
+  const parsed = parseResponse(responses.at(-1).response);
+  expect(parsed.toolCalls).toHaveLength(1);
+  expect(parsed.toolCalls[0]).toMatchObject(good);
+});
+
+test("correction attempts count against the same cap as ordinary requests", async () => {
+  let n=0;
+  const bridge=new TrialBridge("fixture",async () => ({message:{content:++n===MAX_REQUESTS ? broken : "done"}}));
+  for (let i=1; i<MAX_REQUESTS; i++) expect((await bridge.respond(request())).ok).toBe(true);
+  expect((await bridge.respond(request())).ok).toBe(false);
+  expect((await bridge.respond(request())).ok).toBe(false);
+  expect(n).toBe(MAX_REQUESTS);
+  expect(bridge.exhausted).toBe(true);
+  expect(bridge.error).toBe("");
+});
+
+test("backend parsing errors get one retry, and a malformed retry closes the trial", async () => {
+  let attempts=0;
+  const bridge = new TrialBridge("fixture",async () => {
+    attempts++;
+    if (attempts===1) throw new InvalidCall("Unparseable tool call");
+    return {message:{content:broken}};
+  });
+  expect((await bridge.respond(request())).status).toBe(400);
+  expect((await bridge.respond(request())).status).toBe(400);
+  expect(attempts).toBe(2);
+  expect(bridge.invalid).toBe(1);
+  expect(bridge.answers).toBe(0);
+});
+
+
+test("a broken local-model edit is corrected before Tack executes it exactly once", async () => {
+  const ws=tmpWorkspace();
+  const target=join(ws,"src.ts");
+  writeFileSync(target,"before");
+  let n=0;
+  const bridge=new TrialBridge("local",async body => {
+    n++;
+    if (n===1) return {message:{content:broken}};
+    if (n===2) {
+      expect(readFileSync(target,"utf8")).toBe("before");
+      expect(body.messages.at(-1).content).toContain("No tools ran");
+      return {message:{content:tag(JSON.stringify({name:"edit",arguments:{
+        path:"src.ts",old_text:"before",new_text:"after",
+      }}))}};
+    }
+    return {message:{content:"Done"}};
+  });
+  const server=serveMock({fetch:r=>bridge.respond(r)});
+  try {
+    const o=outcomeOf(await runCli([...fixtureSandbox,"--no-shell","--json","--provider","openai-compatible",
+      "--model","local","--base-url",server.url+"/v1","-w",ws,"Patch src.ts"],{},ws));
+    expect(o.reason).toBe("completed");
+    expect(readFileSync(target,"utf8")).toBe("after");
+    expect(readLog(o.log).filter(e=>e.event==="tool_exec")).toHaveLength(1);
+    expect(bridge.corrected).toBe(1);
+    expect(bridge.attempts).toBe(3);
+  } finally {server.stop();}
+},30000);
+
+
+test("comparison excludes all clients for an unavailable task and rejects duplicates", () => {
+  const rows = CLIENTS.map((client): Measurement => ({
+    client,task:"first",result:client==="tack"?"pass":"fail",completed:true,changed:true,requests:2,
+    corrections:0,invalid:0,seconds:9,timedOut:false,
+  }));
+  const missing = rows.map((row): Measurement => ({...row,task:"second",result:row.client==="pi"?"unavailable":"pass"}));
+  const partial = summarizeMatched([...rows,...missing],["first","second"]);
+  expect(partial.comparison).toBe("inconclusive");
+  expect(partial.matched).toBe(1);
+  expect(partial.excluded).toEqual(["second"]);
+  expect(partial.clients.map(c=>c.passed)).toEqual([1,0,0,0]);
+  expect(summarizeMatched(rows,["first"]).comparison).toBe("complete");
+  expect(() => summarizeMatched([...rows,rows[0]!],["first"])).toThrow("Duplicate");
 });

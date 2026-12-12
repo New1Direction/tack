@@ -2,13 +2,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TrialBridge } from "./bridge.ts";
+import { InvalidCall } from "./tool-calls.ts";
 import { ROOT, snapshot } from "./fixtures.ts";
 import { grade, inventory, diff } from "./run.ts";
 import { TASKS, script, type Bug } from "./tasks.ts";
 import { isolatedCommand } from "../../src/check.ts";
 
-const clients = ["tack","pi","claude","codex"] as const;
-type Client = typeof clients[number];
+import { CLIENTS as clients, type Client, type Measurement } from "./results.ts";
 const endpoint = "http://127.0.0.1:19100";
 const capSeconds = 600;
 
@@ -77,7 +77,13 @@ async function trial(task: Bug, client: Client, model: string, probe: boolean) {
     const res = await fetch("http://127.0.0.1:11434/api/chat", {
       method:"POST", headers:{"content-type":"application/json"},body:JSON.stringify(body),signal:abort.signal,timeout:false,
     } as RequestInit);
-    if (!res.ok) throw Error("Inference unavailable");
+    if (!res.ok) {
+      const error = await res.text();
+      if (/error parsing tool call|failed to parse (?:the )?tool call/i.test(error)) {
+        throw new InvalidCall("The backend could not parse the tool call. Return complete JSON.");
+      }
+      throw Error("Inference unavailable");
+    }
     return await res.json() as Record<string,unknown>;
   });
   const server = Bun.serve({unix:join(dir,"endpoint"), fetch(req, server) { server.timeout(req, 0); return adapter.respond(req); }});
@@ -109,7 +115,7 @@ async function trial(task: Bug, client: Client, model: string, probe: boolean) {
     const changes = diff(before,after,task.scope);
     const ready = adapter.attempts > 0 && !adapter.error && (adapter.answers > 0 || adapter.invalid > 0);
     const passed = ready && changes.changed.length > 0 && !changes.changed.includes("repro.ts") && await grade(task,ws,after);
-    const row = {client,task:task.id,completed:code===0,requests:adapter.attempts,corrections:adapter.corrected,
+    const row: Measurement = {client,task:task.id,completed:code===0,requests:adapter.attempts,corrections:adapter.corrected,
       invalid:adapter.invalid,changed:changes.changed.length>0,seconds:elapsed,timedOut:code===124,
       result:!ready ? "unavailable" : passed ? "pass" : "fail"};
     console.log("CHECK "+JSON.stringify(row));
