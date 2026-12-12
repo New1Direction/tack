@@ -123,8 +123,9 @@ test.skipIf(!hasSandbox)("real checker sees the workspace read-only, scratch wri
   const ws = tmpWorkspace();
   writeFileSync(join(ws, "input"), "ok");
   const command = 'test "$(cat input)" = ok && test -z "$ANTHROPIC_API_KEY" && ! touch changed && touch "$TMPDIR/ok"';
-  const r = cli(ws, ["--max-turns", "1", "--check", command, "--check-file", "input", "verify"], ["done"]);
-  expect(r).toMatchObject({ status: "verified", exit_code: 0 });
+  const r = cli(ws, ["--max-turns", "1", "--check", command, "--check-file", "input", "Check the workspace."], ["done"]);
+  expect(r).toMatchObject({ reason: "verified", status: "verified", exit_code: 0 });
+  expect(readLog(r.log)).toContainEqual(expect.objectContaining({ event: "check", passed: true, exit_code: 0 }));
   expect(existsSync(join(ws, "changed"))).toBe(false);
   expect(readFileSync(join(ws, "input"), "utf8")).toBe("ok");
 }, 30_000);
