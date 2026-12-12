@@ -63,7 +63,7 @@ export function planEdit(p: string, current: ReturnType<typeof readTarget>, newT
 export interface RawResult { output: string; isError: boolean; extra: Record<string, unknown>; durationMs: number }
 
 /** The bash start barrier (see runProcess): `release` records that the command may start. */
-export interface StartGate { marker: string; release: (pid: number) => void }
+export interface StartGate { release: (pid: number) => void }
 
 export interface ToolRuntimeOptions {
   workspace: string;

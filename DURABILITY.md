@@ -83,13 +83,13 @@ The log can't drive recovery on its own, for four reasons:
 3. **It lacks provider state** needed to continue the conversation: the reasoning blocks some providers require back.
 4. **It isn't fsynced.**
 
-So there are exactly four new things, all in `~/.config/tack/recovery/<run-id>/` (see section 6 for why there):
+Tack stores three things in `~/.config/tack/recovery/<run-id>/` (see section 6 for why there):
 
 1. **`journal.jsonl`.** An append-only, hash-chained list of operation records, fsynced before Tack acts on it.
    It holds raw (unscrubbed) model responses and tool results, because recovery must replay exactly what
    happened.
-2. **`checkpoint-<turn>.md`.** A copy of the transcript exactly as it was sent in the latest model request,
-   written atomically (temp file, F_FULLFSYNC, rename, directory fsync). The previous one is deleted only after
+2. **`checkpoint-<turn>.md`.** A copy of the full transcript used to build the latest model request,
+   written atomically (temp file, fsync, rename, directory fsync). The previous one is deleted only after
    the new one's record is on disk. After a model switch, effort change or manual summary, a chat writes
    `checkpoint-<turn>-<record>.md` with the current transcript. The journal records the selection and
    the corresponding log hash. Recovery restores this checkpoint and waits for the next message.
@@ -97,15 +97,15 @@ So there are exactly four new things, all in `~/.config/tack/recovery/<run-id>/`
    owns the run, and released by the kernel when that process dies, so there's no stale-lock guessing. The file
    holds pid, host and start time only for the "owned by" message. `flock` is reliable on local disks only: on
    NFS or SMB two hosts may both get it, so a config folder on a network drive is not supported.
-4. **`ops/<op>.started`.** An empty marker the bash start gate creates just before it runs the command (below).
 
 The sealed log stays the audit record. The transcript stays the model's editable context. Neither changes format.
 
 **Why checkpoints and not deterministic replay** (re-running the loop from turn 1 with recorded results, as
 Temporal does): the loop reads the wall clock (cut timing, meters), workspace images and past runs. A replay
 would need every one of those intercepted and recorded, and one missed read would silently diverge. The
-checkpoint approach records the one thing that matters for correctness instead: the exact context each model
-call saw. Anything after a checkpoint that wasn't sent yet can be regenerated freely.
+checkpoint approach records the one thing that matters for correctness instead: the full input for each model call.
+Recovery rebuilds the bounded request using the saved model window. A `context_retry` record carries the
+reduced budget forward for the same provider and model, including after a restart.
 
 ## 4. Operations, IDs and states
 
@@ -149,13 +149,14 @@ What recovery does depends on the tool's class:
 | escape | bash_outside_sandbox | ask again in a chat, deny when unattended; the old approval never counts | same as bash |
 | opaque | extension tools, MCP (via `tack mcp` inside bash) | halt, unknown | halt, unknown |
 
-**Start barrier for bash.** Bash is started behind a three-line `/bin/sh` gate, outside the sandbox, that
-waits on a pipe. Tack writes `released` with the process-group ID to the journal, fsyncs, then opens the gate.
-If Tack dies before that, the pipe closes and the gate exits without running anything (end of file means abort,
-never go). So "intended but not released" proves the command never ran, and a kill just before a bash call needs
-no human. As built there's one more step: the gate creates `ops/<op>.started` right before `exec`, so "released,
-process group gone, no marker" also proves the command never started (Tack died between the record and the go).
-A marker means it started: outcome unknown.
+**Start barrier for bash and acceptance checks.** A small `/bin/sh` gate waits for `go` on a pipe.
+Tack records `released` with the process group ID and fully syncs the journal before sending `go`.
+A closed pipe aborts the command. A failed write or flush keeps the gate closed and blocks further
+journal appends until recovery. On macOS, a failed `F_FULLFSYNC` also stops the operation.
+
+Without a release record, Tack can safely try the command. With a release and no saved result, Tack
+reports an unknown outcome even if it died before sending `go`. Files can disappear after power loss,
+so recovery never uses a missing start marker as evidence that a command did not run.
 
 This is where I'd challenge the brief: without the barrier, every kill near a bash call would have to halt,
 even one microseconds before the spawn.
@@ -350,8 +351,8 @@ checkpoints for a 2.3 KB transcript and 15 KB log; deleted after sealing.
 
 ## 12. Known limits and counterexamples
 
-- **A bash command that started is never re-run automatically,** even one as harmless as `echo ok`. Tack can't
-  tell harmless from harmful, so it halts; the person resolves it.
+- **A released command without a result halts by default.** An explicit `--resolve OP=rerun` or
+  `--on-unknown retry` accepts the possibility of duplicate effects.
 - **Kills before the run record is written** (transcript creation, the first journal write) halt with "nothing
   ran"; the person starts the task again. Nothing is lost, but it isn't automatic.
 - **A model answer received but not yet saved is requested again** on recovery. It's counted
@@ -364,6 +365,5 @@ checkpoints for a 2.3 KB transcript and 15 KB log; deleted after sealing.
   approval and active time now have tests in `test/durable-chat.test.ts`, `test/durable-ext.test.ts` and
   `test/durable-boundaries.test.ts`.
 - **Same user, same host.** Anything running as you outside the sandbox can rewrite the journal consistently.
-- **Power loss and the start marker:** the gate's `started` marker is not synced. After a power cut (not a
-  process kill) a command that did start could look as if it never started, and recovery would run it again.
-  Syncing the marker would close this at the cost of a sync per bash call; it is left open and documented.
+- **Power loss** assumes the local disk honors full sync and the journal remains intact. The crash tests
+  cover a lost process before and after release, including repeated recovery. They do not cut power to hardware.

@@ -3,7 +3,7 @@ import { providerKey } from "./index.ts";
 import { effortLevels } from "./effort.ts";
 import { catalogModel } from "./catalog.ts";
 
-export interface AccountModel { model: string; label?: string; levels?: string[] }
+export interface AccountModel { model: string; label?: string; levels?: string[]; contextWindow?: number }
 const gatewayLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const allowed = new Set(["off", "on", ...gatewayLevels]);
 
@@ -40,7 +40,9 @@ export function parseAccountModels(data: unknown, provider: string): AccountMode
         levels = gatewayLevels.filter(l => accepts.includes(l) && (l !== "none" || !row.reasoning.mandatory));
       }
     }
-    models.set(model, { model, label, levels });
+    const limit = row.context_window ?? row.context_length ?? row.max_input_tokens;
+    const contextWindow = Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
+    models.set(model, { model, label, levels, contextWindow });
   }
   return [...models.values()];
 }
@@ -50,6 +52,10 @@ export class AccountModels {
   private entries = new Map<string, AccountModel[]>();
 
   constructor(private readonly customEndpoint: boolean) {}
+
+  contextWindow(provider: string, model: string) {
+    return this.entries.get(provider)?.find(m => m.model === model)?.contextWindow;
+  }
 
   levels(provider: string, model: string) {
     return this.entries.get(provider)?.find(m => m.model === model)?.levels ?? effortLevels(provider, model);

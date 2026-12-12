@@ -34,6 +34,14 @@ test("a bash call killed before its gate released never ran, so recovery runs it
   expect(effects(o.ws)).toEqual(["A", "B"]);
 }, SLOW);
 
+test("a durable release with no result never authorizes another attempt, even before go", async () => {
+  const o = await scenario({ crashAt: "tool.after-release:1", haltAttempts: 2 });
+  expect(o.end).toBe("halted");
+  expect(o.halts).toHaveLength(2);
+  expect(o.halts.every(h => h.includes("outcome unknown") && h.includes("t1.c0"))).toBe(true);
+  expect(counter(o.ws, "A")).toBe(0);
+}, SLOW);
+
 test("a model answer saved before the kill is never requested again", async () => {
   const o = await scenario({ crashAt: "model.after-save:2" });
   expect(o.end).toBe("completed");

@@ -35,8 +35,10 @@ export function syncFd(fd: number, level: SyncLevel): void {
   else fsyncSync(fd);
 }
 
-/** Durable to the disk itself: F_FULLFSYNC on macOS (falling back to fsync if the filesystem refuses), fsync elsewhere. */
+/** Refuse to release an effect when the disk cannot confirm a full flush. */
 export function fullSync(fd: number): void {
-  if (process.platform === "darwin" && libc().symbols.fcntl(fd, F_FULLFSYNC) === 0) return;
-  fsyncSync(fd);
+  if (process.platform !== "darwin") return fsyncSync(fd);
+  if (libc().symbols.fcntl(fd, F_FULLFSYNC) !== 0) {
+    throw new Error("Cannot flush the recovery journal to disk (F_FULLFSYNC failed). Use a local disk that supports full sync.");
+  }
 }
