@@ -280,7 +280,7 @@ test.skipIf(!hasSandbox)("sandbox: bash cannot write earlier runs, the sealed lo
 });
 
 for (const mode of ["none", "workspace"] as const) {
-  test(`file tools cannot write the transcript or the sealed log, even without the OS sandbox (${mode})`, async () => {
+  test.skipIf(mode === "workspace" && !hasSandbox)(`file tools cannot write the transcript or the sealed log, even without the OS sandbox (${mode})`, async () => {
     const { old, current, call } = setupRuns(mode);
     const oldEdit = await call("edit", { path: join(old, "log", "execution.log.jsonl"), new_text: "x" });
     expect(oldEdit.is_error).toBe(true);

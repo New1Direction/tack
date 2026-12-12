@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { migrateConfig } from "../src/config-migrate.ts";
 import { ExecutionLog } from "../src/log.ts";
 import { configDir, privateDirs } from "../src/paths.ts";
+import { hasSandbox } from "./host.ts";
 import { detectSandboxKind, type SandboxSpec } from "../src/sandbox.ts";
 import { ToolRuntime } from "../src/tools.ts";
 import { tmpWorkspace } from "./helpers.ts";
 
-const hasSandbox = detectSandboxKind() !== null;
 const saved = { HOME: process.env.HOME, TACK_CONFIG_DIR: process.env.TACK_CONFIG_DIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
 let home = "";
 beforeEach(() => {

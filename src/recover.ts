@@ -12,7 +12,7 @@ import { ExecutionLog } from "./log.ts";
 import { Journal, JournalError, recoveryDir, recoveryRoot, type JournalRecord } from "./journal.ts";
 import { describeHolder, RunJournal, RunLock, sha256, type ToolClass } from "./durable.ts";
 import { readTarget, targetHash, type RawResult } from "./tools.ts";
-import { killGroup } from "./proc.ts";
+import { canonical } from "./paths.ts";
 import { crashPoint } from "./crash.ts";
 import { estimateCostUsd, type Rates } from "./pricing.ts";
 import { emptyUsage, type ProviderOutput, type Usage } from "./types.ts";
@@ -66,10 +66,14 @@ export const JOURNAL_MAX_AGE_MS = 7 * DAY_MS;
 
 /** Process groups: is the group recorded at `atMs` still alive? A reused group ID (new leader) does not count. */
 export function groupAlive(pgid: number, atMs: number): boolean {
-  const r = spawnSync("ps", ["-A", "-o", "pid=,pgid=,etime="], { encoding: "utf8" });
-  if (r.status !== 0) return true; // can't tell: assume alive, the safe answer
+  const r = spawnSync("ps", ["-A", "-o", "pid=,pgid=,etime=,stat="], { encoding: "utf8" });
+  if (r.status !== 0) {
+    // Some hosts deny ps. Only ESRCH proves the group is gone.
+    try { process.kill(-pgid, 0); } catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; }
+    return true;
+  }
   const members = r.stdout.trim().split("\n").map((l) => l.trim().split(/\s+/)).filter((f) => Number(f[1]) === pgid);
-  if (!members.length) return false;
+  if (!members.some(f => !f[3]?.startsWith("Z"))) return false;
   const leader = members.find((f) => Number(f[0]) === pgid);
   if (!leader) return true; // a group can't be reused while it still has members
   const startMs = Date.now() - etimeMs(leader[2]!);
@@ -126,7 +130,7 @@ function activeTime(records: readonly JournalRecord[]): { activeMs: number; down
 }
 
 /** Decides each tool call of the replayed turn that was intended but has no saved result. */
-function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, killOrphans: boolean, killed: string[], onUnknown: string): { decisions: Map<string, Decision>; unknown: string[]; reasons: string[] } {
+function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, killed: string[], onUnknown: string): { decisions: Map<string, Decision>; unknown: string[]; reasons: string[] } {
   const decisions = new Map<string, Decision>();
   const unknown: string[] = [], reasons: string[] = [];
   const intended = rj.records.filter((r) => r.state === "intended" && opTurn(r.op) === turn);
@@ -151,11 +155,7 @@ function decide(rj: RunJournal, turn: number, resolve: Map<string, string>, kill
       settleable = true;
       if (!released) verdict = { kind: "rerun", why: "the command was never released past its start gate, so it never ran" };
       else if (killed.includes(op)) why = "its process group was still running and was killed by --kill-orphans; it may have taken partial effect";
-      else if (groupAlive(released.pgid as number, released.at as number)) {
-        settleable = false; // running now: skipping or retrying it could act twice at once
-        why = `its process group ${String(released.pgid)} is still running`;
-        if (!killOrphans) why += "; wait for it to finish, or pass --kill-orphans (the outcome then stays unknown)";
-      } else if (!existsSync(rj.markerPath(op))) verdict = { kind: "rerun", why: "the gate was released but never started the command" };
+      else if (!existsSync(rj.markerPath(op))) verdict = { kind: "rerun", why: "the gate was released but never started the command" };
       else why = "the command started, and Tack stopped before its result was saved";
       const sent = rj.records.filter((r) => r.state === "sent" && r.op.startsWith(`${op}.mcp`));
       if (why && sent.length) why += `; it had sent ${sent.map((r) => `MCP ${String(r.server)} ${String(r.tool)}`).join(", ")}`;
@@ -207,6 +207,11 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   catch (e) { throw new Halt(`recovery journal for ${runId} can't be trusted: ${(e as Error).message}`); }
   const meta = journal.records[0];
   if (!meta || meta.op !== "run" || meta.state !== "started") throw new Halt(`run ${runId} stopped during startup, before any model or tool call: nothing ran. Start the task again; tack recover ${runId} --discard removes it.`);
+  // Validate the journal's absolute paths before reopening the log or touching any process.
+  if (typeof meta.workspace !== "string" || meta.run_dir !== runDir ||
+      runDir !== join(meta.workspace, ".harness", "runs", runId) || canonical(runDir) !== runDir) {
+    throw new Halt(`run ${runId} does not match its original workspace and run directory`);
+  }
   const rj = RunJournal.resume(runId, journal, lock);
 
   let log: ExecutionLog, logDropped: number;
@@ -265,12 +270,26 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
     .filter((r) => r.state === "answered" && /^t\d+\.m$/.test(r.op) && opTurn(r.op) < turn && opTurn(r.op) >= (dropped ?? 0) && r.output_key)
     .map((r) => [r.output_key as string, (r.response as { providerOutput: ProviderOutput }).providerOutput]);
 
-  // Leftover process groups from any command this run released.
+  // Even a finished shell may have a background writer. No decision, saved result
+  // or pending seal can override a live group.
   const orphans: string[] = [], killed: string[] = [];
   for (const r of journal.records.filter((x) => x.state === "released")) {
-    if (!groupAlive(r.pgid as number, r.at as number)) continue;
-    orphans.push(`${r.op} (process group ${String(r.pgid)})`);
-    if (opts.killOrphans) { killGroup(r.pgid as number); killed.push(r.op); }
+    const pgid = r.pgid as number, at = r.at as number;
+    if (!Number.isSafeInteger(pgid) || pgid <= 1 || !Number.isFinite(at)) throw new Halt("invalid process group record");
+    if (!groupAlive(pgid, at)) continue;
+    orphans.push(`${r.op} (process group ${pgid})`);
+    if (opts.killOrphans) {
+      try { process.kill(-pgid, "SIGKILL"); } catch { /* check for exit below */ }
+      const until = Date.now() + 1500;
+      while (groupAlive(pgid, at) && Date.now() < until) Bun.sleepSync(25);
+      if (!groupAlive(pgid, at)) { killed.push(r.op); continue; }
+    }
+    const sent = journal.records.filter(x => x.state === "sent" && x.op.startsWith(`${r.op}.mcp`));
+    const detail = sent.length ? `; sent ${sent.map(x => `MCP ${x.server} ${x.tool}`).join(", ")}` : "";
+    const why = `${r.op} process group ${pgid} is still running or its exit could not be verified, outcome unknown${detail}. ` +
+      "Wait for it to finish or use --kill-orphans. An unfinished call will still have an unknown outcome.";
+    writeFileSync(join(dir, "halted.json"), JSON.stringify({ at: new Date().toISOString(), orphans, reasons: [why] }));
+    throw new Halt(why);
   }
 
   const recovered: Recovered = {
@@ -281,14 +300,12 @@ export function prepareRecovery(runDir: string, opts: RecoverOptions, version: s
   if (ending) return { finalize: recovered };
 
   const onUnknown = String((meta.values as Values)["on-unknown"] ?? "halt");
-  const { decisions, unknown, reasons } = decide(rj, turn, opts.resolve, opts.killOrphans, killed, onUnknown);
-  const strayOrphans = orphans.filter((o) => !killed.some((k) => o.startsWith(k)) && !unknown.some((u) => o.startsWith(u)));
+  const { decisions, unknown, reasons } = decide(rj, turn, opts.resolve, killed, onUnknown);
   if (unknown.length) {
     writeFileSync(join(dir, "halted.json"), JSON.stringify({ at: new Date().toISOString(), unknown, reasons }));
     throw new Halt([
       `Run ${runId} can't continue safely: ${unknown.length === 1 ? "one operation has" : `${unknown.length} operations have`} an unknown outcome.`,
       ...reasons.map((r) => `  ${r}`),
-      ...(strayOrphans.length ? [`Still running from this run: ${strayOrphans.join(", ")}.`] : []),
       `Check what happened, then: tack recover ${runId} --resolve ${unknown[0]}=skip (continue; the model is told the outcome is unknown)`,
       `                     or: tack recover ${runId} --resolve ${unknown[0]}=rerun (run it again; you accept a possible duplicate)`,
     ].join("\n"), unknown);

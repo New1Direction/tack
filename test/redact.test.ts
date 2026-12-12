@@ -21,6 +21,14 @@ test("API keys, URL passwords, PEM and hex private keys are replaced by their ki
   expect(hex.kinds).toHaveLength(1);
 });
 
+test("long unbroken output preserves neighboring URL redactions", () => {
+  const text = "a2.".repeat(100_000);
+  const input = text + " 1.+git+ssh://user:" + "x".repeat(4) + "@example.invalid";
+  const result = run(input);
+  expect(result.kinds).toEqual(["url_password"]);
+  expect(result.out).toBe(text + " 1.+git+ssh://user:[REDACTED:url_password]@example.invalid");
+});
+
 test("12 or more BIP-39 words in a row are a seed phrase", () => {
   const p = "legal winner thank year wave sausage worth useful legal winner thank yellow";
   // Adjacent words that happen to be BIP-39 words ("keep") go too: erring on the safe side.

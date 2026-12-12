@@ -8,5 +8,10 @@ export function runNote(runId: string, logPath: string, transcriptPath: string, 
 
 /** True for a METER block body that holds a run note. */
 export function isRunNoteBlock(body: string): boolean {
-  return /^note: run \S+: execution log \S+; transcript \S+(?:; skills \S+)?$/m.test(body);
+  return runNoteId(body) !== undefined;
+}
+
+/** Paths in run notes may include spaces. */
+export function runNoteId(body: string): string | undefined {
+  return /^note: run ([A-Za-z0-9_-]+): execution log .+; transcript .+$/m.exec(body)?.[1];
 }

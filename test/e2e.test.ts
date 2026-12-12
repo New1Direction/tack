@@ -2,12 +2,11 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
-import { hasLoopback, hasSandbox } from "./host.ts";
+import { fixtureSandbox, hasSandbox } from "./host.ts";
 import { anthropicServer, responsesServer } from "./mock-apis.ts";
 import { runCli, TEST_CONFIG, tmpWorkspace, writePng } from "./helpers.ts";
 import { readLog } from "./helpers.ts";
 
-const httpTest = test.skipIf(!hasLoopback);
 const stops: Array<() => void> = [];
 afterAll(() => stops.forEach((s) => s()));
 
@@ -27,7 +26,7 @@ function textOf(msg: Record<string, any>): string {
 
 const TASK = "Create hello.txt containing hello world and verify it.";
 
-httpTest("claude-api: full loop with log protection, a read-only transcript, images and a cut-off reply", async () => {
+test.skipIf(!hasSandbox)("claude-api: full loop with log protection, a read-only transcript, images and a cut-off reply", async () => {
   const ws = tmpWorkspace("mh-e2e-");
   writePng(ws);
   let paths: { log: string; transcript: string } | null = null;
@@ -101,7 +100,7 @@ httpTest("claude-api: full loop with log protection, a read-only transcript, ima
   expect(readFileSync(join(ws, ".harness", ".gitignore"), "utf8")).toBe("*\n");
 }, 60_000);
 
-httpTest("openai-api: Responses SSE loop survives a dropped stream", async () => {
+test("openai-api: Responses SSE loop survives a dropped stream", async () => {
   const ws = tmpWorkspace("mh-e2e-oa-");
   const api = responsesServer({
     token: (a) => a === "Bearer sk-test",
@@ -123,7 +122,7 @@ httpTest("openai-api: Responses SSE loop survives a dropped stream", async () =>
     },
   });
   stops.push(api.stop);
-  const r = await runCli(["--provider", "openai-api", "--effort", "high", "-w", ws, "say hi"], { OPENAI_API_KEY: "sk-test", OPENAI_BASE_URL: api.url }, ws);
+  const r = await runCli([...fixtureSandbox, "--provider", "openai-api", "--effort", "high", "-w", ws, "say hi"], { OPENAI_API_KEY: "sk-test", OPENAI_BASE_URL: api.url }, ws);
   if (r.code !== 0) console.error(r.stderr, api.rec.errors);
   expect(api.rec.errors).toEqual([]);
   expect(r.code).toBe(0);
@@ -137,7 +136,7 @@ httpTest("openai-api: Responses SSE loop survives a dropped stream", async () =>
   expect([...keys][0]).toBe(start.run_id);
 }, 60_000);
 
-httpTest("no sandbox: a bash write to the log is detected, undone and recorded", async () => {
+test("no sandbox: a bash write to the log is detected, undone and recorded", async () => {
   const ws = tmpWorkspace("mh-e2e-ns-");
   let logPath = "";
   const api = anthropicServer((turn, body) => {
@@ -159,14 +158,14 @@ httpTest("no sandbox: a bash write to the log is detected, undone and recorded",
   expect(r.stderr).toContain("execution log was modified 1 time");
 }, 60_000);
 
-httpTest("max-turns stops the run with exit code 2", async () => {
+test("max-turns stops the run with exit code 2", async () => {
   const ws = tmpWorkspace("mh-e2e-mt-");
   const api = anthropicServer((turn) => ({
     stop_reason: "tool_use",
     content: [{ type: "tool_use", id: `t${turn}`, name: "bash", input: { command: "true" } }],
   }));
   stops.push(api.stop);
-  const r = await runCli(["--provider", "claude-api", "--max-turns", "3", "-w", ws, "loop forever"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
+  const r = await runCli([...fixtureSandbox, "--provider", "claude-api", "--max-turns", "3", "-w", ws, "loop forever"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
   expect(r.code).toBe(2);
   expect(r.stdout).toContain("turn limit of 3 reached");
   const runs = readdirSync(join(ws, ".harness", "runs"));
@@ -184,7 +183,7 @@ test("verify with a missing or empty path is a usage error and never starts a ru
   expect(existsSync(join(ws, ".harness"))).toBe(false);
 }, 30_000);
 
-httpTest("--json prints one outcome line on stdout and reads AGENTS.md into the prompt", async () => {
+test("--json prints one outcome line on stdout and reads AGENTS.md into the prompt", async () => {
   // Arrange
   const ws = tmpWorkspace("mh-e2e-json-");
   writeFileSync(join(ws, "AGENTS.md"), "PROJECT-RULE: answer in one word.\n");
@@ -198,10 +197,10 @@ httpTest("--json prints one outcome line on stdout and reads AGENTS.md into the 
   stops.push(api.stop);
 
   // Act
-  const ok = await runCli(["--provider", "claude-api", "--json", "-w", ws, "say done"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
+  const ok = await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "-w", ws, "say done"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url }, ws);
   const loop = anthropicServer((turn) => ({ stop_reason: "tool_use", content: [{ type: "tool_use", id: `t${turn}`, name: "bash", input: { command: "true" } }] }));
   stops.push(loop.stop);
-  const stopped = await runCli(["--provider", "claude-api", "--json", "--max-turns", "2", "-w", ws, "loop"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: loop.url }, ws);
+  const stopped = await runCli([...fixtureSandbox, "--provider", "claude-api", "--json", "--max-turns", "2", "-w", ws, "loop"], { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: loop.url }, ws);
 
   // Assert
   expect(ok.code).toBe(0);
@@ -246,7 +245,7 @@ async function nudgeRun(contexts: number[], timing = "immediate") {
     },
   });
   try {
-    const r = await runCli(["--cut-nudge", "--cut-timing", timing, "--provider", "openai-api", "-w", ws, "Inspect files."],
+    const r = await runCli([...fixtureSandbox, "--cut-nudge", "--cut-timing", timing, "--provider", "openai-api", "-w", ws, "Inspect files."],
       { OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: api.url }, ws);
     expect(r.code).toBe(0);
     const runs = join(ws, ".harness/runs");
@@ -254,7 +253,7 @@ async function nudgeRun(contexts: number[], timing = "immediate") {
   } finally { api.stop(); }
 }
 
-httpTest("the nudge waits for 40k and a 3-turn-old block, repeats every +30k at most 3 times, and lists only seen blocks", async () => {
+test("the nudge waits for 40k and a 3-turn-old block, repeats every +30k at most 3 times, and lists only seen blocks", async () => {
   const { seen, entries } = await nudgeRun([20_000, 35_000, 45_000, 50_000, 76_000, 80_000, 110_000, 150_000, 200_000]);
 
   // Block IDs are r<log seq> of each read result.
@@ -269,7 +268,7 @@ httpTest("the nudge waits for 40k and a 3-turn-old block, repeats every +30k at 
   expect(seen[0]!.line).toEndWith(`To cut these 3: "$TACK_BIN" cut ${id(0)} ${id(1)} ${id(2)}`);
 }, 60_000);
 
-httpTest("with --cut-timing auto the nudge lists only cuts that would pay for themselves now", async () => {
+test("with --cut-timing auto the nudge lists only cuts that would pay for themselves now", async () => {
   // a.txt and b.txt are small and deep in the transcript; huge.txt is large and near the end.
   const { entries } = await nudgeRun([20_000, 35_000, 45_000, 50_000, 76_000, 80_000, 110_000, 150_000, 200_000], "auto");
   const reads = entries.filter(e => e.event === "tool_exec");
@@ -279,13 +278,13 @@ httpTest("with --cut-timing auto the nudge lists only cuts that would pay for th
   expect(entries[0]!.cut).toEqual({ timing: "auto", turns_left: "estimated" });
 }, 60_000);
 
-httpTest("below 40k there is no nudge", async () => {
+test("below 40k there is no nudge", async () => {
   const { seen, entries } = await nudgeRun(Array(9).fill(39_999));
   expect(seen).toEqual([]);
   expect(entries.some(e => e.event === "cut_nudge")).toBe(false);
 }, 60_000);
 
-httpTest("--compact-at summarizes older turns once context passes the threshold and counts the summary's cost", async () => {
+test("--compact-at summarizes older turns once context passes the threshold and counts the summary's cost", async () => {
   // Arrange
   const ws = tmpWorkspace();
   writeFileSync(join(ws, "a.txt"), "ALPHA-OUTPUT\n");
@@ -304,7 +303,7 @@ httpTest("--compact-at summarizes older turns once context passes the threshold 
   stops.push(api.stop);
 
   // Act
-  const r = await runCli(["--compact-at", "60000", "--no-cut", "--provider", "openai-api", "-w", ws, "Read files."],
+  const r = await runCli([...fixtureSandbox, "--compact-at", "60000", "--no-cut", "--provider", "openai-api", "-w", ws, "Read files."],
     { OPENAI_API_KEY: "fixture", OPENAI_BASE_URL: api.url }, ws);
 
   // Assert
@@ -354,7 +353,7 @@ async function escapeRun(extraArgs: string[]) {
   }
 }
 
-httpTest.skipIf(!hasSandbox)("unattended: a request to leave the sandbox is denied unless the run started with --approve-unsandboxed", async () => {
+test.skipIf(!hasSandbox)("unattended: a request to leave the sandbox is denied unless the run started with --approve-unsandboxed", async () => {
   const denied = await escapeRun([]);
   expect(denied.offered).toContain("bash_outside_sandbox");
   expect(denied.wrote).toBe(false);
@@ -368,7 +367,7 @@ httpTest.skipIf(!hasSandbox)("unattended: a request to leave the sandbox is deni
 }, 60_000);
 
 for (const timing of ["auto", "deferred", "immediate"] as const) {
-  httpTest(`claude-api cut timing ${timing}: a tail cut that pays is ${timing === "deferred" ? "kept waiting" : "applied before the next turn"}`, async () => {
+  test(`claude-api cut timing ${timing}: a tail cut that pays is ${timing === "deferred" ? "kept waiting" : "applied before the next turn"}`, async () => {
     const ws = tmpWorkspace("mh-e2e-ct-");
     writeFileSync(join(ws, "big.txt"), Array.from({ length: 400 }, (_, i) => `line ${i} ${"y".repeat(60)}`).join("\n"));
     let paths: { log: string; transcript: string } | undefined;

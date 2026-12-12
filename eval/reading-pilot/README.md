@@ -12,4 +12,8 @@ bun eval/reading-pilot/run.ts --out DIR              # 10 runs on deepseek-v4-pr
 bun eval/reading-pilot/run.ts --model deepseek-flash --scale 4 --arms nomgmt --out DIR
 ```
 
+Submit one literal Python dictionary with string keys and values. The grader parses the assignment without importing the module. Computed expressions, duplicate keys and extra statements are rejected. A module docstring is allowed.
+
+The comparison requires five complete pairs. A single arm or a budget stop partway through the experiment still produces per-task scores, with an inconclusive comparison.
+
 A task passes only when every entry is right; the share of right entries, peak context, turns, cost and why a failure happened (context limit, run limit, error, wrong answer) are recorded in `trials.jsonl`. The decision rule is printed and saved with the results. Results so far are in [FINDINGS.md](../../FINDINGS.md).

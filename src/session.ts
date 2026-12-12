@@ -14,7 +14,7 @@ import { recoveryDir } from "./journal.ts";
 import { lockFree } from "./durable.ts";
 import { recoveryStatus } from "./recover.ts";
 import { canonical, within } from "./paths.ts";
-import { HEADER_RE, parseMeta, PIN_END, unescapeBody } from "./transcript.ts";
+import { HEADER_RE, resultRefs, PIN_END, unescapeBody } from "./transcript.ts";
 
 type Entry = Record<string, unknown>;
 
@@ -31,8 +31,8 @@ export interface ParentRun {
 
 export interface Session {
   parent: ParentRun;
-  /** Log sequence number of the tool call the branch was taken after, or null for a resume. */
-  at: number | null;
+  /** Log sequence, qualified by the source run for inherited calls. Null for a resume. */
+  at: number | string | null;
   /** The parent's transcript after the pinned task, as copied. */
   body: string;
   bodySha256: string;
@@ -106,26 +106,27 @@ const TURN_START = new Set(["ASSISTANT", "USER", "TOOL_CALL"]);
  * Keeps everything up to the end of the turn that ran tool call `seq` (its log sequence number, the N in cN or rN).
  * Cutting at a turn's end means no tool call is ever left without its result.
  */
-export function cutAtTurn(body: string, seq: number): string {
+export function cutAtTurn(body: string, seq: number | string, currentRun?: string): string {
   const headers = [...body.matchAll(new RegExp(HEADER_RE.source, "gm"))];
-  const i = headers.findIndex((m) => m[1] === "TOOL_RESULT" && parseMeta(m[2]).seq === String(seq));
+  const refs = resultRefs(body, headers, currentRun);
+  const i = headers.findIndex((_, index) => refs.get(index) === String(seq));
   if (i === -1) throw new Error(`No tool result r${seq} in that run's transcript; tack cut --list in the run shows block IDs`);
   const next = headers.slice(i + 1).find((m) => TURN_START.has(m[1]!));
   return next ? body.slice(0, next.index) : body;
 }
 
-/** Parses --at: "12", "c12" or "r12". */
-export function parseBranchPoint(at: string): number {
-  const m = /^[cr]?([1-9]\d*)$/.exec(at.trim());
+/** Parse local or run-qualified branch points, including c12 and r12@RUN. */
+export function parseBranchPoint(at: string): number | string {
+  const m = /^[cr]?([1-9]\d*(?:@[A-Za-z0-9_-]+)?)$/.exec(at.trim());
   if (!m) throw new Error(`--at must be a block ID like c12 or r12, got "${at}"`);
-  return Number(m[1]);
+  return m[1]!.includes("@") ? m[1]! : Number(m[1]);
 }
 
 export function openSession(workspace: string, ref: string, at?: string, store?: string): Session {
   const parent = loadParent(resolveRun(workspace, ref), store);
   const whole = transcriptBody(parent.transcriptPath);
   const seq = at === undefined ? null : parseBranchPoint(at);
-  const body = seq === null ? whole : cutAtTurn(whole, seq);
+  const body = seq === null ? whole : cutAtTurn(whole, seq, parent.runId);
   return { parent, at: seq, body, bodySha256: createHash("sha256").update(body).digest("hex") };
 }
 
@@ -167,7 +168,7 @@ export function verifyChain(logPath: string, opts: { chainOnly?: boolean; store?
 export interface RunSummary {
   runId: string;
   parent: string | null;
-  at: number | null;
+  at: number | string | null;
   task: string;
   reason: string;
   turns: number | null;
@@ -195,7 +196,7 @@ export function listRuns(workspace: string): RunSummary[] {
       return {
         runId,
         parent: typeof parent?.run_id === "string" ? parent.run_id : null,
-        at: typeof parent?.at === "number" ? parent.at : null,
+        at: typeof parent?.at === "number" || typeof parent?.at === "string" ? parent.at : null,
         task: String(start.message ?? start.task ?? ""),
         reason: end ? String(end.reason) : unsealedStatus(runId),
         turns,

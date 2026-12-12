@@ -39,15 +39,19 @@ jobs:
           ANTHROPIC_API_KEY: test-key
         with:
           task: Run one command and answer.
+          check: grep -q 'Rule for the self-check' AGENTS.md
+          check-file: AGENTS.md
           upload-log: "true"
           working-directory: ${{ runner.temp }}/project
       - name: Check the outputs
         env:
           REASON: ${{ steps.tack.outputs.reason }}
+          STATUS: ${{ steps.tack.outputs.status }}
           RESULT: ${{ steps.tack.outputs.result }}
           LOG: ${{ steps.tack.outputs.log }}
         run: |
-          test "$REASON" = completed
+          test "$REASON" = verified
+          test "$STATUS" = verified
           test "$RESULT" = ACTION-OK
           grep -q ran-in-sandbox "$LOG"
           bun src/index.ts verify "$LOG"

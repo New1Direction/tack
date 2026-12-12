@@ -34,9 +34,10 @@ const kTokens = (n: number) => `${Math.round(n / 1000)}k`;
 export function cutNudge(contextNow: number, biggest: readonly Pick<BlockSize, "id" | "tool" | "chars">[], shell = true): string {
   const list = biggest.map(b => `${b.id} (${b.tool}, ${b.chars.toLocaleString("en-US")} chars)`).join(", ");
   const ids = biggest.map(b => b.id).join(" ");
+  const source = biggest.some(b => b.id.includes("@")) ? "For IDs ending in @RUN, use that earlier run's log. " : "";
   return `Context is ${kTokens(contextNow)} tokens. Largest blocks you have already seen: ${list}. ` +
     "Nothing is lost by cutting: a cut block becomes a one-line pointer and its full output stays in the execution log " +
-    (shell ? '(jq on "$TACK_LOG" gets it back). ' : "(the read tool can read it back). ") +
+    (shell ? '(jq on "$TACK_LOG" gets it back). ' : "(the read tool can read it back). ") + source +
     `To cut ${biggest.length === 1 ? "it" : `these ${biggest.length}`}: ` +
     (shell ? `"$TACK_BIN" cut ${ids}` : `call cut with {"blocks": ${JSON.stringify(biggest.map(b => b.id))}}`);
 }

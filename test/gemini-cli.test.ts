@@ -5,7 +5,9 @@ import { McpBridge } from "../src/providers/gemini-cli-bridge.ts";
 import { checkpointText, cliSettings, GeminiCliProvider } from "../src/providers/gemini-cli.ts";
 import type { Message, ToolDefinition } from "../src/types.ts";
 import { outcomeOf, readLog, ROOT, runCli, tmpWorkspace } from "./helpers.ts";
+import { hasLoopback, hasSandbox } from "./host.ts";
 
+const bridgeTest = test.skipIf(!hasLoopback);
 const FAKE = join(ROOT, "test", "fixtures", "fake-gemini");
 const READ_TOOL: ToolDefinition = { name: "read", description: "Read a file.", input_schema: { type: "object", properties: { path: { type: "string" } } } };
 const user = (text: string): Message => ({ role: "user", content: [{ type: "text", text }] });
@@ -30,7 +32,7 @@ test("the CLI gets no tools of its own, no hooks, extensions, skills or discover
   expect(s.mcpServers.tack.headers.Authorization).toBe("Bearer tok");
 });
 
-test("the MCP server refuses requests without its token", async () => {
+bridgeTest("the MCP server refuses requests without its token", async () => {
   const bridge = new McpBridge([READ_TOOL], () => {});
   try {
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
@@ -44,7 +46,7 @@ test("the MCP server refuses requests without its token", async () => {
   }
 });
 
-test("a tool call returns to Tack, and its result continues the same CLI process", async () => {
+bridgeTest("a tool call returns to Tack, and its result continues the same CLI process", async () => {
   const { provider, starts } = setup();
   process.env.GEMINI_API_KEY = "should-not-reach-the-cli";
   try {
@@ -72,7 +74,7 @@ test("a tool call returns to Tack, and its result continues the same CLI process
   }
 });
 
-test("tool calls the model makes together come back as one turn", async () => {
+bridgeTest("tool calls the model makes together come back as one turn", async () => {
   const { provider } = setup();
   try {
     const asked = await provider.call("S", [user("TWICE:a.txt,b.txt")], [READ_TOOL]);
@@ -82,7 +84,7 @@ test("tool calls the model makes together come back as one turn", async () => {
   }
 });
 
-test("a new chat message resumes the CLI session; a rewritten history starts over from a checkpoint", async () => {
+bridgeTest("a new chat message resumes the CLI session; a rewritten history starts over from a checkpoint", async () => {
   const { provider, starts } = setup();
   try {
     const first = [user("hi")];
@@ -104,9 +106,12 @@ test("a new chat message resumes the CLI session; a rewritten history starts ove
   }
 });
 
-test("a CLI that exits without answering says why and how to sign in", async () => {
+bridgeTest("a CLI that exits without answering says why and how to sign in", async () => {
   const { provider } = setup();
   await expect(provider.call("S", [user("FAIL")], [READ_TOOL])).rejects.toThrow(/exited \(code 41\)[\s\S]*Please sign in[\s\S]*npm install -g @google\/gemini-cli/);
+});
+
+test("a missing CLI reports how to install it and sign in", async () => {
   const missing = new GeminiCliProvider("auto", { runId: "x", executable: "" });
   const saved = process.env.PATH;
   process.env.PATH = "/nonexistent";
@@ -128,7 +133,7 @@ test("a checkpoint carries tool calls and results in order", () => {
   expect(checkpointText([user("just this")])).toBe("just this");
 });
 
-test("tack --provider gemini-sub runs Tack's own read tool through the CLI and seals the log", async () => {
+test.skipIf(!hasLoopback || !hasSandbox)("tack --provider gemini-sub runs Tack's own read tool through the CLI and seals the log", async () => {
   const ws = tmpWorkspace();
   writeFileSync(join(ws, "notes.txt"), "the answer is 42\n");
   const log = join(tmpWorkspace("gemini-log-"), "starts.jsonl");

@@ -50,7 +50,7 @@ interface CompletedResponse {
   status?: string;
   output?: Array<{
     type: string;
-    content?: Array<{ type: string; text?: string }>;
+    content?: Array<{ type: string; text?: string; refusal?: string }>;
     call_id?: string;
     id?: string;
     name?: string;
@@ -63,10 +63,17 @@ interface CompletedResponse {
 
 export function parseResponse(r: CompletedResponse): ModelResponse {
   const text: string[] = [];
+  let refused = false;
   const toolCalls: ToolCall[] = [];
   for (const item of r.output ?? []) {
     if (item.type === "message") {
-      for (const c of item.content ?? []) if (c.type === "output_text" && c.text) text.push(c.text);
+      for (const c of item.content ?? []) {
+        if (c.type === "output_text" && c.text) text.push(c.text);
+        if (c.type === "refusal") {
+          refused = true;
+          if (c.refusal) text.push(c.refusal);
+        }
+      }
     } else if (item.type === "function_call") {
       let args: Record<string, unknown> = {};
       let ok = true;
@@ -91,7 +98,8 @@ export function parseResponse(r: CompletedResponse): ModelResponse {
     providerOutput: r.output?.some((item) => item.type === "reasoning") ? r.output : undefined,
     reportedCache: { cached_tokens: r.usage?.input_tokens_details?.cached_tokens ?? null, cache_write_tokens: r.usage?.input_tokens_details?.cache_write_tokens ?? null },
     usage: { inputTokens: input - cached - written, cacheReadTokens: cached, cacheWriteTokens: written, outputTokens: r.usage?.output_tokens ?? 0 },
-    stopReason: raw === "completed" ? "end" : raw === "incomplete:max_output_tokens" ? "max_tokens" : "other",
+    stopReason: refused || raw === "incomplete:content_filter" ? "refusal"
+      : raw === "completed" ? "end" : raw === "incomplete:max_output_tokens" ? "max_tokens" : "other",
     rawStopReason: raw,
   };
 }

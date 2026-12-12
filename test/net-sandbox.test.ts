@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { join } from "node:path";
 import { ExecutionLog } from "../src/log.ts";
 import { NetProxy, parseHostRule, type NetEvent } from "../src/net-proxy.ts";
@@ -7,14 +7,20 @@ import { TACK_CLI, ToolRuntime } from "../src/tools.ts";
 import { readLog, runCli, tmpWorkspace, outcomeOf } from "./helpers.ts";
 import { anthropicServer } from "./mock-apis.ts";
 import { readdirSync } from "node:fs";
-import { hasSandbox } from "./host.ts";
+import { hasLoopback, hasSandbox } from "./host.ts";
 
-const hasCurl = Bun.spawnSync(["curl", "--version"]).exitCode === 0;
-const upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => new Response(`upstream saw ${new URL(r.url).pathname}`) });
-const other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("OTHER-REACHED") });
-afterAll(() => { upstream.stop(); other.stop(); });
+const hasCurl = !!Bun.which("curl") && Bun.spawnSync(["curl", "--version"]).exitCode === 0;
+if (!hasCurl && process.env.TACK_REQUIRE_INTEGRATION === "1") throw new Error("Network sandbox tests require curl");
+const available = hasSandbox && hasLoopback && hasCurl;
+let upstream: ReturnType<typeof Bun.serve>, other: ReturnType<typeof Bun.serve>;
+beforeAll(() => {
+  if (!available) return;
+  upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => new Response(`upstream saw ${new URL(r.url).pathname}`) });
+  other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("OTHER-REACHED") });
+});
+afterAll(() => { upstream?.stop(); other?.stop(); });
 
-test.skipIf(!hasSandbox || !hasCurl)("allow-list: commands reach allowed hosts only through the proxy", async () => {
+test.skipIf(!available)("allow-list: commands reach allowed hosts only through the proxy", async () => {
   const kind = detectSandboxKind();
   const events: NetEvent[] = [];
   const hosts = [`127.0.0.1:${upstream.port}`];
@@ -49,7 +55,7 @@ test.skipIf(!hasSandbox || !hasCurl)("allow-list: commands reach allowed hosts o
   expect(events.some((e) => !e.allowed && e.port === other.port)).toBe(true);
 }, 60_000);
 
-test.skipIf(!hasSandbox || !hasCurl)("tack --allow-host: the run logs each connection and the log verifies", async () => {
+test.skipIf(!available)("tack --allow-host: the run logs each connection and the log verifies", async () => {
   const ws = tmpWorkspace();
   const cmd = `curl -s -m 10 http://127.0.0.1:${upstream.port}/via-cli; curl -s -m 10 -w ' status=%{http_code}' http://127.0.0.1:${other.port}/`;
   const api = anthropicServer((turn) => turn === 1

@@ -63,6 +63,8 @@ export function applyGeminiChunk(s: Stream, chunk: Json): number {
     added += (p.text?.length ?? 0) + (p.functionCall ? JSON.stringify(p.functionCall.args ?? {}).length : 0);
   }
   if (cand?.finishReason) s.finish = String(cand.finishReason);
+  const blocked = (chunk.promptFeedback as Json | undefined)?.blockReason;
+  if (!cand && blocked) s.finish = String(blocked);
   if (chunk.usageMetadata) s.usage = chunk.usageMetadata as Json;
   return added;
 }
@@ -88,7 +90,8 @@ export function geminiResponse(s: Stream): ModelResponse {
       outputTokens: Number(u.candidatesTokenCount ?? 0) + Number(u.thoughtsTokenCount ?? 0),
     },
     reportedCache: { cached_tokens: u.cachedContentTokenCount === undefined ? null : cached, cache_write_tokens: null },
-    stopReason: s.finish === "STOP" ? "end" : s.finish === "MAX_TOKENS" ? "max_tokens" : "other",
+    stopReason: ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "RECITATION"].includes(s.finish ?? "") ? "refusal"
+      : s.finish === "STOP" ? "end" : s.finish === "MAX_TOKENS" ? "max_tokens" : "other",
     rawStopReason: s.finish ?? "none",
   };
 }

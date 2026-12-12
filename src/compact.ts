@@ -5,7 +5,7 @@
  * alternative to letting the model cut its own context, so the two can be compared.
  */
 import { isRunNoteBlock } from "./run-note.ts";
-import { HEADER_RE, PIN_END } from "./transcript.ts";
+import { escapeBody, HEADER_RE, PIN_END } from "./transcript.ts";
 import { readTranscript, replaceTranscript, withTranscriptLock } from "./transcript-file.ts";
 
 /** Recent context kept verbatim at most, as in pi's default (keepRecentTokens 20k). */
@@ -86,7 +86,7 @@ export async function compactTranscript(path: string, keepBytes: number,
   if (!summary) throw new Error("summary was empty");
   return withTranscriptLock(path, () => {
     if (readTranscript(path) !== before) return null;
-    replaceTranscript(path, `${split.pinned}${SUMMARY_HEADER}${summary}\n\n${split.note}${split.tail}`);
+    replaceTranscript(path, `${split.pinned}${SUMMARY_HEADER}${escapeBody(summary)}\n\n${split.note}${split.tail}`);
     return { removedChars: split.head.length, keptChars: split.tail.length, summary };
   });
 }

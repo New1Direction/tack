@@ -4,7 +4,17 @@
 
 ### Added
 
-- **Gemini plan** (`--provider gemini-sub`): Gemini through your own plan, by running the official Gemini CLI signed in as you. Tack never reads or copies its Google sign-in. The CLI's own tools, hooks, extensions, skills and tool discovery are switched off by system settings, it runs from a private empty folder, and its only tools are Tack's, offered through a local MCP server behind a token, so every tool call runs in Tack's sandbox and log. A tool call keeps the CLI process open until Tack returns the result; a new chat message resumes the CLI session; a cut, summary, branch or recovery starts a new CLI session from the conversation as text. Token counts arrive once per answer, and no cost is shown.
+- **Gemini plan** (`--provider gemini-sub`) runs the official Gemini CLI with your existing sign-in. Tack never reads or copies your Google credentials. The CLI runs in a private, empty directory with its own tools, hooks, extensions, skills and tool discovery disabled. A token-protected local MCP server routes tool calls through Tack's sandbox and execution log.
+  The CLI waits for tool results and resumes its session for follow-up messages. After a cut, summary, branch or recovery, Tack starts a fresh CLI session with the conversation as text. The CLI reports token counts once per answer and provides no cost estimate.
+- Unattended runs and the GitHub Action can require a successful `--check` before accepting a final answer. Pin criteria with `--check-file`. JSON includes a separate completion status.
+- Added a 20-case benchmark comparing ordinary runs and checked runs with held-out regression assertions.
+
+### Fixed
+
+- Recovery verifies the original workspace and waits for every surviving command group to exit, including background jobs from completed calls.
+- Cuts and branches share run-qualified IDs. Cuts use net byte savings, and the read tool can page through long execution log entries.
+- Tack skips summaries after the cost or turn limit. Explicit provider refusals fail unattended runs and preserve the provider’s explanation.
+- The pilots require complete pairs. The reading grader parses literal tables, and the coding grader runs tests in a disposable OS sandbox.
 
 ## v0.6.0
 

@@ -3,7 +3,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { authServer, responsesServer } from "./mock-apis.ts";
 import { CLI, runCli, tmpWorkspace } from "./helpers.ts";
-import { hasLoopback } from "./host.ts";
+import { fixtureSandbox, hasLoopback } from "./host.ts";
 
 const loginTest = test.skipIf(!hasLoopback);
 let auth: ReturnType<typeof authServer>;
@@ -69,7 +69,7 @@ loginTest("chatgpt-sub: expired token refreshes; revoked token triggers refresh 
   try {
     // 1) expired locally -> proactive refresh
     writeFileSync(credsFile, JSON.stringify({ ...creds(), expires_at: Date.now() - 1000 }));
-    let r = await runCli(["--provider", "chatgpt-sub", "-w", ws, "say ok"], { ...env, OPENAI_BASE_URL: api.url }, ws);
+    let r = await runCli([...fixtureSandbox, "--provider", "chatgpt-sub", "-w", ws, "say ok"], { ...env, OPENAI_BASE_URL: api.url }, ws);
     if (r.code !== 0) console.error(r.stderr);
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("DONE sub");
@@ -79,7 +79,7 @@ loginTest("chatgpt-sub: expired token refreshes; revoked token triggers refresh 
 
     // 2) still "valid" locally but revoked server-side -> 401 -> refresh -> retry
     auth.st.revoked.add("at-2");
-    r = await runCli(["--provider", "chatgpt-sub", "-w", ws, "say ok"], { ...env, OPENAI_BASE_URL: api.url }, ws);
+    r = await runCli([...fixtureSandbox, "--provider", "chatgpt-sub", "-w", ws, "say ok"], { ...env, OPENAI_BASE_URL: api.url }, ws);
     expect(r.code).toBe(0);
     expect(api.rec.unauthorized).toBeGreaterThan(0);
     expect(auth.st.refreshCount).toBe(2);

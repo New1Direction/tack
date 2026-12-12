@@ -20,6 +20,12 @@ inputs:
   max-turns:
     description: Stop the run after this many model turns.
     default: "60"
+  check:
+    description: Require this trusted command to pass in a read-only sandbox before success.
+    default: ""
+  check-file:
+    description: Keep this acceptance file unchanged throughout verification.
+    default: ""
   args:
     description: Extra Tack flags, split on spaces (for example "--network --cache-ttl 1h").
     default: ""
@@ -35,8 +41,11 @@ inputs:
     default: "false"
 
 outputs:
+  status:
+    description: verified, unverified, failed, budget_exhausted or blocked.
+    value: ${{ steps.run.outputs.status }}
   reason:
-    description: How the run ended (completed, max_turns, max_cost, max_time, provider_error, interrupted, fatal).
+    description: How the run ended, including verified, completed, check_failed and check_blocked.
     value: ${{ steps.run.outputs.reason }}
   exit-code:
     description: Tack's exit code (0 completed, 1 failed, 2 stopped by a limit, 130 interrupted).
@@ -77,19 +86,29 @@ runs:
         TACK_MODEL: ${{ inputs.model }}
         TACK_MAX_COST: ${{ inputs.max-cost }}
         TACK_MAX_TURNS: ${{ inputs.max-turns }}
+        TACK_CHECK: ${{ inputs.check }}
+        TACK_CHECK_FILE: ${{ inputs.check-file }}
         TACK_ARGS: ${{ inputs.args }}
       run: |
         set +e
         model=(); [ -n "$TACK_MODEL" ] && model=(--model "$TACK_MODEL")
+        checks=()
+        if [ -n "$TACK_CHECK" ]; then checks+=(--check "$TACK_CHECK"); fi
+        if [ -n "$TACK_CHECK_FILE" ]; then checks+=(--check-file "$TACK_CHECK_FILE"); fi
+        unset TACK_CHECK TACK_CHECK_FILE
         read -r -a extra <<< "$TACK_ARGS"
         bun "$GITHUB_ACTION_PATH/src/index.ts" --json --provider "$TACK_PROVIDER" "${model[@]}" \
-          --max-cost "$TACK_MAX_COST" --max-turns "$TACK_MAX_TURNS" "${extra[@]}" -w . "$TACK_TASK" > "$RUNNER_TEMP/tack-outcome.json"
+          --max-cost "$TACK_MAX_COST" --max-turns "$TACK_MAX_TURNS" "${extra[@]}" "${checks[@]}" -w . -- "$TACK_TASK" > "$RUNNER_TEMP/tack-outcome.json"
         code=$?
         set -e
         outcome=$(tail -n 1 "$RUNNER_TEMP/tack-outcome.json")
+        if [ "${#checks[@]}" -gt 0 ] && [ "$code" = 0 ]; then
+          echo "$outcome" | jq -e '.status == "verified" and .check.passed == true' > /dev/null || code=1
+        fi
         echo "$outcome" | jq . || true
         {
           echo "exit-code=$code"
+          echo "status=$(echo "$outcome" | jq -r '.status // "failed"')"
           echo "reason=$(echo "$outcome" | jq -r '.reason // "unknown"')"
           echo "log=$(echo "$outcome" | jq -r '.log // ""')"
           delim="TACK_$(openssl rand -hex 8)"

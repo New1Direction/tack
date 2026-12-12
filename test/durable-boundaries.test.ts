@@ -7,10 +7,11 @@ import { recoveryDir } from "../src/journal.ts";
 import { ExecutionLog } from "../src/log.ts";
 import { sweepRecovery } from "../src/recover.ts";
 import { counter, effects, increment, journalOf, logOf, recoverArgs, runDirOf, sandboxArgs, scenario, startMock, tack, TASK, workspace } from "./durable-harness.ts";
-import { hasLoopback, hasSandbox } from "./host.ts";
+import { hasSandbox } from "./host.ts";
+import { CLI } from "./helpers.ts";
+import { spawnFixture } from "./mock-transport.ts";
 
-const t = hasLoopback ? test : test.skip;
-const ts = hasLoopback && hasSandbox ? test : test.skip;
+const ts = hasSandbox ? test : test.skip;
 const SLOW = 120_000;
 const base = (ws: string) => ["--provider", "claude-api", "--model", "claude-sonnet-5-5", "--price", "3,15", "-w", ws];
 const envFor = (url: string, extra: Record<string, string> = {}) => ({ ...process.env, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: url, ...extra });
@@ -25,7 +26,7 @@ async function crashed(crashAt: string, args: string[] = sandboxArgs, script?: P
   return { ws, mock, recover: (more: string[] = recoverArgs, env: Record<string, string> = {}) => tack(["recover", "last", "-w", ws, ...more], envFor(mock.url, env), ws) };
 }
 
-t("two recoveries at once: one continues, the other is refused while the first holds the run", async () => {
+test("two recoveries at once: one continues, the other is refused while the first holds the run", async () => {
   const c = await crashed("model.after-save:2", sandboxArgs, undefined, 0);
   c.mock.stop();
   const slow = startMock(undefined, { delayMs: 150 });
@@ -41,7 +42,7 @@ t("two recoveries at once: one continues, the other is refused while the first h
   expect(effects(c.ws)).toEqual(["A", "B"]);
 }, SLOW);
 
-t("a changed checkpoint halts recovery instead of continuing from it", async () => {
+test("a changed checkpoint halts recovery instead of continuing from it", async () => {
   const c = await crashed("tool.after-done:2");
   const dir = recoveryDir(idOf(c.ws));
   const cp = readdirSync(dir).find((f) => f.startsWith("checkpoint-"))!;
@@ -52,7 +53,7 @@ t("a changed checkpoint halts recovery instead of continuing from it", async () 
   expect(p.stderr).toContain("does not match its recorded hash");
 }, SLOW);
 
-t("a changed execution log halts recovery", async () => {
+test("a changed execution log halts recovery", async () => {
   const c = await crashed("tool.after-done:3");
   const log = join(runDirOf(c.ws), "log", "execution.log.jsonl");
   chmodSync(log, 0o644);
@@ -63,7 +64,7 @@ t("a changed execution log halts recovery", async () => {
   expect(p.stderr).toContain("can't be trusted");
 }, SLOW);
 
-t("an edit that reached the file before its result was saved is recognised as applied, not run twice", async () => {
+test("an edit that reached the file before its result was saved is recognised as applied, not run twice", async () => {
   // tool.before-done hits: t1.c0 (bash), t1.c1 (read), t2.c0 (the edit v1 -> v2).
   const c = await crashed("tool.before-done:3");
   expect(readFileSync(join(c.ws, "notes.txt"), "utf8")).toBe("version v2\n");
@@ -75,7 +76,7 @@ t("an edit that reached the file before its result was saved is recognised as ap
   expect(readFileSync(join(c.ws, "notes.txt"), "utf8")).toBe("version v2\n");
 }, SLOW);
 
-t("an edit whose file changed in between halts with outcome unknown", async () => {
+test("an edit whose file changed in between halts with outcome unknown", async () => {
   const c = await crashed("tool.after-intent:3");
   writeFileSync(join(c.ws, "notes.txt"), "someone else wrote this\n");
   const p = await c.recover();
@@ -85,7 +86,7 @@ t("an edit whose file changed in between halts with outcome unknown", async () =
   expect(p.stderr).toContain("matches neither");
 }, SLOW);
 
-ts("a run started with --sandbox none is not recovered without --recover-unsandboxed", async () => {
+test("a run started with --sandbox none is not recovered without --recover-unsandboxed", async () => {
   const c = await crashed("model.after-save:2", ["--sandbox", "none", "--network"]);
   const refused = await c.recover([]);
   expect(refused.code).toBe(3);
@@ -107,12 +108,11 @@ ts("elevations are never restored: a run with --network must be given it again",
   expect(withIt.code).toBe(0);
 }, SLOW);
 
-t("SIGTERM leaves the run recoverable; SIGINT seals it", async () => {
+test("SIGTERM leaves the run recoverable; SIGINT seals it", async () => {
   for (const [sig, sealed] of [["SIGTERM", false], ["SIGINT", true]] as const) {
     const ws = workspace();
     const mock = startMock(undefined, { delayMs: 200 });
-    const p = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "index.ts"), ...base(ws), ...sandboxArgs, TASK],
-      { cwd: ws, env: envFor(mock.url), stdout: "ignore", stderr: "pipe" });
+    const p = spawnFixture(CLI, [...base(ws), ...sandboxArgs, TASK], envFor(mock.url), ws);
     await Bun.sleep(1500);
     p.kill(sig);
     await p.exited;
@@ -124,12 +124,11 @@ t("SIGTERM leaves the run recoverable; SIGINT seals it", async () => {
   }
 }, SLOW);
 
-t("a command still running from the crashed process halts recovery; --kill-orphans stops it and the outcome stays unknown", async () => {
+test("a command still running from the crashed process halts recovery; --kill-orphans stops it and the outcome stays unknown", async () => {
   const script = [[{ name: "bash", input: { command: `sleep 4; ${increment("A")}` } }]];
   const ws = workspace();
   const mock = startMock(script);
-  const p = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "index.ts"), ...base(ws), ...sandboxArgs, TASK],
-    { cwd: ws, env: envFor(mock.url), stdout: "ignore", stderr: "ignore" });
+  const p = spawnFixture(CLI, [...base(ws), ...sandboxArgs, TASK], envFor(mock.url), ws);
   await Bun.sleep(1500);
   p.kill("SIGKILL");
   await p.exited;
@@ -145,7 +144,7 @@ t("a command still running from the crashed process halts recovery; --kill-orpha
   expect(counter(ws, "A")).toBe(0); // the orphan was stopped before it incremented
 }, SLOW);
 
-t("tack recover --discard seals the run and deletes its raw journal", async () => {
+test("tack recover --discard seals the run and deletes its raw journal", async () => {
   const c = await crashed("tool.after-done:2");
   const p = await c.recover(["--discard"]);
   c.mock.stop();
@@ -155,7 +154,7 @@ t("tack recover --discard seals the run and deletes its raw journal", async () =
   expect(logOf(c.ws).find((e) => e.event === "run_end")!.reason).toBe("discarded");
 }, SLOW);
 
-t("journals untouched for 7 days are deleted; tack runs lists recoverable runs", async () => {
+test("journals untouched for 7 days are deleted; tack runs lists recoverable runs", async () => {
   const c = await crashed("tool.after-done:2");
   c.mock.stop();
   const runs = await tack(["runs", "--plain", "-w", c.ws], process.env as Record<string, string>, c.ws);
@@ -167,7 +166,7 @@ t("journals untouched for 7 days are deleted; tack runs lists recoverable runs",
   expect(existsSync(journal)).toBe(false);
 }, SLOW);
 
-t("a recovered run reuses the turn's saved results and never repeats a finished bash call", async () => {
+test("a recovered run reuses the turn's saved results and never repeats a finished bash call", async () => {
   // Killed between the two calls of turn 3: the search is done, the increment of B not started.
   const o = await scenario({ crashAt: "tool.after-done:5" });
   expect(o.end).toBe("completed");
@@ -198,7 +197,7 @@ ts("an approval is never carried over a crash: recovery asks again, and an unatt
   expect(counter(again.ws, "A")).toBe(1);
 }, SLOW);
 
-t("the time limit counts active time only: downtime between the crash and recovery is not charged", async () => {
+test("the time limit counts active time only: downtime between the crash and recovery is not charged", async () => {
   const c = await crashed("model.after-save:2", [...sandboxArgs, "--max-time", "0.1"]); // 6 s of active time
   await Bun.sleep(7000);
   const p = await c.recover();
@@ -211,7 +210,7 @@ t("the time limit counts active time only: downtime between the crash and recove
   expect(end.elapsed_ms).toBeLessThan(6000);
 }, SLOW);
 
-t("--on-unknown skip continues past a started bash call without running it again; the choice is in the log", async () => {
+test("--on-unknown skip continues past a started bash call without running it again; the choice is in the log", async () => {
   const o = await scenario({ crashAt: "tool.before-done:1", args: ["--on-unknown", "skip"] });
   expect(o.end).toBe("completed");
   expect(counter(o.ws, "A")).toBe(1);
@@ -223,14 +222,14 @@ t("--on-unknown skip continues past a started bash call without running it again
   expect(String(log.find((e) => e.event === "tool_exec" && e.op === "t1.c0")!.output)).toContain("Outcome unknown");
 }, SLOW);
 
-t("--on-unknown retry runs a started bash call again, accepting the duplicate", async () => {
+test("--on-unknown retry runs a started bash call again, accepting the duplicate", async () => {
   const o = await scenario({ crashAt: "tool.before-done:1", args: ["--on-unknown", "retry"] });
   expect(o.end).toBe("completed");
   expect(counter(o.ws, "A")).toBe(2);
   expect(logOf(o.ws).find((e) => e.event === "recovery")!.decisions["t1.c0"].kind).toBe("rerun");
 }, SLOW);
 
-t("--on-unknown is fixed at run start: recover refuses to change it, and the default is halt", async () => {
+test("--on-unknown is fixed at run start: recover refuses to change it, and the default is halt", async () => {
   const c = await crashed("tool.before-done:1");
   const p = await c.recover([...recoverArgs, "--on-unknown", "skip"]);
   const q = await c.recover();

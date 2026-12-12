@@ -17,6 +17,12 @@ agent. Subagents and cross-machine recovery are left room for, not built.
   reused; one without a saved result has an unknown outcome and halts until `--resolve` settles it.
   `--on-unknown` does not apply to extensions: nothing is known about what they do.
 
+### Required checks
+
+An unattended run records its check command and pinned file hashes in the first journal entry and the opening log event. Recovery refuses replacement check flags. The check runs under an independent read-only sandbox with a fresh writable temporary directory and no network. Each attempt records `tN.v` in the journal. The normal start gate records its process group before releasing it.
+
+If Tack dies during a check or before committing the verdict, recovery first checks for live groups, then replays the saved model answer and runs the check again. A previous pass might describe files that have changed. Each attempt stays visible in the log. Once the finishing record is durable, recovery finishes sealing that outcome. A verified outcome describes the workspace when the check ran.
+
 ## 1. What happens today
 
 Facts from the code at `e73f108`:

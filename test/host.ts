@@ -4,9 +4,9 @@ import { detectSandboxKind } from "../src/sandbox.ts";
 
 // Probe the host independently of the policy under test. A broken Tack profile
 // must reach the assertions on a machine that can launch the native backend.
+const missing: string[] = [];
 function unavailable(reason: string): false {
-  if (process.env.TACK_REQUIRE_INTEGRATION === "1") throw new Error(reason);
-  console.warn(`[test] Skipping dependent integration tests: ${reason}`);
+  missing.push(reason);
   return false;
 }
 
@@ -42,3 +42,12 @@ async function canListen(): Promise<boolean> {
 
 export const hasLoopback = await canListen();
 export const hasSandbox = canLaunchSandbox();
+if (missing.length) {
+  const reason = missing.join(", ");
+  if (process.env.TACK_REQUIRE_INTEGRATION === "1") throw new Error(`Integration prerequisites unavailable: ${reason}`);
+  console.warn(`[test] Skipping dependent integration tests: ${reason}`);
+}
+
+// Only for fixed, local fixtures whose assertions do not depend on sandbox enforcement.
+// CI requires both host capabilities and never uses these flags.
+export const fixtureSandbox = hasSandbox ? [] : ["--sandbox", "none", "--network"];
