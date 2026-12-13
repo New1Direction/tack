@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 export const CLIENTS = ["tack", "pi", "claude", "codex"] as const;
 export type Client = typeof CLIENTS[number];
 export interface Measurement {
+  checked?: boolean;
   client: Client; task: string; result: "pass" | "fail" | "unavailable";
   completed: boolean; changed: boolean; requests: number; corrections: number; invalid: number;
   seconds: number; timedOut: boolean;
@@ -12,6 +13,7 @@ export interface Measurement {
 export function summarizeMatched(rows: Measurement[], ids = TASKS.map(t => t.id)) {
   const seen = new Set<string>();
   for (const r of rows) {
+    if (r.checked) throw Error("A standalone visible-check trial cannot enter the four-client comparison");
     const key = r.task + "/" + r.client;
     if (!ids.includes(r.task) || !CLIENTS.includes(r.client) || seen.has(key) ||
         !["pass","fail","unavailable"].includes(r.result) ||

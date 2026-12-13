@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { checkedReply, decode, InvalidCall } from "../eval/bugs/tool-calls.ts";
 import { TrialBridge, MAX_REQUESTS } from "../eval/bugs/bridge.ts";
 import { tackProgress } from "../eval/bugs/progress.ts";
+import { command } from "../eval/bugs/compare.ts";
 import { applyChunk, finishResponse } from "../src/providers/chat-completions.ts";
 import { parseResponse } from "../src/providers/responses.ts";
 import { serveMock } from "./mock-transport.ts";
@@ -188,7 +189,7 @@ test("the CLI can retry a rejected patch within budget and only reports numeric 
     expect(seen[3]).toContain("Unchanged");
     expect(seen[3]).toContain("One model turn remains");
     expect(readFileSync(file,"utf8")).toBe("  changed\n");
-    expect(tackProgress(ws,start)).toEqual({reads:1, edits:3, rejected:1, unchanged:1,
+    expect(tackProgress(ws,start)).toEqual({reads:1, edits:3, rejected:1, unchanged:1, checks:0, failedChecks:0, blockedChecks:0,
       firstChangeTurn:4, firstChangeMs:expect.any(Number)});
   } finally { server.stop(); }
 }, 30000);
@@ -203,6 +204,19 @@ test("progress reporting ignores a workspace link even when the target looks lik
   expect(tackProgress(ws, 0)).toBeNull();
 });
 
+test("a visible check pins only the public reproducer and preserves limits and user input", () => {
+  const issue = "fix an issue";
+  const plain = command("tack","m",issue);
+  const checked = command("tack","m",issue,true);
+  expect(checked.slice(0,checked.indexOf("--sandbox"))).toEqual(plain.slice(0,plain.indexOf("--sandbox")));
+  expect(checked.slice(checked.indexOf("--sandbox"))).toEqual(["--sandbox","workspace",
+    "--check","bun --no-install repro.ts","--check-file","repro.ts","--",issue]);
+  expect(checked).toContain("--no-shell");
+  expect(checked).not.toContain("--network");
+  expect(plain).not.toContain("--check");
+  expect(() => command("pi","m",issue,true)).toThrow("standalone");
+});
+
 test("comparison excludes all clients for an unavailable task and rejects duplicates", () => {
   const rows = CLIENTS.map((client): Measurement => ({
     client,task:"first",result:client==="tack"?"pass":"fail",completed:true,changed:true,requests:2,
@@ -215,5 +229,6 @@ test("comparison excludes all clients for an unavailable task and rejects duplic
   expect(partial.excluded).toEqual(["second"]);
   expect(partial.clients.map(c=>c.passed)).toEqual([1,0,0,0]);
   expect(summarizeMatched(rows,["first"]).comparison).toBe("complete");
+  expect(() => summarizeMatched(rows.map(r=>({...r,checked:r.client==="tack"})),["first"])).toThrow("standalone");
   expect(() => summarizeMatched([...rows,rows[0]!],["first"])).toThrow("Duplicate");
 });
