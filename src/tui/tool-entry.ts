@@ -35,8 +35,9 @@ export class ToolEntry implements Component {
     const rows = [truncateToWidth(main + (inline ? gap + paint(this.summary) : ""), width)];
     if (!inline && this.summary) rows.push(truncateToWidth("    └ " + paint(this.summary), width));
     if (this.expanded() && this.output) {
-      const pad = " ".repeat(Math.min(6, Math.max(0, width - 1)));
-      for (const line of wrapTextWithAnsi(this.output, Math.max(1, width - pad.length))) rows.push(pad + line);
+      const gutter = width >= 12 ? muted("    │ ") : "";
+      const room = Math.max(1, width - visibleWidth(gutter));
+      for (const line of wrapTextWithAnsi(this.output, room)) rows.push(gutter + truncateToWidth(line, room));
     }
     return rows;
   }

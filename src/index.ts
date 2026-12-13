@@ -685,7 +685,8 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     runId,
     onRetry: (info) => {
       log.append({ event: "api_retry", ...info });
-      if (chat) chat.activity(`Retry ${info.attempt} in ${Math.ceil(info.waitMs / 1000)}s · ${info.reason}`);
+      if (chat?.retry) chat.retry(info);
+      else if (chat) chat.activity(`Retry ${info.attempt} in ${Math.ceil(info.waitMs / 1000)}s · ${info.reason}`);
       else {
         const message = `[harness] API retry ${info.attempt} in ${info.waitMs}ms: ${info.reason}`;
         if (progress) progress.message(message); else err(message);
