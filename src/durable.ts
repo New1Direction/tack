@@ -104,8 +104,10 @@ export class RunJournal {
    * Saves the full transcript from which the bounded request is built, then records the request.
    * The previous checkpoint is kept until this record is on disk.
    */
-  checkpoint(turn: number, transcriptPath: string, log: ExecutionLog, attempt: number): void {
-    this.saveCheckpoint(checkpointName(turn), transcriptPath, log, `t${turn}.m`, "requested", { turn, attempt });
+  checkpoint(turn: number, transcriptPath: string, log: ExecutionLog, attempt: number, selfReview = false): void {
+    this.saveCheckpoint(checkpointName(turn), transcriptPath, log, `t${turn}.m`, "requested", {
+      turn, attempt, ...(selfReview ? { self_review: true } : {}),
+    });
   }
 
   /** The user changed the chat between requests. Recovery must wait here, without calling a model. */

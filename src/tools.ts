@@ -36,27 +36,64 @@ export function readTarget(p: string): string | { absent: true } | { directory: 
   return readFileSync(p, "utf8");
 }
 
+// A hint is evidence for a *new* exact edit, never permission to apply a near match.
+// Only echo lines matching the supplied text modulo indentation, EOLs and read labels.
+function missedEditHint(current: string, oldText: string): string {
+  const fallback = "Read a small range and retry with a short unique old_text, without line labels.";
+  if (oldText.length > 1600 || current.length > 1_000_000) return fallback;
+  const wanted = oldText.replace(/\r?\n$/, "").split("\n");
+  if (wanted.every(line => /^\d+\| /.test(line))) {
+    return "Remove the N| line labels from both old_text and new_text. Preserve indentation.";
+  }
+  const first = wanted.findIndex(line => line.trim());
+  if (first < 0 || wanted.length > 32) return fallback;
+  const lines = current.split("\n");
+  const anchor = wanted[first]!.trim();
+  let found = -1;
+  for (let i = 0; i + wanted.length <= lines.length; i++) {
+    if (lines[i + first]!.trim() !== anchor) continue;
+    if (!wanted.every((line, j) => lines[i + j]!.trim() === line.trim())) continue;
+    if (found >= 0) return fallback;
+    found = i;
+  }
+  if (found < 0) return fallback;
+  const end = found + wanted.length;
+  const original = lines.slice(found, end).join("\n");
+  const exact = oldText.endsWith("\n") && end < lines.length ? original + "\n" : original.replace(/\r$/, "");
+  const hint = JSON.stringify(exact);
+  if (!exact.trim() || hint.length > 1800 || current.indexOf(exact) !== current.lastIndexOf(exact)) return fallback;
+  return `Check line ${found + 1}. If intended, retry with old_text=${hint} and match its whitespace in new_text.`;
+}
+
 /** What an edit would write and report, without writing. Throws the error the edit tool would report. */
 export function planEdit(p: string, current: ReturnType<typeof readTarget>, newText: string, oldText: string | undefined, all: boolean):
   { content: string; output: string; create: boolean } {
   if (!oldText) {
     const lines = newText.length === 0 ? 0 : newText.split("\n").length;
-    return { content: newText, output: `Wrote ${Buffer.byteLength(newText, "utf8")} bytes (${lines} lines) to ${p}`, create: true };
+    const output = current === newText
+      ? `Unchanged ${p}: the file already contains this text.`
+      : `Wrote ${Buffer.byteLength(newText, "utf8")} bytes (${lines} lines) to ${p}`;
+    return { content: newText, output, create: true };
   }
   if (typeof current !== "string" && "absent" in current) throw new Error(`Cannot patch missing file: ${p}`);
   if (typeof current !== "string") throw new Error(`${p} is a directory`);
-  const count = current.split(oldText).length - 1;
-  if (count === 0) throw new Error(`old_text not found in ${p}`);
+  const parts = current.split(oldText);
+  const count = parts.length - 1;
+  if (count === 0) throw new Error(`old_text not found in ${p}. Nothing changed. ${missedEditHint(current, oldText)}`);
   if (count > 1 && !all) {
-    throw new Error(`old_text occurs ${count} times in ${p}; add surrounding text to make it unique, or set replace_all=true`);
+    let line = 1;
+    const span = oldText.split("\n").length - 1;
+    const matches = parts.slice(0, Math.min(count, 4)).map((before, i) =>
+      line += before.split("\n").length - 1 + (i ? span : 0));
+    throw new Error(`old_text occurs ${count} times in ${p} (lines ${matches.join(", ")}${count > 4 ? ", …" : ""}). Nothing changed. Add surrounding text to target one match. Use replace_all=true only if every match should change.`);
   }
-  const firstIdx = current.indexOf(oldText);
-  const line = current.slice(0, firstIdx).split("\n").length;
-  // Slicing, not String.replace, so "$&" and friends in new_text stay literal.
-  const content = all
-    ? current.split(oldText).join(newText)
-    : current.slice(0, firstIdx) + newText + current.slice(firstIdx + oldText.length);
-  return { content, output: `Updated ${p}: ${all ? count : 1} replacement(s), first at line ${line}`, create: false };
+  const line = parts[0]!.split("\n").length;
+  // Joining preserves literal "$&" and friends in new_text.
+  const content = parts.join(newText);
+  const output = oldText === newText
+    ? `Unchanged ${p}: old_text and new_text are identical. Check the replacement.`
+    : `Updated ${p}: ${count} replacement(s), first at line ${line}`;
+  return { content, output, create: false };
 }
 
 /** A tool's outcome before it is logged. */
@@ -325,7 +362,9 @@ export class FileTools {
 
   private edit(args: Record<string, unknown>): string {
     const p = this.resolvePath(this.str(args, "path", true)!);
-    const plan = planEdit(p, readTarget(p), this.str(args, "new_text", true)!, this.str(args, "old_text", false), args.replace_all === true);
+    const current = readTarget(p);
+    const plan = planEdit(p, current, this.str(args, "new_text", true)!, this.str(args, "old_text", false), args.replace_all === true);
+    if (current === plan.content) return plan.output;
     if (plan.create) mkdirSync(dirname(p), { recursive: true });
     writeFileSync(p, plan.content, "utf8");
     return plan.output;

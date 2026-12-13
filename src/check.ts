@@ -21,6 +21,13 @@ export interface CheckResult {
   blocked?: boolean;
 }
 
+export const SELF_REVIEW = [
+  "[runtime] The configured check passed. Treat your previous answer as a draft.",
+  "Review the actual changes against each requirement in the original task. Identify a plausible edge case the check misses and trace it through the implementation.",
+  "Use focused reads or safe tests where needed. Fix any gaps within scope and preserve the acceptance criteria.",
+  "In your final answer, briefly distinguish what you tested from what you inferred and mention any remaining uncertainty. Tack will run the check again.",
+].join(" ");
+
 export function statusFor(reason: string) {
   switch (reason) {
     case "verified": return "verified";

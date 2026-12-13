@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.0
+
+### Added
+
+- Use `--check-after-edit` with `--check` to give the model test feedback after each batch of edits that changes file contents. Tack still requires a fresh passing check before it accepts the final answer.
+- Use `--self-review` with `--check` to have the model review its first passing draft once and repair any gaps. Tack keeps the original budget, preserves the review state during recovery and checks the final answer again. Both options are off by default.
+
+### Improved
+
+- Failed edits now point to ambiguous matches or suggest an exact retry when only the whitespace differs. Tack skips unchanged writes and still requires an exact match for a patch.
+- Unattended runs warn the model when it has one turn left.
+
 ## v0.7.0
 
 ### Added
