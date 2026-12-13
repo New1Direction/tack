@@ -63,7 +63,9 @@ export async function check(task:Task, source:string):Promise<number> {
     const result = await isolatedCommand(dir,argv,30_000);
     if (result.spawnError) throw Error("Grader process failed");
     if (result.exitCode!==0 || result.signal || result.timedOut || result.detachedOutput) return 0;
-    const match = py ? /^PASSED (\d+)$/.exec(result.stdout.trim()) : /^\s*(\d+) pass\s*$/m.exec(result.stderr);
+    // An implementation can print diagnostics before unittest finishes.
+    // Only the final runner line following a successful exit carries the count.
+    const match = py ? /(?:^|\n)PASSED (\d+)$/.exec(result.stdout.trimEnd()) : /^\s*(\d+) pass\s*$/m.exec(result.stderr);
     if (!py && !/^\s*0 fail\s*$/m.test(result.stderr)) return 0;
     return Number(match?.[1] ?? 0);
   } finally {
