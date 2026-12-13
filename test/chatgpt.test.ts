@@ -20,6 +20,55 @@ afterAll(() => auth?.stop());
 const credsFile = join(configDir, "chatgpt.json");
 const creds = () => JSON.parse(readFileSync(credsFile, "utf8"));
 
+test("in-chat login accepts a browser callback or private paste and closes the prompt on cancellation", () => {
+  // Isolate the fake loopback server, token endpoint and credential store from the rest of the suite.
+  const script = `
+    import { setupProvider } from ${JSON.stringify(join(import.meta.dir, "../src/chat-providers.ts"))};
+    import { readCreds } from ${JSON.stringify(join(import.meta.dir, "../src/providers/chatgpt-auth.ts"))};
+    import assert from "node:assert/strict";
+    let server, stopped = 0, requests = 0;
+    Bun.serve = opts => {
+      server = opts;
+      return { port: 1455, stop() { stopped++; } };
+    };
+    globalThis.fetch = async (url, init) => {
+      assert.ok(url.endsWith("/oauth/token"));
+      assert.equal(new URLSearchParams(init.body).get("code"), "sample-code");
+      requests++;
+      return Response.json({ access_token: "access-" + requests, refresh_token: "sample-refresh", scope: "chatgpt.tokens.use.direct" });
+    };
+    for (const mode of ["browser", "paste", "cancel"]) {
+      let dismissed = false;
+      const ui = {
+        activity(text) { assert.doesNotMatch(text, /sample-|access-|callback|authorize/); },
+        async readPrivate(title, hint, signal) {
+          signal.addEventListener("abort", () => { dismissed = true; });
+          const params = new URL(hint.split("\\n")[1]).searchParams;
+          const redirect = new URL(params.get("redirect_uri"));
+          redirect.searchParams.set("state", params.get("state"));
+          redirect.searchParams.set("code", "sample-code");
+          redirect.searchParams.set("client_id", "test-client");
+          if (mode === "cancel") return null;
+          if (mode === "paste") return redirect.href;
+          server.fetch(new Request(redirect));
+          return new Promise(resolve => signal.addEventListener("abort", () => resolve(null)));
+        }
+      };
+      const result = await setupProvider(ui, "chatgpt", true, { provider: "", model: "" }, { noBrowser: true });
+      assert.equal(result?.provider, mode === "cancel" ? undefined : "chatgpt-sub");
+      assert.ok(dismissed);
+    }
+    assert.equal(stopped, 3);
+    assert.equal(requests, 2);
+    assert.equal(readCreds().access_token, "access-2");
+  `;
+  const result = Bun.spawnSync([process.execPath, "-e", script], {
+    env: { PATH: process.env.PATH, TACK_CONFIG_DIR: tmpWorkspace() }, stdout: "pipe", stderr: "pipe",
+  });
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(0);
+});
+
 loginTest("login chatgpt: PKCE + dynamic registration + loopback callback", async () => {
   const proc = Bun.spawn(["bun", "run", CLI, "login", "chatgpt", "--no-browser", "--port", "0"], {
     env: { ...process.env, ...env },

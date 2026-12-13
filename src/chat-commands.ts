@@ -1,4 +1,5 @@
 import type { ChatView } from "./chat-view.ts";
+import { saveChatModel, setupProvider, type SetupOptions } from "./chat-providers.ts";
 import { PRICED_MODELS } from "./pricing.ts";
 import { CATALOG } from "./providers/catalog.ts";
 import { effortLevels } from "./providers/effort.ts";
@@ -11,6 +12,8 @@ export interface ModelChoice { provider: string; model: string; label?: string }
 
 export const COMMANDS: ChatCommand[] = [
   { name: "model", description: "Choose a provider and model for this chat" },
+  { name: "provider", description: "Choose a provider and remember it for future chats" },
+  { name: "login", description: "Sign in or add an API key privately" },
   { name: "effort", description: "Set reasoning effort for this model" },
   { name: "help", description: "Show commands and keyboard shortcuts" },
   { name: "clear", description: "Start a fresh chat and keep the previous run on disk" },
@@ -48,9 +51,11 @@ function parseModel(args: string, current: ModelChoice): ModelChoice {
   return { provider, model };
 }
 
-type Input = Pick<ChatView, "read" | "activity" | "commands" | "chooseModel" | "chooseEffort" | "setModel">;
+type Input = Pick<ChatView, "read" | "activity" | "commands" | "chooseModel" | "chooseEffort" | "setModel"
+  | "chooseProvider" | "readPrivate" | "restoreDraft">;
 interface Handlers {
   current: ModelChoice;
+  setup?: SetupOptions;
   account?: AccountModels;
   effort?: string;
   setEffort?: (value: string | undefined) => void;
@@ -66,6 +71,7 @@ function help(commands: ChatCommand[], active: boolean): string {
     "Chat commands",
     ...commands.map(c => `  /${c.name}  ${c.description}${c.extension ? ` (${c.extension})` : ""}`),
     ...(active ? [] : ["Installed extension commands appear after the first message."]),
+    "Use /login chatgpt for browser sign-in. Enter API keys only in the hidden prompt.",
     "Use /model [provider] <model> to switch directly. The next request shares this chat with that provider.",
     "Click the model or effort in the footer. /reasoning is an alias for /effort. Use /effort default to reset.",
     "↑↓ select or recall history · Tab complete · Esc cancel · Enter send · Shift+Enter newline",
@@ -80,6 +86,7 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
   const commands = COMMANDS.concat(handlers.extensions ?? []);
   chat.commands?.(commands);
   let current = handlers.current;
+  let firstPick = !current.provider;
   let effort = handlers.effort;
   chat.setModel?.(current, effort);
   const levels = (choice: ModelChoice) => handlers.account?.levels(choice.provider, choice.model) ?? effortLevels(choice.provider, choice.model);
@@ -88,11 +95,19 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
     catch { chat.activity("Couldn’t load account models. Showing local suggestions. Availability may vary."); }
   };
   for (;;) {
-    const text = (await chat.read())?.trim();
+    const text = firstPick ? "/provider" : (await chat.read())?.trim();
+    firstPick = false;
     if (text === undefined) return null;
     if (!text) continue;
-    if (!text.startsWith("/")) return text;
-    if (text.startsWith("//")) return text.slice(1);
+    if (!text.startsWith("/") || text.startsWith("//")) {
+      if (!current.provider) {
+        chat.restoreDraft?.(text);
+        chat.activity("Choose a provider first. Your draft is saved. Press Enter again to send after setup.");
+        firstPick = true;
+        continue;
+      }
+      return text.startsWith("//") ? text.slice(1) : text;
+    }
     const [, raw, rest] = /^\/(\S*)([\s\S]*)$/.exec(text)!;
     const name = raw!.toLowerCase(), args = rest!.trim();
     try {
@@ -107,6 +122,7 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
       } else if (name === "compact") {
         chat.activity(handlers.compact ? await handlers.compact() : "Nothing to compact yet. Start a conversation first.");
       } else if (name === "effort" || name === "reasoning") {
+        if (!current.provider) { chat.activity("Choose a provider with /provider first."); continue; }
         await discover(current.provider, false);
         const options = ["default", ...levels(current)];
         if (options.length === 1 && !args && !effort) {
@@ -124,16 +140,23 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
         effort = value;
         chat.setModel?.(current, effort);
         chat.activity(`Reasoning effort set to ${selected}.`);
-      } else if (name === "model") {
-        const direct = args ? parseModel(args, current) : undefined;
-        const live = await discover(direct?.provider ?? current.provider, !direct);
+      } else if (name === "model" || name === "provider" || name === "login") {
+        const setup = name !== "model";
+        const direct = setup ? await setupProvider(chat, args.toLowerCase(), name === "login", current, handlers.setup ?? {})
+          : args ? parseModel(args, current) : undefined;
+        if (direct === null) {
+          if (!current.provider) chat.activity("Use /provider to choose a provider or /login to sign in.");
+          continue;
+        }
+        if (direct && !direct.provider) { chat.activity("Choose a provider with /provider first."); continue; }
+        const live = await discover(direct?.provider ?? current.provider, setup || !direct);
         if (live && !live.length) {
           chat.activity("This account listed no compatible models. Check the account or choose another provider.");
           if (direct) continue;
         }
         const next = direct ?? await chat.chooseModel?.(modelChoices(current, live));
         if (next === undefined) chat.activity(`Current model is ${current.provider} ${current.model}. Use /model [provider] <model>.`);
-        else if (next && (next.provider !== current.provider || next.model !== current.model)) {
+        else if (next && (setup || next.provider !== current.provider || next.model !== current.model)) {
           let chosen = { provider: next.provider, model: next.model };
           const available = !direct && chosen.provider !== current.provider ? await discover(chosen.provider, true) : live;
           if (chosen.provider === "chatgpt-sub" && available && !available.some(m => m.model === next.model)) {
@@ -149,6 +172,10 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
           current = chosen;
           if (reset) effort = undefined;
           chat.setModel?.(current, effort);
+          if (handlers.setup && !handlers.setup.customEndpoint && (setup || handlers.setup.remember)) {
+            try { saveChatModel(current); handlers.setup.remember = true; }
+            catch { chat.activity("Using this choice for now. Couldn’t save your chat default."); }
+          }
           chat.activity(`Switched to ${chosen.provider} · ${chosen.model}.${notice}${reset ? " Effort reset to default." : ""}`);
         }
       } else {

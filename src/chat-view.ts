@@ -3,11 +3,15 @@ import type { AnimEvent } from "./anim/state.ts";
 import type { EscapeRequest } from "./tools.ts";
 import type { ToolCall, ToolResult } from "./types.ts";
 import type { ChatCommand, ModelChoice } from "./chat-commands.ts";
+import type { ProviderChoice } from "./chat-providers.ts";
 
 export interface ChatView {
   /** The next message the person sends; null when they quit. */
   read(): Promise<string | null>;
   commands?(commands: ChatCommand[]): void;
+  chooseProvider?(choices: ProviderChoice[], login: boolean): Promise<string | null>;
+  readPrivate?(title: string, hint: string, signal?: AbortSignal): Promise<string | null>;
+  restoreDraft?(text: string): void;
   chooseModel?(choices: ModelChoice[]): Promise<ModelChoice | null>;
   chooseEffort?(levels: string[], current: string): Promise<string | null>;
   setModel?(choice: ModelChoice, effort?: string): void;
