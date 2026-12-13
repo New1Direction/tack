@@ -103,6 +103,7 @@ export interface RawResult { output: string; isError: boolean; extra: Record<str
 export interface StartGate { release: (pid: number) => void }
 
 export interface ToolRuntimeOptions {
+  onOutput?: (chunk: string) => void;
   workspace: string;
   cutEnabled?: boolean;
   log: ExecutionLog;
@@ -581,12 +582,13 @@ export class ToolRuntime extends FileTools {
    * For an edit about to run: the target's hash now and the hash and output the edit would produce,
    * so a crash between the write and its record can be settled from the file. null when the edit can't write.
    */
-  editPlan(call: ToolCall): { path: string; before: string; after: string; output: string } | null {
+  editPlan(call: ToolCall, capture?: (edit: import("./changes.ts").Change) => void): { path: string; before: string; after: string; output: string } | null {
     try {
       const p = this.resolvePath(this.str(call.arguments, "path", true)!);
       const target = checkPath(this.sandbox, p, true);
       const current = readTarget(target);
       const plan = planEdit(p, current, this.str(call.arguments, "new_text", true)!, this.str(call.arguments, "old_text", false), call.arguments.replace_all === true);
+      if (typeof current === "string" || "absent" in current) capture?.({path: p, before: typeof current === "string" ? current : null, after: plan.content});
       return { path: p, before: targetHash(current), after: sha256(plan.content), output: plan.output };
     } catch {
       return null; // the edit will fail without writing anything
@@ -642,6 +644,7 @@ export class ToolRuntime extends FileTools {
       env: this.commandEnv(sandbox),
       timeoutMs,
       maxCaptureBytes: this.opts.maxCaptureBytes,
+      onOutput: this.opts.onOutput,
       onSpawn: (pid) => this.groups.add(pid),
       gate,
     });

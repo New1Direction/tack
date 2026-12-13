@@ -5,6 +5,18 @@ import type { ToolCall, ToolResult } from "./types.ts";
 import type { ChatCommand, ModelChoice } from "./chat-commands.ts";
 import type { ProviderChoice } from "./chat-providers.ts";
 
+export interface QueuedMessage { text: string; steer: boolean }
+export interface ChatActions {
+  runId: string;
+  enqueue(message: QueuedMessage): void;
+  interrupt(): void;
+  changes(command: string, args: string): string;
+}
+
+export interface UsageDetail {
+  input: number; window: number; output: number; cached: number; cost: string;
+  breakdown: string; totals: string;
+}
 export interface ChatView {
   /** The next message the person sends; null when they quit. */
   read(): Promise<string | null>;
@@ -15,20 +27,26 @@ export interface ChatView {
   chooseModel?(choices: ModelChoice[]): Promise<ModelChoice | null>;
   chooseEffort?(levels: string[], current: string): Promise<string | null>;
   setModel?(choice: ModelChoice, effort?: string): void;
+  setWorkspace?(workspace: string): void;
   clear?(): void;
   /** Asks the person to approve; only typing yes and Enter approves. */
   approve(request: EscapeRequest): Promise<boolean>;
   event(event: AnimEvent): void;
   activity(text: string): void;
   toolCall(call: ToolCall): void;
-  toolResult(result: ToolResult): void;
+  toolResult(result: ToolResult, ok?: boolean): void;
   /** Reply text as it streams in. */
   replyDelta(delta: string): void;
   /** The stream restarted: drop the partial reply. */
   replyReset(): void;
   /** The whole reply, once complete. Replaces a streamed partial. */
   reply(text: string): void;
-  meter(tokens: string, cost: string): void;
+  meter(tokens: string, cost: string, usage?: UsageDetail): void;
+  preview?(chunk: string): void;
+  change?(edit: import("./changes.ts").Change): void;
+  controls?(actions: ChatActions | undefined): void;
+  local?(command: string, args: string): Promise<string>;
+  updateQueue?(messages: QueuedMessage[]): void;
   close(): void;
 }
 

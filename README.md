@@ -14,12 +14,13 @@ Install the CLI from `main` with [Bun](https://bun.com/). On Linux, install [bub
 bun add -g github:New1Direction/tack#main
 ```
 
-Start Tack in the project you want it to work on.
+Start Tack from your terminal.
 
 ```sh
-cd /path/to/project
 tack
 ```
+
+In a project, Tack works in the current directory. From your home directory, it opens a chat in `~/.tack/scratch`. Use `/cd ~/path/to/project` to start a fresh chat in a project without leaving Tack.
 
 Choose a provider on first launch. Select **ChatGPT subscription** to sign in through your browser, or select an API provider and enter your key in the hidden prompt. Tack remembers your provider and model.
 

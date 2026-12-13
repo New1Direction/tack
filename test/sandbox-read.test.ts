@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { chatDirectory, defaultChatWorkspace, prepareChatWorkspace } from "../src/chat-workspace.ts";
 import { cutQueuePath, queuedCuts, setQueue } from "../src/cut.ts";
 import { McpBroker } from "../src/mcp.ts";
 import { ExecutionLog } from "../src/log.ts";
@@ -26,6 +27,32 @@ function fixture() {
     network: false, allowRead: readGrants(ws, ["../shared files"]) };
   return { ws, other, shared, spec, log };
 }
+
+test("starting at home grants only scratch, even with a link to a sibling project", () => {
+  const previous = process.env.HOME, home = realpathSync(tmpWorkspace());
+  try {
+    process.env.HOME = home;
+    const project = join(home, "My Project");
+    mkdirSync(project);
+    const ws = defaultChatWorkspace(home);
+    expect(ws).toBe(join(home, ".tack", "scratch"));
+    expect(chatDirectory(ws, '"My Project"')).toBe(project);
+    expect(chatDirectory(project, "~")).toBe(ws);
+    expect(() => chatDirectory(project, "/")).toThrow("Choose a project directory");
+    prepareChatWorkspace(ws);
+    symlinkSync(project, join(ws, "link"));
+    const spec: SandboxSpec = { mode: "workspace", kind: detectSandboxKind(), workspace: ws,
+      logDir: join(ws, ".harness", "runs", "synthetic", "log"), network: false };
+    expect(checkPath(spec, join(ws, "new"), true)).toBe(join(ws, "new"));
+    for (const path of [home, join(home, "AGENTS.md"), project, join(ws, "link", "data")]) {
+      expect(() => checkPath(spec, path)).toThrow("Permission denied");
+      expect(() => checkPath(spec, path, true)).toThrow("Permission denied");
+    }
+  } finally {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+  }
+});
 
 test("the read boundary is canonical, not a string prefix, and grants never widen writes", () => {
   const { ws, shared, other, spec } = fixture();

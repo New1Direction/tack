@@ -23,6 +23,7 @@ export interface ProcOptions {
   maxCaptureBytes: number;
   /** Called with the pid (also the process-group id) right after spawn. */
   onSpawn?: (pid: number) => void;
+  onOutput?: (chunk: string) => void;
   /**
    * Start barrier. The command waits behind a small shell gate until `release(pid)` returns, then the gate
    * execs the command. If this process dies before then, the gate's pipe reaches end
@@ -106,6 +107,7 @@ export function runProcess(argv: string[], opts: ProcOptions): Promise<ProcResul
       outBytes += d.length;
       if (outKept < opts.maxCaptureBytes) {
         const slice = d.subarray(0, opts.maxCaptureBytes - outKept);
+        opts.onOutput?.(slice.subarray(-4096).toString("utf8"));
         out.push(slice);
         outKept += slice.length;
       }
@@ -114,6 +116,7 @@ export function runProcess(argv: string[], opts: ProcOptions): Promise<ProcResul
       errBytes += d.length;
       if (errKept < opts.maxCaptureBytes) {
         const slice = d.subarray(0, opts.maxCaptureBytes - errKept);
+        opts.onOutput?.(slice.subarray(-4096).toString("utf8"));
         err.push(slice);
         errKept += slice.length;
       }

@@ -38,7 +38,6 @@ test("child processes get the temporary home, however they are started", async (
 /** os.homedir() ignores HOME in Bun, so each use would reach the real home. Only these are allowed. */
 const ALLOWED_HOMEDIR = new Set([
   "src/paths.ts",    // configHome() falls back to it only when HOME is unset; homePaths() lists homes to protect
-  "src/tui/chat.ts", // shortens the displayed workspace path to ~
   "test/setup.ts",   // reads the real home once, to fingerprint the real config
   "test/isolation.test.ts",
 ]);

@@ -14,11 +14,23 @@ export const COMMANDS: ChatCommand[] = [
   { name: "model", description: "Choose a provider and model for this chat" },
   { name: "provider", description: "Choose a provider and remember it for future chats" },
   { name: "login", description: "Sign in or add an API key privately" },
+  { name: "cd", description: "Open a project in a fresh chat with /cd <folder>" },
   { name: "effort", description: "Set reasoning effort for this model" },
   { name: "help", description: "Show commands and keyboard shortcuts" },
   { name: "clear", description: "Start a fresh chat and keep the previous run on disk" },
   { name: "compact", description: "Summarize older context with one model call" },
   { name: "sandbox", description: "Check the sandbox or change it with on or off" },
+  { name: "plan", description: "Show task steps · /plan step one | step two · /plan done" },
+  { name: "diff", description: "Inspect tracked edits in this chat" },
+  { name: "undo", description: "Preview or restore a single edit · /undo [path]" },
+  { name: "redo", description: "Preview or reapply an undone edit · /redo [path]" },
+  { name: "context", description: "Last request context, window and cache" },
+  { name: "cost", description: "Token usage and estimated cost" },
+  { name: "resume", description: "Find a past chat · /resume <ID> to continue" },
+  { name: "rename", description: "Set a local session title" },
+  { name: "copy", description: "Copy the last response to the terminal clipboard" },
+  { name: "theme", description: "Set workspace theme: default, violet, amber or plain" },
+  { name: "notify", description: "Completion bell: on or off" },
   { name: "exit", description: "Finish the run and leave Tack" },
 ];
 
@@ -52,15 +64,18 @@ function parseModel(args: string, current: ModelChoice): ModelChoice {
 }
 
 type Input = Pick<ChatView, "read" | "activity" | "commands" | "chooseModel" | "chooseEffort" | "setModel"
-  | "chooseProvider" | "readPrivate" | "restoreDraft">;
+  | "local" | "chooseProvider" | "readPrivate" | "restoreDraft">;
 interface Handlers {
   current: ModelChoice;
+  showProviderPicker?: boolean;
   setup?: SetupOptions;
   account?: AccountModels;
   effort?: string;
   setEffort?: (value: string | undefined) => void;
   select: (next: ModelChoice, effort?: string) => string;
   sandbox: (command: SandboxCommand) => string;
+  resume?: (id: string) => string | typeof CLEAR;
+  cd?: (path: string) => string | typeof CLEAR;
   compact?: () => Promise<string>;
   extensions?: ChatCommand[];
   extension?: (text: string) => Promise<string | null>;
@@ -75,6 +90,8 @@ function help(commands: ChatCommand[], active: boolean): string {
     "Use /model [provider] <model> to switch directly. The next request shares this chat with that provider.",
     "Click the model or effort in the footer. /reasoning is an alias for /effort. Use /effort default to reset.",
     "↑↓ select or recall history · Tab complete · Esc cancel · Enter send · Shift+Enter newline",
+    "While working: Enter queue · /steer <message> at next turn · Esc interrupt at safe boundary",
+    "Ctrl+L clear view · Ctrl+R search history · @file Tab complete · /resume ?text search",
     "Ctrl+O toggle tool output · Ctrl+C quit · // send a literal leading slash",
   ].join("\n");
 }
@@ -86,7 +103,7 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
   const commands = COMMANDS.concat(handlers.extensions ?? []);
   chat.commands?.(commands);
   let current = handlers.current;
-  let firstPick = !current.provider;
+  let firstPick = !current.provider && handlers.showProviderPicker !== false;
   let effort = handlers.effort;
   chat.setModel?.(current, effort);
   const levels = (choice: ModelChoice) => handlers.account?.levels(choice.provider, choice.model) ?? effortLevels(choice.provider, choice.model);
@@ -114,8 +131,19 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
       if (args && ["help", "clear", "compact", "exit"].includes(name)) {
         chat.activity(`Use /${name} without arguments.`);
       } else if (name === "exit") return null;
-      else if (name === "clear") return CLEAR;
-      else if (name === "help" || !name) chat.activity(help(commands, !!handlers.extension));
+      else if (name === "clear" || name === "new") return CLEAR;
+      else if (name === "resume" && args && !args.startsWith("?")) {
+        const result = handlers.resume?.(args);
+        if (result === CLEAR) return CLEAR;
+        chat.activity(result ?? "Cannot switch sessions here.");
+      } else if (["resume", "plan", "context", "cost", "diff", "copy", "theme", "notify", "rename", "undo", "redo"].includes(name)) {
+        chat.activity(await chat.local?.(name, args) ?? "Unavailable in this view.");
+      }
+      else if (name === "cd") {
+        const result = handlers.cd?.(args);
+        if (result === CLEAR) return CLEAR;
+        chat.activity(result ?? "Use /cd <project folder>.");
+      } else if (name === "help" || !name) chat.activity(help(commands, !!handlers.extension));
       else if (name === "sandbox") {
         const command = parseSandboxCommand(text);
         chat.activity(command ? handlers.sandbox(command) : "Use /sandbox, /sandbox on or /sandbox off.");
