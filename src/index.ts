@@ -16,12 +16,13 @@ import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
 import { CLEAR, readChatMessage, type ModelChoice } from "./chat-commands.ts";
+import { providerChoices, savedChatModel, type SetupOptions } from "./chat-providers.ts";
 import { openChatView, type ChatView } from "./chat-view.ts";
 import { parseArgs } from "node:util";
 import { canonical, configDir, legacyConfigDir, within, privateDirs } from "./paths.ts";
 import { ExecutionLog, receiptStore } from "./log.ts";
 import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
-import { loginChatGPT, logoutChatGPT, readCreds } from "./providers/chatgpt-auth.ts";
+import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, defaultModel, PROVIDERS } from "./providers/index.ts";
 import { CATALOG, catalogRates } from "./providers/catalog.ts";
 import { AccountModels } from "./providers/account-models.ts";
@@ -67,6 +68,7 @@ ${interactive
 const USAGE = `Tack
 
   tack [options]                 Open a terminal chat
+                                 Choose a provider on first launch. /provider switches, /login signs in
                                  Type / for commands or /model to switch models
   tack --version                 Print the version
   tack [options] "<task>"
@@ -89,7 +91,7 @@ const USAGE = `Tack
 
 Options
   --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt)
-                         | gemini-sub (Gemini plan, through the signed-in Gemini CLI). Default claude-api
+                         | gemini-sub (Gemini plan, through the signed-in Gemini CLI). Unattended default claude-api
                          Also any provider from tack providers, or openai-compatible with --base-url
   --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}; catalog providers: their first model
   --base-url <url>       The provider's API address. Required for openai-compatible
@@ -328,8 +330,12 @@ async function main(): Promise<number> {
     : openSession(canonical(resolve((values.workspace as string | undefined) ?? ".")), parentRef, values.at as string | undefined);
   if (session) err(`[tack] continuing run ${session.parent.runId}${session.at === null ? "" : ` up to the turn of r${session.at}`}`);
 
+  const interactive = !positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY;
+  const useDefault = interactive && !session && values.provider === undefined && values.model === undefined && values["base-url"] === undefined;
+  const saved = useDefault ? savedChatModel() : undefined;
+  if (saved) Object.assign(values, saved);
   if (values.effort === "default") values.effort = undefined;
-  if (values.effort) {
+  if (values.effort && (!useDefault || saved)) {
     const provider = values.provider ?? "claude-api";
     const model = values.model ?? defaultModel(provider) ?? "";
     const levels = effortLevels(provider, model);
@@ -340,13 +346,13 @@ async function main(): Promise<number> {
 
   if (values["check-after-edit"] && !values.check) throw new Error("--check-after-edit requires --check");
   if (values["self-review"] && !values.check) throw new Error("--self-review requires --check");
-  if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
+  if (interactive) {
     if (values.check !== undefined || values["check-file"]) throw new Error("--check needs an unattended task");
     const name = (values.provider ?? "claude-api") as ProviderName;
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
     const chat = await openChatView(resolve(values.workspace ?? "."), values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
     try {
-      return await run(values, undefined, chat, undefined, session);
+      return await run(values, undefined, chat, undefined, session, undefined, useDefault);
     } finally {
       chat.close();
     }
@@ -399,9 +405,11 @@ function selectModel(values: Values, next: ModelChoice, activate?: (config: Retu
   if (changeProvider && values["base-url"]) throw new Error("Start Tack without --base-url to change providers.");
   const update = { ...next, price: undefined, "cache-ttl": changeProvider ? undefined : values["cache-ttl"] };
   const config = modelConfig({ ...values, ...update });
-  if (next.provider === "chatgpt-sub" && !readCreds()) throw new Error("Sign in first with tack login chatgpt.");
-  if (next.provider === "gemini-sub" && !Bun.which(process.env.TACK_GEMINI_CLI ?? "gemini")) {
-    throw new Error("Install the Gemini CLI and sign in first.");
+  const entry = providerChoices().find(c => c.provider === next.provider);
+  if (entry && !entry.ready) {
+    if (next.provider === "chatgpt-sub") throw new Error("Sign in here with /login chatgpt.");
+    if (next.provider === "gemini-sub") throw new Error("Install the Gemini CLI and sign in first.");
+    throw new Error(`${entry.keyEnv} is missing. Use /login ${next.provider} to add your key here.`);
   }
   if (activate) activate(config);
   else {
@@ -411,23 +419,25 @@ function selectModel(values: Values, next: ModelChoice, activate?: (config: Retu
   }
   Object.assign(values, update);
   const notice = config.isSub ? " Subscription plan." : config.knownPrice ? " API billing." : " Unknown price. --max-cost cannot be enforced.";
-  return notice + (changeProvider ? " Your next request will share the conversation with this provider." : "");
+  return notice + (changeProvider && activate ? " Your next request will share the conversation with this provider." : "");
 }
 
 type Prepare = (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>;
 
 /** /clear seals the run and releases its resources before the next task starts. */
 export async function run(options: Values, task: string | undefined, chat?: Chat, prepare?: Prepare, session?: Session,
-  recovered?: Recovered): Promise<number> {
+  recovered?: Recovered, useDefault = false): Promise<number> {
   const values = { ...options };
   const account = chat ? new AccountModels(!!values["base-url"]) : undefined;
+  const setup: SetupOptions = { customEndpoint: !!values["base-url"], noBrowser: !!values["no-browser"],
+    port: values.port ? Number(values.port) : undefined, remember: useDefault };
   for (;;) {
     if (task === undefined) {
       if (!chat) throw new Error("Missing task");
-      const provider = String(values.provider ?? "claude-api");
+      const provider = String(values.provider ?? (useDefault ? "" : "claude-api"));
       const first = await readChatMessage(chat, {
         current: { provider, model: String(values.model ?? defaultModel(provider) ?? "") },
-        account, effort: values.effort as string | undefined,
+        account, setup, effort: values.effort as string | undefined,
         setEffort: value => { values.effort = value; },
         select: (next, effort) => {
           const notice = selectModel(values, next);
@@ -440,7 +450,7 @@ export async function run(options: Values, task: string | undefined, chat?: Chat
       if (first !== CLEAR) task = first;
     }
     if (task !== undefined) {
-      const result = await runOnce(values, task, chat, prepare, session, recovered, account);
+      const result = await runOnce(values, task, chat, prepare, session, recovered, account, setup);
       if (result !== CLEAR) return result;
     }
     task = undefined;
@@ -453,7 +463,7 @@ export async function run(options: Values, task: string | undefined, chat?: Chat
 }
 
 async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prepare, session?: Session,
-  recovered?: Recovered, account?: AccountModels): Promise<number | typeof CLEAR> {
+  recovered?: Recovered, account?: AccountModels, setup?: SetupOptions): Promise<number | typeof CLEAR> {
   let { providerName, model, priceOverride, isSub, cacheTtl, knownPrice } = modelConfig(values);
   let effort = values.effort as string | undefined;
   const workspace = canonical((values.workspace as string | undefined) ?? ".");
@@ -1071,7 +1081,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       if (recovered?.turn === turn && recovered.replaySummary) chat.activity(await summarize());
       const next = await readChatMessage(chat, {
         current: { provider: providerName, model },
-        account, effort,
+        account, setup, effort,
         setEffort: value => {
           if (value === effort) return;
           log.append({ event: "effort_change", turn, provider: providerName, model, effort: value ?? "default", by: "user" });

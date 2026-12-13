@@ -28,14 +28,21 @@ Tagged releases also attach single-file binaries for macOS and Linux (arm64 and 
 
 ## Start a session
 
-Choose a provider, then run its chat command from the repository you want Tack to work in. The current directory is the workspace.
+From the repository you want to work in, run
 
-| Provider | Setup | Chat command |
-| --- | --- | --- |
-| ChatGPT subscription | Run `tack login chatgpt` | `tack --provider chatgpt-sub` |
-| Gemini plan | Install the [Gemini CLI](https://github.com/google-gemini/gemini-cli) and sign in once with `gemini` | `tack --provider gemini-sub` |
-| Anthropic API (default) | Set `ANTHROPIC_API_KEY` | `tack` |
-| OpenAI API | Set `OPENAI_API_KEY` | `tack --provider openai-api` |
+```sh
+tack
+```
+
+On first launch, type to filter providers and press **Enter** or click a row. Tack remembers your provider and model for future interactive chats. Press **Esc** to cancel setup. You can reopen it with `/provider` or sign in with `/login` at any time.
+
+| Provider | Setup inside Tack |
+| --- | --- |
+| ChatGPT subscription | Choose **ChatGPT subscription**. If you need to sign in, finish in your browser and return to Tack. |
+| Anthropic, OpenAI and other APIs | Choose the API, then paste your key into the **Input hidden** prompt. Tack saves it in its private secret store. An environment key takes priority. |
+| Gemini plan | Choose **Gemini plan** to use your existing [Gemini CLI](https://github.com/google-gemini/gemini-cli) sign-in. For initial Google setup, run `gemini` once. |
+
+Keep credentials out of ordinary messages and slash commands. Explicit flags such as `tack --provider chatgpt-sub` still work. Unattended tasks ignore the saved chat preference and default to `claude-api`.
 
 Tack also speaks OpenAI Chat Completions, which most other providers use. `tack providers` lists them (Groq, DeepSeek, Together, Cerebras, Moonshot, Z.ai, Hugging Face, NVIDIA, Baseten and others) with the variable each one reads its key from; `tack providers <name>` lists that provider's models, context windows and prices. Some of them serve models in the Anthropic Messages format instead (OpenRouter's and Fireworks' Anthropic-format models, MiniMax, Vercel AI Gateway); Tack picks the format per model. Google Gemini uses its own API: `tack --provider gemini` with `GEMINI_API_KEY`, a key from Google AI Studio. To use a Gemini plan instead, `--provider gemini-sub` runs the official Gemini CLI, signed in as you, with all of its own tools, hooks, extensions and skills switched off; its only tools are Tack's, which run in Tack's sandbox and log. Tack never reads or copies the CLI's Google sign-in, which Google's terms forbid other tools to use. The CLI keeps its own conversation, so a cut or summary makes Tack start a new CLI session from the whole conversation as text, and token counts arrive once per answer. For example, `tack --provider deepseek` with `DEEPSEEK_API_KEY` set, or stored once with `tack secret set DEEPSEEK_API_KEY` (the key on stdin) so it stays out of your shell. Any provider's key works either way. Any other Chat Completions endpoint, such as a local model server, works with `--provider openai-compatible --base-url <url> --model <id>` (key, if needed, in `OPENAI_COMPATIBLE_API_KEY`).
 
@@ -49,6 +56,8 @@ Type **`/`** to open the command menu, then type to filter. Use **↑↓** to se
 
 | Command | What it does |
 | --- | --- |
+| `/provider` | Switch providers or connect a new one. Your next message shares this chat with the chosen provider. Use `/clear` first for a fresh conversation. |
+| `/login` | Sign in or replace a stored key. Use `/login chatgpt` to open the ChatGPT sign-in page directly. |
 | `/model` | Search models by provider or model ID. Use `/model gpt-6.3-astra` to stay on the current provider or `/model chatgpt-sub gpt-6.3-astra` to name both. |
 | `/effort` | Choose a reasoning level for this model, set it directly with `/effort high` or reset with `/effort default`. `/reasoning` is an alias. |
 | `/help` | Show shortcuts and commands, including extensions loaded for the active run. |

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Run `tack` to choose a provider, sign in with ChatGPT or add an API key in a hidden prompt. Use `/provider` and `/login` inside chat. Tack remembers the selected provider and model for future interactive sessions.
+
 ## v0.8.0
 
 ### Added

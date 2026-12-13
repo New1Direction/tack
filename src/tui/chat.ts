@@ -9,7 +9,7 @@
 import { homedir } from "node:os";
 import {
   Container, Editor, Markdown, ProcessTerminal, setCapabilityOverrides, Spacer, ScrollView, TuiAltScreen, TuiMainScreen, VStack,
-  fuzzyFilter, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type OverlayHandle, type Terminal, type TUI, type TuiMouseEvent,
+  decodePrintableKey, fuzzyFilter, isKeyRelease, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type OverlayHandle, type Terminal, type TUI, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { frameClock } from "../anim/clock.ts";
 import { config, firstLaunch } from "../anim/config.ts";
@@ -17,6 +17,7 @@ import { SceneLines, Status, terminalColor } from "../anim/display.ts";
 import { atTime, initialState, logo, reduce, type AnimEvent, type Scene } from "../anim/state.ts";
 import type { ChatView } from "../chat-view.ts";
 import type { ChatCommand, ModelChoice } from "../chat-commands.ts";
+import type { ProviderChoice } from "../chat-providers.ts";
 import { sanitize } from "../sanitize.ts";
 import type { EscapeRequest } from "../tools.ts";
 import type { ToolCall, ToolResult } from "../types.ts";
@@ -95,7 +96,8 @@ class ApprovalBox implements Component {
 }
 
 interface EffortRow { level: string; current: boolean }
-type Choice = ModelChoice | EffortRow;
+type Choice = ModelChoice | EffortRow | ProviderChoice;
+type PickerKind = "model" | "effort" | "provider" | "login";
 type MenuItem = ChatCommand | Choice;
 
 export class TuiChat implements ChatView {
@@ -113,7 +115,8 @@ export class TuiChat implements ChatView {
   private pending?: (text: string | null) => void;
   private commandList: ChatCommand[] = [];
   private provider?: string;
-  private picker?: { kind: "model" | "effort"; choices: Choice[]; done: (choice: Choice | null) => void };
+  private picker?: { kind: PickerKind; choices: Choice[]; done: (choice: Choice | null) => void };
+  private privateInput?: { title: string; hint: string; value: string; done: (text: string | null) => void };
   private menuStart = 0;
   private menuCount = 0;
   private draft?: string;
@@ -179,6 +182,7 @@ export class TuiChat implements ChatView {
   }
 
   commands(commands: ChatCommand[]): void { this.commandList = commands; }
+  restoreDraft(text: string): void { this.draft = text; }
   setModel(choice: ModelChoice, effort?: string): void {
     this.effort = effort;
     this.provider = choice.provider;
@@ -201,15 +205,40 @@ export class TuiChat implements ChatView {
     return picked && "model" in picked ? picked : null;
   }
 
+  async chooseProvider(choices: ProviderChoice[], login: boolean): Promise<string | null> {
+    this.intro = false;
+    this.status = "Connecting…";
+    const picked = await this.pick(login ? "login" : "provider", choices);
+    return picked && "title" in picked ? picked.provider : null;
+  }
+
+  // Consume every key here, before the editor, its undo stack or its history can see a secret.
+  readPrivate(title: string, hint: string, signal?: AbortSignal): Promise<string | null> {
+    if (this.closed || signal?.aborted) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const cancel = () => done(null);
+      const done = (text: string | null) => {
+        signal?.removeEventListener("abort", cancel);
+        this.privateInput = undefined;
+        this.raw.last = "";
+        this.refresh();
+        resolve(text);
+      };
+      this.privateInput = { title, hint, value: "", done };
+      signal?.addEventListener("abort", cancel, { once: true });
+      this.refresh();
+    });
+  }
+
   async chooseEffort(levels: string[], current: string): Promise<string | null> {
     const picked = await this.pick("effort", levels.map(level => ({ level, current: level === current })));
     return picked && "level" in picked ? picked.level : null;
   }
 
-  private pick(kind: "model" | "effort", choices: Choice[]): Promise<Choice | null> {
+  private pick(kind: PickerKind, choices: Choice[]): Promise<Choice | null> {
     if (this.closed) return Promise.resolve(null);
     this.selected = this.editor.getText() ? 0 : Math.max(0, choices.findIndex(c =>
-      "level" in c ? c.current : c.model === this.model && c.provider === this.provider));
+      "level" in c ? c.current : c.provider === this.provider && (!("model" in c) || c.model === this.model)));
     return new Promise((resolve) => {
       this.picker = { kind, choices, done: (choice) => {
         this.picker = undefined;
@@ -302,6 +331,7 @@ export class TuiChat implements ChatView {
   close = (): void => {
     if (this.closed) return;
     this.closed = true;
+    this.privateInput?.done(null);
     this.picker?.done(null);
     this.approval?.done(false);
     this.ticking(0);
@@ -336,12 +366,13 @@ export class TuiChat implements ChatView {
     if (this.tui instanceof TuiAltScreen) this.tui.scrollToBottom();
     this.editor.setText("");
     if (message === "/exit") { this.endInput(); return; }
-    this.editor.addToHistory(message);
+    const shown = /^\/(login|provider)\s/i.test(message) ? message.split(/\s/)[0]! : message;
+    this.editor.addToHistory(shown);
     this.editor.disableSubmit = true;
     this.intro = false;
     this.state = initialState(/^\/(?!\/)/.test(message) ? "" : message, performance.now());
     this.indicator = new Status(color);
-    this.conversation.addChild(new Line("❯ ", sanitize(message), accentBold));
+    this.conversation.addChild(new Line("❯ ", sanitize(shown), accentBold));
     this.status = message === "/model" ? "Loading models…" : "Working…";
     const resolve = this.pending;
     this.pending = undefined;
@@ -350,6 +381,23 @@ export class TuiChat implements ChatView {
   }
 
   private onInput(data: string): { consume: true } | undefined {
+    const input = this.privateInput;
+    if (input) {
+      if (isKeyRelease(data)) return { consume: true };
+      if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) input.done(null);
+      else if (matchesKey(data, "enter")) {
+        if (input.value.trim()) input.done(input.value.trim());
+      } else if (matchesKey(data, "backspace")) input.value = input.value.slice(0, -1);
+      else if (matchesKey(data, "ctrl+u")) input.value = "";
+      else {
+        const pasted = /^\x1b\[200~([\s\S]*)\x1b\[201~$/.exec(data);
+        const text = pasted ? pasted[1]!.trim() : decodePrintableKey(data) ?? data;
+        if (/^[\x20-\x7e]+$/.test(text) && input.value.length + text.length <= 16384) input.value += text;
+      }
+      this.raw.last = "";
+      this.refresh();
+      return { consume: true };
+    }
     if (this.approval) {
       const r = this.approval.gate.key(data, this.raw.last);
       if (r === "approve" || r === "deny") this.approval.done(r === "approve");
@@ -377,7 +425,8 @@ export class TuiChat implements ChatView {
       if (menu.length) this.selected = (this.selected + (matchesKey(data, "up") ? -1 : 1) + menu.length) % menu.length;
       this.navigated = true;
     } else if (matchesKey(data, "tab") && item) {
-      this.editor.setText("name" in item ? "/" + item.name + " " : "level" in item ? item.level : item.provider + " " + item.model);
+      this.editor.setText("name" in item ? "/" + item.name + " " : "level" in item ? item.level
+        : "title" in item ? item.provider : item.provider + " " + item.model);
     } else if (matchesKey(data, "enter")) {
       if (this.picker) {
         if (item && !("name" in item)) this.picker.done(item);
@@ -420,8 +469,8 @@ export class TuiChat implements ChatView {
     if (this.picker) {
       // A model ID can belong to both a subscription and a metered API.
       return fuzzyFilter(this.picker.choices, text,
-        c => "level" in c ? c.level : [c.provider, c.model, c.label].filter(Boolean).join(" "),
-        c => "provider" in c && c.provider !== this.provider ? 12 : 0);
+        c => "level" in c ? c.level : "title" in c ? c.provider + " " + c.title : [c.provider, c.model, c.label].filter(Boolean).join(" "),
+        c => "model" in c && c.provider !== this.provider ? 12 : 0);
     }
     if (this.pending && /^\/[a-z0-9-]*$/i.test(text)) {
       return fuzzyFilter(this.commandList, text.slice(1), c => c.name);
@@ -435,6 +484,8 @@ export class TuiChat implements ChatView {
     this.menuStart = start;
     this.menuCount = Math.min(count, menu.length);
     const title = this.picker?.kind === "model" ? "Choose a model · type to filter"
+      : this.picker?.kind === "provider" ? "Choose a provider · type to filter"
+      : this.picker?.kind === "login" ? "Sign in · choose a provider"
       : this.picker ? `Reasoning effort · ${sanitize(this.model)}` : "Commands";
     const clip = (s: string) => truncateToWidth(s, Math.max(1, width));
     const lines = [clip("  " + bold(title) + muted(menu.length ? `  ${this.selected + 1}/${menu.length}` : "  ·  no matches"))];
@@ -444,6 +495,9 @@ export class TuiChat implements ChatView {
       if ("name" in item) {
         label = ("/" + item.name).padEnd(11);
         detail = item.description;
+      } else if ("title" in item) {
+        label = item.title.padEnd(23);
+        detail = [item.provider === this.provider ? "active" : "", item.detail, item.provider].filter(Boolean).join(" · ");
       } else if ("level" in item) {
         label = item.level.padEnd(10);
         detail = [item.current ? "active" : "", item.level === "default" ? "let the provider choose" : ""].filter(Boolean).join(" · ");
@@ -456,12 +510,17 @@ export class TuiChat implements ChatView {
       lines.push(clip((active ? accentBold("  ❯ " + clean) : "    " + clean) + muted("  " + sanitize(detail).replace(/\s+/g, " "))));
     }
     if (this.picker?.kind === "model") lines.push(clip(muted("  The next request sends this chat to the chosen provider. Plan access varies.")));
+    if (this.picker?.kind === "provider" || this.picker?.kind === "login") {
+      lines.push(clip(muted(this.provider ? "  Your next message shares this chat with the provider you choose."
+        : "  Tack remembers your choice. Use /provider to switch or /login to sign in.")));
+    }
     return lines;
   }
 
   private endInput = (): void => {
     this.approval?.done(false);
-    if (this.picker) this.picker.done(null);
+    if (this.privateInput) this.privateInput.done(null);
+    else if (this.picker) this.picker.done(null);
     else if (this.pending) {
       const resolve = this.pending;
       this.pending = undefined;
@@ -477,6 +536,12 @@ export class TuiChat implements ChatView {
 
   /** The animation band above the input: the intro, the chosen scene while working, or the landed pin. */
   private sceneLines(width: number): string[] {
+    if (this.privateInput) {
+      this.ticking(0);
+      const { title, hint, value } = this.privateInput;
+      return [accentBold(title), ...wrapTextWithAnsi(sanitize(hint), Math.max(1, width - 4)).map(muted),
+        value ? "●●●●●●●●" : muted("Input hidden")].map(l => truncateToWidth("  " + l, width));
+    }
     const menu = this.menu();
     if (menu) {
       this.ticking(0);
@@ -509,8 +574,9 @@ export class TuiChat implements ChatView {
 
   private footer(width: number): string {
     this.footerTargets = [];
+    if (this.privateInput) return muted(truncateToWidth(" Input hidden  ·  Enter confirm  ·  Ctrl+U clear  ·  Esc cancel", width));
     if (this.menu()) return muted(truncateToWidth(this.picker
-      ? " ↑↓ select · Enter switch · Esc cancel"
+      ? " ↑↓ select · Enter choose · Esc cancel"
       : " ↑↓ select · Tab complete · Enter run · Esc cancel", Math.max(1, width)));
     const state = atTime(this.state, performance.now());
     if (state.prompt && !this.pending) {
@@ -527,9 +593,14 @@ export class TuiChat implements ChatView {
       return accent(label);
     };
     const level = "Effort " + (this.effort ?? "default");
+    if (!this.provider) {
+      const pick = " " + control("Choose provider", "/provider", 1) + "   ";
+      return truncateToWidth(pick + control("/login", "/login", visibleWidth(pick)) + muted("   / commands"), width);
+    }
     const modelWidth = Math.max(6, width - visibleWidth(level) - 11);
     let line = " " + control(truncateToWidth(active, modelWidth), "/model", 1) + "   ";
     line += control(level, "/effort", visibleWidth(line));
+    if (visibleWidth(line) + 26 <= width) line += "  " + control("/provider", "/provider", visibleWidth(line) + 2);
     const keys = "  Enter send  / commands  Shift+Enter newline  ↑ history  Ctrl+O output";
     return truncateToWidth(line + muted((this.usage ? "  ·  " + this.usage : "") + keys), width);
   }

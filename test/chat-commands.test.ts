@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CLEAR, modelChoices, readChatMessage, type ChatCommand } from "../src/chat-commands.ts";
 import { ExecutionLog } from "../src/log.ts";
@@ -20,7 +20,7 @@ test("slash syntax is local, including typos, invalid arguments and extensions",
     extensions: [{ name: "echo", description: "Repeat words", extension: "example" }],
     extension: async text => text === "/echo test" ? "Echoed locally" : null,
   });
-  expect(menu.map(c => c.name)).toEqual(["model", "effort", "help", "clear", "compact", "sandbox", "exit", "echo"]);
+  expect(menu.map(c => c.name)).toEqual(["model", "provider", "login", "effort", "help", "clear", "compact", "sandbox", "exit", "echo"]);
   expect(shown[0]).toContain("/echo  Repeat words (example)");
   expect(shown[0]).toContain("Shift+Enter");
   expect(shown[1]).toContain("Unknown command /modle");
@@ -96,8 +96,58 @@ function fixture() {
     expect(ExecutionLog.verifyFile(path, { store: join(config, "receipts") }).ok).toBe(true);
     return readLog(path);
   }
-  return { ws, terminal, log, requests: () => readFileSync(requests, "utf8").trim().split("\n").map(s => JSON.parse(s)) };
+  return { ws, config, terminal, log, requests: () => readFileSync(requests, "utf8").trim().split("\n").map(s => JSON.parse(s)) };
 }
+
+test("first launch picks a plan, remembers the model and reopens setup after sign-out", async () => {
+  const f = fixture();
+  const screen = await f.terminal([
+    ["Choose a provider", "\r"], ["Switched to chatgpt-sub", "/model gpt-6.3-astra\r"], ["gpt-6.3-astra ▾", "/exit\r"],
+  ], []);
+  expect(screen).toContain("Signed in");
+  expect(runIds(f.ws)).toEqual([]);
+  const prefs = join(f.config, "chat-default.json");
+  expect(JSON.parse(readFileSync(prefs, "utf8"))).toEqual({ provider: "chatgpt-sub", model: "gpt-6.3-astra" });
+  const again = await f.terminal([["Enter send", "Hello\r"], ["Good day", "/exit\r"]], ["Good day"]);
+  expect(again).not.toContain("Choose a provider · type to filter");
+  expect(f.requests()[0].model).toBe("gpt-6.3-astra");
+  await f.terminal([["claude-sonnet-5-5", "/exit\r"]], [], ["--provider", "claude-api"]);
+  expect(JSON.parse(readFileSync(prefs, "utf8")).provider).toBe("chatgpt-sub");
+  unlinkSync(join(f.config, "chatgpt.json"));
+  await f.terminal([["Sign in with browser", "\x1b"], ["Use /provider", "/exit\r"]], []);
+}, 90_000);
+
+test("in-chat API setup keeps keys out of the terminal, history, requests, preferences and run log", async () => {
+  const f = fixture();
+  const sample = "private-fixture-value";
+  const screen = await f.terminal([
+    ["Choose a provider", "claude\r"], ["Switched to claude-api", "Initial question\r"],
+    ["Initial response", "/login openai\r"], ["Input hidden", sample + "\r"],
+    ["Switched to openai-api", "\x1b[A"], ["API key saved", "\x15Follow up\r"], ["Final response", "/exit\r"],
+  ], ["Initial response", "Final response"]);
+  const key = join(f.config, "secrets", "OPENAI_API_KEY");
+  expect(readFileSync(key, "utf8")).toBe(sample);
+  expect(statSync(key).mode & 0o777).toBe(0o600);
+  expect(screen).not.toContain(sample);
+  expect(JSON.stringify(f.log())).not.toContain(sample);
+  expect(JSON.stringify(f.requests())).not.toContain(sample);
+  expect(f.requests().map(c => c.model)).toEqual(["claude-sonnet-5-5", "gpt-6.2-sol"]);
+  expect(readFileSync(join(f.config, "chat-default.json"), "utf8")).not.toContain(sample);
+}, 90_000);
+
+test("cancelling provider setup keeps a draft local until the user sends it", async () => {
+  const f = fixture();
+  const screen = await f.terminal([
+    ["Choose a provider", "openai-api\r"], ["Input hidden", "discard\x1b"],
+    ["Use /provider", "My draft\r"], ["Your draft is saved", "claude\r"],
+    ["Switched to claude-api", "\r"], ["Draft received", "/provider\r"],
+    ["active · Key from environment", "chatgpt\r"], ["Switched to chatgpt-sub", "/exit\r"],
+  ], ["Draft received"]);
+  expect(screen).not.toContain("discard");
+  expect(existsSync(join(f.config, "secrets", "OPENAI_API_KEY"))).toBe(false);
+  expect(f.log()[0]?.task).toBe("My draft");
+  expect(f.requests()).toHaveLength(1);
+}, 90_000);
 
 test("keyboard picker, subscription to API switch, manual compaction and a fresh sealed run", async () => {
   const f = fixture();
@@ -131,7 +181,7 @@ test("recovery reuses a manual summary and the new model, including the earlier 
   await f.terminal([
     ["Enter send", "Task A\r"], ["Answer A", "Task B\r"], ["Answer B", "/model claude-opus-5-5\r"],
     ["Switched to", "/compact\r"],
-  ], ["Answer A", "Answer B", "Saved summary"], [], "compaction.after-replace");
+  ], ["Answer A", "Answer B", "Saved summary"], ["--provider", "claude-api"], "compaction.after-replace");
   await f.terminal([["Compacted older", "Continue\r"], ["Done now", "/exit\r"]], ["Done now"], ["recover"]);
   const calls = f.requests();
   expect(calls).toHaveLength(4);
@@ -147,7 +197,7 @@ test("a completed manual summary still counts against the API limit after recove
   await f.terminal([
     ["Enter send", "Task one\r"], ["Reply one", "/compact\r"], ["Nothing to compact", "Task two\r"],
     ["Reply two", "/compact\r"],
-  ], ["Reply one", "Reply two", "One summary"], ["--max-cost", "0.005"], "chat.after-save");
+  ], ["Reply one", "Reply two", "One summary"], ["--provider", "claude-api", "--max-cost", "0.005"], "chat.after-save");
   const screen = await f.terminal([], [], ["recover"], "", 2);
   expect(screen).toContain("cost limit");
   expect(f.requests()).toHaveLength(3);

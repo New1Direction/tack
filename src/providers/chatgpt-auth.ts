@@ -151,7 +151,11 @@ function openBrowser(url: string): void {
   }
 }
 
-export async function loginChatGPT(opts: { port?: number; openBrowser: boolean; log: (s: string) => void }): Promise<ChatGPTCreds> {
+export async function loginChatGPT(opts: {
+  port?: number; openBrowser: boolean; log: (s: string) => void;
+  /** A running TUI owns stdin. Keep a pasted redirect out of the conversation and its history. */
+  prompt?: (url: string, signal: AbortSignal) => Promise<string | null>;
+}): Promise<ChatGPTCreds> {
   const existing = readCreds();
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -200,12 +204,6 @@ export async function loginChatGPT(opts: { port?: number; openBrowser: boolean; 
   if (!existing?.client_id) params.set("agent_name_hint", AGENT_NAME);
   const url = `${authBase()}/api/accounts/authorize?${params.toString()}`;
 
-  opts.log(`Open this URL to sign in with ChatGPT:\n\n${url}\n`);
-  opts.log(
-    `Waiting for the callback on ${redirectUri}.\nOn a remote machine, either forward the port (ssh -L ${server.port}:127.0.0.1:${server.port} host)\nor paste the full URL your browser was sent to here and press Enter.`,
-  );
-  if (opts.openBrowser) openBrowser(url);
-
   const onStdin = (chunk: string | Buffer) => {
     for (const line of String(chunk).split(/\r?\n/)) {
       const t = line.trim();
@@ -217,16 +215,32 @@ export async function loginChatGPT(opts: { port?: number; openBrowser: boolean; 
       }
     }
   };
-  if (process.stdin.isTTY) process.stdin.on("data", onStdin);
-
-  const timeout = new Promise<never>((_, rej) => setTimeout(() => rej(new Error("sign-in timed out after 10 minutes")), 10 * 60_000).unref?.());
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let cb: URL;
   try {
-    cb = await Promise.race([callback, timeout]);
+    const waits = [callback, new Promise<URL>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("sign-in timed out after 10 minutes")), 10 * 60_000);
+      timer.unref();
+    })];
+    if (opts.prompt) {
+      waits.push(opts.prompt(url, controller.signal).then(text => {
+        if (!text) throw new Error("Sign-in cancelled.");
+        try { return new URL(text); } catch { throw new Error("Invalid redirect URL."); }
+      }));
+    } else {
+      opts.log(`Open this URL to sign in with ChatGPT:\n\n${url}\n`);
+      opts.log(`Waiting for the callback on ${redirectUri}.\nOn a remote machine, either forward the port (ssh -L ${server.port}:127.0.0.1:${server.port} host)\nor paste the full URL your browser was sent to here and press Enter.`);
+      if (process.stdin.isTTY) process.stdin.on("data", onStdin);
+    }
+    if (opts.openBrowser) openBrowser(url);
+    cb = await Promise.race(waits);
   } finally {
+    clearTimeout(timer);
+    controller.abort();
     // Graceful stop: let the "Signed in" page reach the browser first.
     void server.stop(false);
-    if (process.stdin.isTTY) {
+    if (!opts.prompt && process.stdin.isTTY) {
       process.stdin.off("data", onStdin);
       process.stdin.pause();
     }
