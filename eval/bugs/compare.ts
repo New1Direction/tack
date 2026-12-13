@@ -52,7 +52,7 @@ export function prompt(task: Bug, ws: string, calls = 4) {
 
 // The only connection out of the network namespace is a per-trial socket to a model-only adapter.
 // The checkout, runner environment, git metadata, other trials, and grading scripts are absent.
-function box(client: Client, model: string, dir: string, issue: string, timing: Timing) {
+export function box(client: Client, model: string, dir: string, issue: string, timing: Timing) {
   const prefix = process.env.BENCH_CLIENTS;
   if (!prefix || !existsSync(client === "tack" ? prefix : join(prefix,"node_modules/.bin",client))) {
     throw Error("Missing benchmark client installation");

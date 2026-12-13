@@ -1,0 +1,118 @@
+name: External 50
+on:
+  push:
+    branches: [bench/external-50]
+    paths: ['eval/external/**', '.github/workflows/external-50.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: external-50-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  EXERCISES: ${{ github.workspace }}/exercises
+  MODEL: qwen3:4b
+jobs:
+  validate:
+    if: github.repository == 'New1Direction/tack'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test benchmark and prepare clients
+        run: |
+          bash eval/external/install.sh
+          bun test test/external.test.ts test/benchmark-tools.test.ts
+      - uses: actions/checkout@v4
+        with:
+          repository: Aider-AI/polyglot-benchmark
+          ref: 7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f
+          path: exercises
+          persist-credentials: false
+      - name: Check all starters and references, then probe four isolated clients
+        run: |
+          bun eval/external/run.ts validate
+          bun eval/external/run.ts probe
+  trials:
+    needs: validate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 98
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare clients
+        run: bash eval/external/install.sh
+      - uses: actions/checkout@v4
+        with:
+          repository: Aider-AI/polyglot-benchmark
+          ref: 7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f
+          path: exercises
+          persist-credentials: false
+      - name: Run eight trials on the same local weights
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          bun eval/external/run.ts probe
+          mkdir "$RUNNER_TEMP/ollama"
+          curl -fsSL --max-time 240 --retry 2 https://ollama.com/download/ollama-linux-amd64.tar.zst |
+            tar --zstd -xf - -C "$RUNNER_TEMP/ollama" --exclude='*cuda*' --exclude='*rocm*' --exclude='*vulkan*'
+          export PATH="$RUNNER_TEMP/ollama/bin:$PATH"
+          export OLLAMA_MODELS="$RUNNER_TEMP/weights" OLLAMA_NO_CLOUD=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=30m
+          ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:11434/api/version
+          timeout 600 ollama pull "$MODEL" > "$RUNNER_TEMP/pull.log" 2>&1
+          bun eval/external/run.ts run "$PART" | grep --line-buffered '^EXTERNAL ' | tee "$RUNNER_TEMP/part-$PART.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: measurements-${{ matrix.part }}
+          path: ${{ runner.temp }}/part-${{ matrix.part }}.txt
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+  report:
+    if: always() && !cancelled() && needs.validate.result == 'success'
+    needs: [validate, trials]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: measurements-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/scores
+      - name: Compare matched tasks
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP"/scores/part-*.txt | bun eval/external/summary.ts | tee "$RUNNER_TEMP/report.json"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
