@@ -14,7 +14,7 @@ export const COMMANDS: ChatCommand[] = [
   { name: "model", description: "Choose a provider and model for this chat" },
   { name: "provider", description: "Choose a provider and remember it for future chats" },
   { name: "login", description: "Sign in or add an API key privately" },
-  { name: "cd", description: "Open a project in a fresh chat with /cd <folder>" },
+  { name: "cd", description: "Browse folders or recent projects · /cd <folder>" },
   { name: "effort", description: "Set reasoning effort for this model" },
   { name: "help", description: "Show commands and keyboard shortcuts" },
   { name: "clear", description: "Start a fresh chat and keep the previous run on disk" },
@@ -64,7 +64,7 @@ function parseModel(args: string, current: ModelChoice): ModelChoice {
 }
 
 type Input = Pick<ChatView, "read" | "activity" | "commands" | "chooseModel" | "chooseEffort" | "setModel"
-  | "local" | "chooseProvider" | "readPrivate" | "restoreDraft">;
+  | "local" | "chooseProvider" | "chooseWorkspace" | "readPrivate" | "restoreDraft">;
 interface Handlers {
   current: ModelChoice;
   showProviderPicker?: boolean;
@@ -140,7 +140,9 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
         chat.activity(await chat.local?.(name, args) ?? "Unavailable in this view.");
       }
       else if (name === "cd") {
-        const result = handlers.cd?.(args);
+        const path = !args && chat.chooseWorkspace ? await chat.chooseWorkspace() : args;
+        if (path === null) continue;
+        const result = handlers.cd?.(path);
         if (result === CLEAR) return CLEAR;
         chat.activity(result ?? "Use /cd <project folder>.");
       } else if (name === "help" || !name) chat.activity(help(commands, !!handlers.extension));

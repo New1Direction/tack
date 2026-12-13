@@ -5,7 +5,7 @@ import { assertWorkspace } from "./sandbox.ts";
 
 const scratch = (home: string) => join(home, ".tack", "scratch");
 
-function scratchHome(path: string): string | undefined {
+export function scratchHome(path: string): string | undefined {
   return homePaths().find(home => home !== "/" && path === scratch(home));
 }
 

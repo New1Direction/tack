@@ -28,10 +28,12 @@ export interface ChatView {
   chooseEffort?(levels: string[], current: string): Promise<string | null>;
   setModel?(choice: ModelChoice, effort?: string): void;
   setWorkspace?(workspace: string): void;
+  chooseWorkspace?(): Promise<string | null>;
   clear?(): void;
   /** Asks the person to approve; only typing yes and Enter approves. */
   approve(request: EscapeRequest): Promise<boolean>;
   event(event: AnimEvent): void;
+  retry?(info: { attempt: number; waitMs: number; reason: string }): void;
   activity(text: string): void;
   toolCall(call: ToolCall): void;
   toolResult(result: ToolResult, ok?: boolean): void;

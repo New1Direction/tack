@@ -6,7 +6,8 @@
  * write the clipboard, set hyperlinks or paint a fake prompt. Markdown links print their address instead of
  * becoming hyperlinks.
  */
-import { workspaceLabel } from "../chat-workspace.ts";
+import { scratchHome, workspaceLabel } from "../chat-workspace.ts";
+import { projectRows, rememberProject, type ProjectRow } from "./projects.ts";
 import {
   Container, Editor, Markdown, ProcessTerminal, setCapabilityOverrides, Spacer, ScrollView, TuiAltScreen, TuiMainScreen, VStack,
   decodePrintableKey, fuzzyFilter, isKeyRelease, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type OverlayHandle, type Terminal, type TUI, type TuiMouseEvent,
@@ -19,7 +20,8 @@ import { Exploration } from "./exploration.ts";
 import { filenames, branch } from "./workspace.ts";
 import type { ChatActions, QueuedMessage } from "../chat-view.ts";
 import type { Change } from "../changes.ts";
-import { activityLine } from "./activity.ts";
+import { activityLine, LiveActivity } from "./activity.ts";
+import { copyText, localMac } from "./clipboard.ts";
 import { ToolEntry } from "./tool-entry.ts";
 import { accent, accentBold, bold, color, muted, singleLine, style, warn } from "./theme.ts";
 import { atTime, initialState, logo, reduce, type AnimEvent, type Scene } from "../anim/state.ts";
@@ -51,6 +53,11 @@ class Line implements Component {
 /** Add a visual hint after pi-tui's cursor, never to the draft or its history. */
 class PromptEditor extends Editor {
   hint?: () => string;
+  override handleMouse(event: TuiMouseEvent) {
+    // Only a single click moves the caret. Keep Pi's word/line selection on multi-click.
+    if (event.type === "click" && (event.clickCount ?? 1) > 1) return;
+    return super.handleMouse(event);
+  }
   override render(width: number): string[] {
     const lines = super.render(width);
     const hint = !this.getText() && this.hint?.();
@@ -87,14 +94,26 @@ class ApprovalBox implements Component {
 }
 
 interface EffortRow { level: string; current: boolean }
-type Choice = ModelChoice | EffortRow | ProviderChoice;
-type PickerKind = "model" | "effort" | "provider" | "login";
+type Choice = ModelChoice | EffortRow | ProviderChoice | ProjectRow;
+type PickerKind = "model" | "effort" | "provider" | "login" | "project";
 type MenuItem = ChatCommand | Choice;
 
 export class TuiChat implements ChatView {
   private readonly tui: TUI;
   private readonly conversation = new Container();
-  private readonly editor: Editor;
+  private editor: Editor;
+  private makeEditor() {
+    const editor = new PromptEditor(this.tui, {
+      borderColor: line => this.pending && line.startsWith("──") ? accent("━━") + muted(line.slice(2)) : muted(line), selectList: selectTheme,
+    }, { paddingX: 1 });
+    editor.hint = () => this.approval || this.privateInput ? "" : this.picker ? "Type to filter…"
+      : this.busy && this.dashboard.actions ? "Queue a follow-up or /steer…" : !this.pending ? ""
+      : this.finished ? "Ask a follow-up…" : "Ask Tack anything…";
+    editor.disableSubmit = true;
+    editor.onSubmit = text => this.submit(text);
+    editor.onChange = () => { this.dismissed = undefined; this.selected = 0; this.navigated = false; };
+    return editor;
+  }
   private readonly raw = new RawReads();
   private readonly settings = config();
   private intro = this.settings.mode === "full" && color !== "plain" && firstLaunch(this.settings.dir);
@@ -122,6 +141,8 @@ export class TuiChat implements ChatView {
   private status = "Ready";
   private closed = false;
   private location: string;
+  private scratch = false;
+  private browsing = "";
   private dashboard: Dashboard;
   private files?: string[];
   private matchingHistory = false;
@@ -130,24 +151,36 @@ export class TuiChat implements ChatView {
 
   /** `terminal` is for tests; a chat uses the process's own terminal. */
   constructor(private workspace: string, private model: string, private effort?: string,
-    private readonly terminal: Terminal = new ProcessTerminal()) {
+    private readonly terminal: Terminal = new ProcessTerminal(), private readonly copy = copyText) {
     this.dashboard = new Dashboard(workspace);
     this.tui = process.env.TACK_MOUSE === "off" || process.env.TERM === "dumb"
       ? new TuiMainScreen(terminal)
-      : new TuiAltScreen(terminal, false, undefined, { mouse: true, copyOnSelect: false, scrollToEndIndicator: () => accent(" ↓ Latest ") });
-    this.location = workspaceLabel(workspace, true);
+      : new TuiAltScreen(terminal, false, undefined, {
+        mouse: true,
+        copyOnSelect: localMac && process.env.TACK_COPY_ON_SELECT !== "off",
+        copySelection: text => this.privateInput || this.approval ? Promise.resolve(false) : this.copy(terminal, text),
+        scrollToEndIndicator: () => accent(" ↓ Latest "),
+      });
+    this.scratch = !!scratchHome(workspace);
+    this.location = workspaceLabel(workspace);
+    rememberProject(workspace);
     // Links print their address; no hyperlinks or inline images from text the model wrote.
     setCapabilityOverrides({ hyperlinks: false, images: null });
-    const editor = new PromptEditor(this.tui, {
-      borderColor: line => this.pending ? accent(line) : muted(line), selectList: selectTheme,
-    }, { paddingX: 1 });
-    editor.hint = () => !this.pending || this.approval || this.picker || this.privateInput ? ""
-      : this.finished ? "Ask a follow-up…" : "Ask Tack anything…";
-    this.editor = editor;
-    this.editor.disableSubmit = true;
-    this.editor.onSubmit = (text) => this.submit(text);
-    this.editor.onChange = () => { this.dismissed = undefined; this.selected = 0; this.navigated = false; };
-    const header: Component = { render: (w) => ["  " + truncateToWidth(accentBold("Tack") + muted("  ·  " + singleLine(this.location) + (this.dashboard.git ? "  ⎇ " + this.dashboard.git : "")), Math.max(1, w - 2))], invalidate() {} };
+    this.editor = this.makeEditor();
+    // A stable layout slot lets a workspace switch discard Pi's history and undo stack.
+    const input: Component = {
+      render: width => this.editor.render(width),
+      handleMouse: e => {
+        const result = this.editor.handleMouse(e);
+        return result && { ...result, focus: false };
+      },
+      invalidate: () => this.editor.invalidate(),
+    };
+    const header: Component = {
+      render: w => [truncateToWidth("  " + accentBold("Tack") + "   " + (this.scratch ? bold("Scratch") + "  " : "")
+        + singleLine(this.location) + muted(this.scratch ? "  ·  /cd <project>" : this.dashboard.git ? "  ⎇ " + this.dashboard.git : ""), w)],
+      invalidate() {},
+    };
     const transcript = new Container();
     transcript.addChild(header);
     transcript.addChild(new Spacer(1));
@@ -156,9 +189,9 @@ export class TuiChat implements ChatView {
     const footer: Component = { render: w => [this.footer(w)], handleMouse: e => this.footerMouse(e), invalidate() {} };
     if (this.tui instanceof TuiAltScreen) {
       const scroll = new ScrollView(transcript, { primary: true, follow: "end", scrollbar: "auto" });
-      this.tui.setLayoutRoot(new VStack([{ component: scroll, basis: 0, grow: 1 }, band, this.editor, footer]));
+      this.tui.setLayoutRoot(new VStack([{ component: scroll, basis: 0, grow: 1 }, band, input, footer]));
     } else {
-      for (const child of [transcript, band, this.editor, footer]) this.tui.addChild(child);
+      for (const child of [transcript, band, input, footer]) this.tui.addChild(child);
     }
     this.tui.addInputListener((data) => this.onInput(data));
     this.tui.setFocus(this.editor);
@@ -187,10 +220,15 @@ export class TuiChat implements ChatView {
 
   commands(commands: ChatCommand[]): void { this.commandList = commands; }
   setWorkspace(workspace: string): void {
+    this.draft = undefined;
+    this.editor = this.makeEditor();
+    this.tui.setFocus(this.editor);
     this.workspace = workspace;
     this.dashboard = new Dashboard(workspace);
     this.files = undefined;
-    this.location = workspaceLabel(workspace, true);
+    this.scratch = !!scratchHome(workspace);
+    this.location = workspaceLabel(workspace);
+    rememberProject(workspace);
     this.refresh();
   }
   restoreDraft(text: string): void { this.draft = text; }
@@ -251,10 +289,28 @@ export class TuiChat implements ChatView {
     return picked && "level" in picked ? picked.level : null;
   }
 
+  async chooseWorkspace(): Promise<string | null> {
+    this.browsing = "";
+    const choice = await this.pick("project", projectRows(this.workspace));
+    return choice && "folder" in choice ? choice.folder : null;
+  }
+
+  private choose(item: Choice) {
+    if ("folder" in item && item.browse && this.picker) {
+      try {
+        this.picker.choices = projectRows(this.workspace, item.folder);
+        this.browsing = item.folder;
+        this.editor.setText("");
+        this.selected = 0;
+      } catch { this.activity("Cannot browse that folder. Choose another or use /cd <path>."); }
+      this.refresh();
+    } else this.picker?.done(item);
+  }
+
   private pick(kind: PickerKind, choices: Choice[]): Promise<Choice | null> {
     if (this.closed) return Promise.resolve(null);
     this.selected = this.editor.getText() ? 0 : Math.max(0, choices.findIndex(c =>
-      "level" in c ? c.current : c.provider === this.provider && (!("model" in c) || c.model === this.model)));
+      "level" in c ? c.current : "provider" in c && c.provider === this.provider && (!("model" in c) || c.model === this.model)));
     return new Promise((resolve) => {
       this.picker = { kind, choices, done: (choice) => {
         this.picker = undefined;
@@ -287,7 +343,15 @@ export class TuiChat implements ChatView {
     });
   }
 
+  private readonly live = new LiveActivity();
+
+  retry(info: { attempt: number; waitMs: number; reason: string }) {
+    this.live.backoff(info);
+    this.refresh();
+  }
+
   event(event: AnimEvent): void {
+    if (event.type !== "SubagentCount") this.live.progress(event.type === "Thinking");
     // Provider token counts include reasoning and tool arguments. Only replyDelta
     // means that a response is actually appearing in the conversation.
     if (event.type === "Streaming" && !this.streaming) return;
@@ -347,6 +411,7 @@ export class TuiChat implements ChatView {
 
   replyDelta(delta: string): void {
     if (!delta) return;
+    this.live.progress();
     if (!this.streaming) {
       this.state = reduce(this.state, { type: "Streaming", tokens_delta: 0 }, performance.now());
       this.spaceAfterTools();
@@ -392,6 +457,7 @@ export class TuiChat implements ChatView {
   }
   updateQueue(messages: QueuedMessage[]) { this.dashboard.queue = [...messages]; this.refresh(); }
   preview(chunk: string) {
+    if (chunk) this.live.progress();
     this.dashboard.preview = (this.dashboard.preview + sanitize(chunk)).slice(-2048);
     this.refresh();
   }
@@ -404,8 +470,8 @@ export class TuiChat implements ChatView {
   async local(command: string, args: string) {
     if (command === "copy") {
       if (!this.dashboard.reply) return "No response to copy.";
-      this.terminal.write("\x1b]52;c;" + Buffer.from(this.dashboard.reply).toString("base64") + "\x07");
-      return "Requested clipboard copy (requires terminal OSC 52 support).";
+      const result = await this.copy(this.terminal, this.dashboard.reply);
+      return result === true ? "Copied last response." : result;
     }
     const result = this.dashboard.local(command, args);
     if (command === "theme") this.tui.requestRender(true);
@@ -475,6 +541,7 @@ export class TuiChat implements ChatView {
     this.state = initialState(/^\/(?!\/)/.test(message) ? "" : message, performance.now());
     this.finished = false;
     this.add(new Line(accentBold("❯ "), sanitize(shown), bold), true);
+    this.live.progress();
     this.status = message === "/model" ? "Loading models…" : "Working…";
     const resolve = this.pending;
     this.pending = undefined;
@@ -506,9 +573,13 @@ export class TuiChat implements ChatView {
       else this.refresh();
       return { consume: true };
     }
-    if (matchesKey(data, "ctrl+c") && this.tui instanceof TuiAltScreen && this.tui.hasActiveSelection()) {
-      void this.tui.copyActiveSelectionToClipboard();
-      return { consume: true };
+    const commandCopy = matchesKey(data, "super+c");
+    if (commandCopy || matchesKey(data, "ctrl+c")) {
+      if (this.tui instanceof TuiAltScreen && this.tui.hasActiveSelection()) {
+        if (!isKeyRelease(data)) void this.tui.copyActiveSelectionToClipboard();
+        return { consume: true };
+      }
+      if (commandCopy || isKeyRelease(data)) return { consume: true };
     }
     if (matchesKey(data, "ctrl+c") && this.editor.getText() && !this.picker) {
       this.editor.setText(""); this.matchingHistory = false; this.refresh(); return {consume:true};
@@ -558,12 +629,17 @@ export class TuiChat implements ChatView {
       this.navigated = true;
     } else if (item && "name" in item && (this.matchingHistory || this.mention()) && (matchesKey(data,"tab") || matchesKey(data,"enter"))) {
       this.complete(item.name);
+    } else if (this.picker?.kind === "project" && matchesKey(data, "backspace") && !this.editor.getText() && this.browsing) {
+      const back = this.picker.choices.find(c => "folder" in c && c.label === "..");
+      if (back) this.choose(back);
     } else if (matchesKey(data, "tab") && item) {
-      this.editor.setText("name" in item ? "/" + item.name + " " : "level" in item ? item.level
+      if ("folder" in item) {
+        if (item.browse) this.choose(item);
+      } else this.editor.setText("name" in item ? "/" + item.name + " " : "level" in item ? item.level
         : "title" in item ? item.provider : item.provider + " " + item.model);
     } else if (matchesKey(data, "enter")) {
       if (this.picker) {
-        if (item && !("name" in item)) this.picker.done(item);
+        if (item && !("name" in item)) this.choose(item);
       } else if (this.matchingHistory || this.mention()) {
         this.matchingHistory = false; this.dismissed = this.editor.getText();
       } else if (item && "name" in item && (this.navigated || this.editor.getText() === "/")) {
@@ -597,7 +673,7 @@ export class TuiChat implements ChatView {
     if (!item) return;
     if ("name" in item && (this.matchingHistory || this.mention())) this.complete(item.name);
     else if ("name" in item) this.submit("/" + item.name);
-    else this.picker?.done(item);
+    else this.choose(item);
     return { handled: true };
   }
 
@@ -616,7 +692,7 @@ export class TuiChat implements ChatView {
     if (this.picker) {
       // A model ID can belong to both a subscription and a metered API.
       return fuzzyFilter(this.picker.choices, text,
-        c => "level" in c ? c.level : "title" in c ? c.provider + " " + c.title : [c.provider, c.model, c.label].filter(Boolean).join(" "),
+        c => "folder" in c ? c.label : "level" in c ? c.level : "title" in c ? c.provider + " " + c.title : [c.provider, c.model, c.label].filter(Boolean).join(" "),
         c => "model" in c && c.provider !== this.provider ? 12 : 0);
     }
     if (this.matchingHistory && this.pending) return fuzzyFilter(this.dashboard.history,text,x => x).map(name => ({name,description:""}));
@@ -635,6 +711,7 @@ export class TuiChat implements ChatView {
     this.menuCount = Math.min(count, menu.length);
     const title = this.matchingHistory ? "History" : this.mention() ? "Workspace files" : this.picker?.kind === "model" ? "Choose a model · type to filter"
       : this.picker?.kind === "provider" ? "Choose a provider · type to filter"
+      : this.picker?.kind === "project" ? this.browsing ? "Browse  " + singleLine(workspaceLabel(this.browsing)) : "Open project · fresh chat"
       : this.picker?.kind === "login" ? "Sign in · choose a provider"
       : this.picker ? `Reasoning effort · ${sanitize(this.model)}` : "Commands";
     const clip = (s: string) => truncateToWidth(s, Math.max(1, width));
@@ -645,6 +722,9 @@ export class TuiChat implements ChatView {
       if ("name" in item) {
         label = (this.matchingHistory || this.mention() ? item.name : "/" + item.name).padEnd(11);
         detail = item.description;
+      } else if ("folder" in item) {
+        label = item.label;
+        detail = item.detail;
       } else if ("title" in item) {
         label = item.title.padEnd(23);
         detail = [item.provider === this.provider ? "active" : "", item.detail, item.provider].filter(Boolean).join(" · ");
@@ -720,10 +800,15 @@ export class TuiChat implements ChatView {
       const pad = " ".repeat(Math.max(0, Math.floor((width - 23) / 2)));
       lines.push("", ...logo.map(l => pad + accentBold(l)), "");
     }
-    if (!active && !ended && !scene && !this.conversation.children.length && rows >= 18 && width >= 50) lines.push(muted("  /resume  Recent chats    /help  Shortcuts"), "");
+    if (this.pending && this.scratch && !this.conversation.children.length && rows >= 12) {
+      lines.push(truncateToWidth("  " + accentBold("Scratch") + "  " + (width >= 60 ? "No project open.  " : "") + accent("/cd") + muted("  Browse folders & recent projects"), width));
+    }
+    if (this.pending && !ended && !scene && !this.conversation.children.length && rows >= 18 && width >= 50) {
+      lines.push("  " + accent("/resume") + muted("  Recent chats    ") + accent("/help") + muted("  Shortcuts"), "");
+    }
     if (rows >= 15) lines.push(...this.dashboard.lines(width, active));
     if (state.active_agents > 1) lines.push(truncateToWidth("  " + state.active_agents + " agents working",width));
-    if (active || ended) lines.push(activityLine(state, this.running, width, still));
+    if (active || ended) lines.push(activityLine(state, this.running, width, still, this.live.label(now, this.provider)));
     else if (!this.pending && this.status !== "Ready") lines.push(truncateToWidth("  " + accent(this.status), width));
     return lines;
   }
@@ -731,6 +816,7 @@ export class TuiChat implements ChatView {
   private footer(width: number): string {
     this.footerTargets = [];
     if (this.privateInput) return muted(truncateToWidth(" Input hidden  ·  Enter confirm  ·  Ctrl+U clear  ·  Esc cancel", width));
+    if (this.picker?.kind === "project") return muted(truncateToWidth(" ↑↓ select · Enter choose · Esc cancel · Backspace up", width));
     if (this.menu()) return muted(truncateToWidth(this.picker || this.matchingHistory || this.mention()
       ? " ↑↓ select · Enter choose · Esc cancel"
       : " ↑↓ select · Tab complete · Enter run · Esc cancel", Math.max(1, width)));
@@ -751,19 +837,25 @@ export class TuiChat implements ChatView {
       return accent(label);
     };
     const level = "Effort " + singleLine(this.effort ?? "default");
-    if (!this.provider) {
-      const pick = " " + control("Choose provider", "/provider", 1) + "   ";
-      return truncateToWidth(pick + control("/login", "/login", visibleWidth(pick)) + muted("   / commands"), width);
-    }
-    const modelWidth = Math.max(6, width - visibleWidth(level) - 20);
-    let line = " " + control(truncateToWidth(active, modelWidth), "/model", 1) + "   ";
-    line += control(level, "/effort", visibleWidth(line));
-    if (context && visibleWidth(line) + 22 <= width) line += "  " + (percent! >= 85 ? style("33;1") : muted)(context);
-    const git = this.dashboard.git;
-    if (git && visibleWidth(line) + visibleWidth(git) + 19 <= width) line += muted("  ⎇ " + git);
-    if (visibleWidth(line) + 30 <= width) line += "  " + control("/provider", "/provider", visibleWidth(line) + 2);
-    for (const item of ["Enter send", "/ commands", "Ctrl+O output", this.usage, "Shift+Enter newline", "↑ history"]) {
-      if (item && visibleWidth(line) + visibleWidth(item) + 2 <= width) line += muted("  " + item);
+    const modelWidth = Math.max(8, width - visibleWidth(level) - 29);
+    let line = this.provider ? " " + control(truncateToWidth(active, modelWidth), "/model", 1)
+      : " " + control("Choose provider", "/provider", 1);
+    const add = (label: string, command: string) => {
+      const start = visibleWidth(line) + 3;
+      if (start + visibleWidth(label) + (clickable ? 2 : 0) <= width) line += "   " + control(label, command, start);
+    };
+    const project = this.scratch && !clickable ? "Scratch /cd" : "/cd";
+    const spare = () => width - visibleWidth(line);
+    if (width < 48) add(project, "/cd");
+    add(this.provider ? level : "/login", this.provider ? "/effort" : "/login");
+    if (width >= 48 && spare() >= visibleWidth(project) + 18) add(project, "/cd");
+    if (context && spare() >= visibleWidth(context) + 16) line += "   " + (percent! >= 85 ? warn : muted)(context);
+    if (this.provider && width - visibleWidth(line) >= 32) add("/provider", "/provider");
+    const hint = this.provider ? "Enter send" : "/ commands";
+    const space = width - visibleWidth(line) - hint.length - 1;
+    if (space >= 2) {
+      const extra = this.usage && visibleWidth(this.usage) + 5 <= space ? this.usage : space >= 19 ? "Ctrl+O output" : "";
+      line += muted(" ".repeat(Math.max(1, space - (extra ? visibleWidth(extra) + 3 : 0))) + (extra ? extra + "   " : "") + hint);
     }
     return truncateToWidth(line, width);
   }
