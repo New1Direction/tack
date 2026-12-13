@@ -4,6 +4,8 @@
 
 ## Resume or branch a run
 
+From your home directory, `tack runs`, `tack --resume`, `tack --branch` and `tack recover` look in `~/.tack/scratch`. Use `-w` to select a different workspace. An interactive resume or branch uses the previous run’s last provider and model when you supply no overrides.
+
 `tack runs` opens a list of the runs in a workspace, newest first, with how each ended, turns, cost and task (and the parent of a branch). ↑/↓ choose a run and **Enter** continues it in a chat, with that run's provider and model unless you pass others. `tack runs --plain`, or any output that isn't a terminal, prints a tab-separated table instead.
 
 ```sh

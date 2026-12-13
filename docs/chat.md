@@ -4,13 +4,23 @@
 
 ## Start a session
 
-From the repository you want to work in, run
+Open a terminal and run
 
 ```sh
 tack
 ```
 
 On first launch, type to filter providers and press **Enter** or click a row. Tack remembers your provider and model for future interactive chats. Press **Esc** to cancel setup. You can reopen it with `/provider` or sign in with `/login` at any time.
+
+## Choose a workspace
+
+Tack uses the current directory when you start it in a project. From `~`, you can start chatting immediately. Tack creates `~/.tack/scratch` on the first message and keeps files and runs there between sessions. The default sandbox keeps the rest of your home directory outside the workspace.
+
+Type `/cd` to see the current folder. Use `/cd ~/Desktop/my-project` to open an existing project. Relative paths start at your home directory when you are in the scratch workspace, and at the current project otherwise. Use `/cd ~` to return to scratch.
+
+Changing folders saves the current run and starts a fresh chat with the same model. Your conversation and extra `--allow-read` grants stay behind. To continue an earlier home chat, run `tack runs` from `~`. For a standalone task launched from home, specify a project with `-w`.
+
+## Connect a provider
 
 | Provider | Setup inside Tack |
 | --- | --- |
@@ -34,7 +44,9 @@ The provider list, prices and per-model request quirks come from [pi](https://gi
 
 ## Commands and shortcuts
 
-A useful first prompt is “Run the tests and tell me what they cover.” Replies stream in and render as Markdown. Press **Ctrl+O** to inspect tool output, **Shift+Enter** (or Alt+Enter) for a new line, **↑** for earlier messages, enter a follow-up to continue the session, or type `/exit` to return to your shell. The conversation stays in your terminal's scrollback after you leave.
+A useful first prompt is “Run the tests and tell me what they cover.” Replies stream in and render as Markdown. Press **Ctrl+O** to inspect tool output, **Shift+Enter** (or Alt+Enter) for a new line, **↑** for earlier messages, enter a follow-up to continue the session, or type `/exit` to return to your shell.
+
+Each run allows 100 model turns by default, including turns that call tools. At the turn limit, Tack saves the run and keeps the chat open. Unsent queued messages appear in the chat for you to review. Send a new message to continue with the same conversation and fresh run limits, use `/clear` to start over, or type `/exit`. To reopen the chat later, use `tack --resume <ID>` in the same workspace. If the run ended at the turn limit with a final reply, Tack shows it again.
 
 Click inside a draft to move the cursor. Click the **model** or **Effort** below the input box to change it without sending the draft. In terminals with mouse reporting enabled, you can also click a menu row or scroll with the wheel. Set `TACK_MOUSE=off` to use the main terminal screen and its native mouse selection.
 
@@ -44,6 +56,7 @@ Type **`/`** to open the command menu, then type to filter. Use **↑↓** to se
 | --- | --- |
 | `/provider` | Switch providers or connect a new one. Your next message shares this chat with the chosen provider. Use `/clear` first for a fresh conversation. |
 | `/login` | Sign in or replace a stored key. Use `/login chatgpt` to open the ChatGPT sign-in page directly. |
+| `/cd` | Show the working directory or start a fresh chat in another folder with `/cd <folder>`. |
 | `/model` | Search models by provider or model ID. Use `/model gpt-6.3-astra` to stay on the current provider or `/model chatgpt-sub gpt-6.3-astra` to name both. |
 | `/effort` | Choose a reasoning level for this model, set it directly with `/effort high` or reset with `/effort default`. `/reasoning` is an alias. |
 | `/help` | Show shortcuts and commands, including extensions loaded for the active run. |
@@ -51,6 +64,26 @@ Type **`/`** to open the command menu, then type to filter. Use **↑↓** to se
 | `/compact` | Ask the selected model to summarize older context. Tack keeps the pinned task and recent rounds. The summary uses one model call when there is older work to summarize. |
 | `/sandbox` | Show the sandbox status. Use `/sandbox on` or `/sandbox off` to change it for this run. |
 | `/exit` | Finish the run and return to the shell. |
+
+### While Tack works
+
+The activity line distinguishes thinking, writing a reply and running a tool. Consecutive successful reads and searches fold together after four calls. **Ctrl+O** expands them, full tool output and larger edit previews. A shell command shows a short live tail of captured output. Approval prompts take priority over the activity line.
+
+- **Enter** queues a follow-up for after the current answer. `/steer <message>` sends guidance at the next model request, without interrupting the current batch of tools. Pending messages are journaled; they are never run as slash commands.
+- **Esc** requests a stop, kills tracked shell process groups and skips remaining calls. An in-flight provider request or file operation may still finish. Check partial effects before continuing. Pending messages stay queued until you continue the conversation. **Ctrl+C** clears a draft or quits with an empty input.
+- When ready, type `@` and part of a workspace path, then **Tab** to insert a name, not file contents. Suggestions skip hidden directories, common build directories and symlinks. **Ctrl+R** searches prompts in this chat. **Ctrl+L** clears the display without clearing model context.
+
+| Command | What it does |
+| --- | --- |
+| `/plan` | Show the checklist from a response, or set one locally with `/plan Inspect \| Implement \| Test`. Use `/plan done` or `/plan clear`. |
+| `/diff [path]` | Review tracked text edits in the current chat, not shell effects or Git working-tree changes. |
+| `/undo [path]`, `/redo [path]` | Preview one edit. Follow the displayed `--yes` command to apply it. Tack checks that the file still matches the checkpoint. |
+| `/context`, `/cost` | Inspect last-request context and cumulative usage. Estimates are not billing statements. |
+| `/resume`, `/resume ?words` | List recent runs or filter them. `/resume <ID>` continues a verified run with the selected provider on your next message. `/rename <title>` sets a local label. |
+| `/theme`, `/notify` | Choose `default`, `amber`, `violet` or `plain`, and turn the terminal completion bell `on` or `off`. Preferences are per workspace. |
+| `/copy` | Request clipboard copy of the last response using OSC 52, if supported by your terminal. |
+
+Undo history is bounded and in memory only. It does not survive a new chat, exit, resume or recovery. Large edits, protected paths, symlinks, multiply linked files and edits that cannot be verified may be excluded. Use version control for durable checkpoints.
 
 ## Models and reasoning
 

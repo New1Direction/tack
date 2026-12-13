@@ -143,6 +143,10 @@ export async function recoverCli(values: Values, ref: string | undefined, versio
   const chat = await openChatView(String(r.meta.workspace), String(r.meta.model), v.effort as string | undefined);
   try {
     chat.activity(`Recovered run ${runId} from turn ${r.turn}.${dropped.includes("sandbox-off-in-chat") ? " The sandbox is on again; type /sandbox off to turn it off." : ""}`);
+    const reused = Array.isArray(r.report.reused) ? r.report.reused.length : 0;
+    chat.activity("Task: " + String(r.meta.task).slice(0,180) + "\n" +
+      (r.waiting ? "Waiting for your next message" : "Continuing from checkpoint") + " · " + reused + " saved tool results · " +
+      r.restore.unaccountedCalls + " calls with uncertain usage. Edit undo starts fresh.");
     return await run(v, String(r.meta.task), chat, undefined, undefined, r);
   } finally {
     chat.close();

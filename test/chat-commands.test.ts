@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CLEAR, modelChoices, readChatMessage, type ChatCommand } from "../src/chat-commands.ts";
 import { ExecutionLog } from "../src/log.ts";
@@ -20,7 +20,8 @@ test("slash syntax is local, including typos, invalid arguments and extensions",
     extensions: [{ name: "echo", description: "Repeat words", extension: "example" }],
     extension: async text => text === "/echo test" ? "Echoed locally" : null,
   });
-  expect(menu.map(c => c.name)).toEqual(["model", "provider", "login", "effort", "help", "clear", "compact", "sandbox", "exit", "echo"]);
+  expect(menu.map(c => c.name)).toEqual(["model", "provider", "login", "cd", "effort", "help", "clear", "compact", "sandbox",
+    "plan", "diff", "undo", "redo", "context", "cost", "resume", "rename", "copy", "theme", "notify", "exit", "echo"]);
   expect(shown[0]).toContain("/echo  Repeat words (example)");
   expect(shown[0]).toContain("Shift+Enter");
   expect(shown[1]).toContain("Unknown command /modle");
@@ -43,8 +44,9 @@ test("direct model selection supports provider defaults and slash IDs, and cance
 });
 
 /** Run the real terminal and provider adapters with process-local, offline scripted responses. */
-function fixture() {
-  const ws = tmpWorkspace(), home = tmpWorkspace(), config = join(home, "config"), preload = join(home, "offline.mjs");
+function fixture(fromHome = false) {
+  const home = realpathSync(tmpWorkspace()), ws = fromHome ? home : tmpWorkspace();
+  const config = join(home, "config"), preload = join(home, "offline.mjs");
   const requests = join(home, "requests.jsonl");
   mkdirSync(config);
   writeFileSync(join(config, "chatgpt.json"), JSON.stringify({ access_token: "fixture", expires_at: Date.now() + 3_600_000 }));
@@ -65,6 +67,10 @@ function fixture() {
       appendFileSync(process.env.REQUESTS, JSON.stringify({model: body.model, effort: body.reasoning?.effort ?? body.output_config?.effort, content: body.messages ?? body.input}) + "\\n");
       if (!text) throw Error("unexpected request");
       const usage = {input_tokens: 1000};
+      if (text.read) {
+        const content = [{type: "tool_use", name: "read", id: "inspect", input: {path: text.read}}];
+        return Response.json({content, usage, stop_reason: "tool_use"});
+      }
       const content = [{type: "text", text}];
       if (body.messages) return Response.json({content, usage, stop_reason: "end_turn"});
       const output = [{type: "message", content: [{type: "output_text", text}]}];
@@ -72,7 +78,7 @@ function fixture() {
       return new Response("data: " + JSON.stringify(event) + "\\n\\n", {headers: {"content-type": "text/event-stream"}});
     };
   `);
-  async function terminal(steps: [string, string][], replies: string[], flags: string[] = [], crash = "", exit = 0) {
+  async function terminal(steps: [string, string][], replies: (string | { read: string })[], flags: string[] = [], crash = "", exit = 0) {
     const file = join(home, "steps.json");
     writeFileSync(file, JSON.stringify(steps));
     const recover = flags[0] === "recover";
@@ -91,13 +97,116 @@ function fixture() {
     if (crash ? screen.signal !== 9 : screen.exit !== exit) throw new Error(screen.output.slice(-1600));
     return screen.output as string;
   }
-  function log(index = 0) {
-    const path = join(ws, ".harness", "runs", runIds(ws)[index]!, "log", "execution.log.jsonl");
+  function log(index = 0, project = ws) {
+    const path = join(project, ".harness", "runs", runIds(project)[index]!, "log", "execution.log.jsonl");
     expect(ExecutionLog.verifyFile(path, { store: join(config, "receipts") }).ok).toBe(true);
     return readLog(path);
   }
   return { ws, config, terminal, log, requests: () => readFileSync(requests, "utf8").trim().split("\n").map(s => JSON.parse(s)) };
 }
+
+test("a turn limit keeps the final answer visible and only a new message continues the saved chat", async () => {
+  const f = fixture();
+  const flags = ["--provider", "chatgpt-sub", "--max-turns", "1"];
+  const screen = await f.terminal([
+    ["Enter send", "First task\r"], ["Turn limit reached", "Follow up\r"],
+    ["Second answer", "/exit\r"],
+  ], ["First answer", "Second answer"], flags);
+  expect(screen).toContain("First answer");
+  expect(screen).not.toContain("Request failed");
+  expect(f.requests()).toHaveLength(2);
+  expect(JSON.stringify(f.requests()[1].content)).toContain("First answer");
+  const ids = runIds(f.ws);
+  expect(ids).toHaveLength(2);
+  expect(f.log(1)[0]).toMatchObject({ parent: { run_id: ids[0] }, message: "Follow up" });
+  for (const i of [0, 1]) {
+    expect(f.log(i).at(-1)).toMatchObject({ reason: "max_turns", status: "budget_exhausted" });
+  }
+  const reopened = await f.terminal([["Second answer", "/exit\r"]], [], ["--resume", "last"]);
+  expect(reopened).toContain("Second answer");
+  expect(f.requests()).toHaveLength(2);
+  expect(runIds(f.ws)).toEqual(ids);
+}, 45_000);
+
+test("the last turn can finish a tool and wait for /clear without another model call", async () => {
+  const f = fixture();
+  writeFileSync(join(f.ws, "note"), "old workspace text");
+  const screen = await f.terminal([
+    ["Enter send", "Read note\r"], ["Turn limit reached", "/clear\r"],
+    ["New chat", "Fresh start\r"], ["New answer", "/exit\r"],
+  ], [{ read: "note" }, "New answer"], ["--provider", "claude-api", "--max-turns", "1"]);
+  expect(screen).toContain("Stopped before a final reply");
+  expect(f.log().filter(e => e.event === "tool_exec")).toHaveLength(1);
+  expect(f.log().at(-1)?.reason).toBe("max_turns");
+  expect(f.log(1)[0]?.parent).toBeUndefined();
+  expect(f.requests()).toHaveLength(2);
+  expect(JSON.stringify(f.requests()[1])).not.toContain("old workspace text");
+}, 45_000);
+
+test("home chat uses scratch, resumes there and changes projects without carrying context", async () => {
+  const f = fixture(true), scratch = join(f.ws, ".tack", "scratch"), project = join(f.ws, "My Project");
+  const shared = join(f.ws, "shared");
+  mkdirSync(shared);
+  mkdirSync(project);
+  writeFileSync(join(f.ws, "AGENTS.md"), "private home instructions");
+  const screen = await f.terminal([
+    ["Choose a provider", "chatgpt\r"], ["Enter send", "Scratch question\r"],
+    ["Scratch answer", "/cd missing\r"], ["Folder not found", "/cd ~/My Project\r"],
+    ["New chat in ~/My Project", "Project question\r"], ["Project answer", "/cd ~\r"],
+    ["New chat in ~/.tack/scratch.", "/exit\r"],
+  ], ["Scratch answer", "Project answer"], ["--allow-read", shared]);
+  expect(screen).toContain("~/.tack/scratch");
+  expect(existsSync(join(f.ws, ".harness"))).toBe(false);
+  expect(f.log(0, scratch)[0]).toMatchObject({ workspace: scratch, task: "Scratch question",
+    project_instructions: [], sandbox: { allowed_read: [shared] } });
+  expect(f.log(0, scratch).at(-1)).toMatchObject({ cleared: true });
+  expect(f.log(0, project)[0]).toMatchObject({ workspace: project, task: "Project question",
+    project_instructions: [], sandbox: { allowed_read: [] } });
+  expect(f.requests()).toHaveLength(2);
+  expect(JSON.stringify(f.requests()[1])).not.toMatch(/Scratch question|Scratch answer|\/cd/);
+  await f.terminal([["Enter send", "Continue\r"], ["Resumed", "/exit\r"]], ["Resumed"], ["--resume", "last"]);
+  expect(JSON.stringify(f.requests()[2])).toContain("Scratch answer");
+  expect(f.requests()[2].model).toBe("gpt-6.2-sol");
+  expect(JSON.stringify(f.requests()[2])).not.toContain("Project answer");
+  expect(runIds(scratch)).toHaveLength(2);
+}, 90_000);
+
+test("home chat can select a project before the first turn without creating scratch", async () => {
+  const f = fixture(true), project = join(f.ws, "project");
+  mkdirSync(project);
+  const setup = await f.terminal([
+    ["Choose a provider", "\x1b"], ["Use /provider", "/cd project\r"],
+    ["New chat in ~/project", "/exit\r"],
+  ], []);
+  expect(setup.split("New chat in ~/project")[1]).not.toContain("Choose a provider · type to filter");
+  const screen = await f.terminal([
+    ["Enter send", "/cd ~/.ssh\r"], ["protected configuration", "/cd project\r"],
+    ["New chat in ~/project", "Work here\r"], ["In project", "/exit\r"],
+  ], ["In project"], ["--provider", "claude-api"]);
+  expect(screen).toContain("/cd <project>");
+  expect(existsSync(join(f.ws, ".tack"))).toBe(false);
+  expect(f.log(0, project)[0]).toMatchObject({ workspace: project, task: "Work here" });
+}, 90_000);
+
+test("only implicit home chats redirect, and symlinks cannot silently choose a workspace", () => {
+  const home = realpathSync(tmpWorkspace()), other = tmpWorkspace();
+  const run = (...args: string[]) => Bun.spawnSync([process.execPath, CLI, ...args], {
+    cwd: home, env: { HOME: home, PATH: process.env.PATH, TACK_CONFIG_DIR: join(home, "config") },
+    stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  expect(run("task").stderr.toString()).toContain("Choose a project directory");
+  expect(run("-w", home, "task").stderr.toString()).toContain("Choose a project directory");
+  expect(run("runs", "--plain").exitCode).toBe(0);
+  expect(run("recover").exitCode).toBe(0);
+  expect(existsSync(join(home, ".tack"))).toBe(false);
+  symlinkSync(other, join(home, ".tack"));
+  expect(run("runs").stderr.toString()).toContain("without symlinks");
+  unlinkSync(join(home, ".tack"));
+  mkdirSync(join(home, ".tack"));
+  symlinkSync(other, join(home, ".tack", "scratch"));
+  expect(run("recover").stderr.toString()).toContain("without symlinks");
+  expect(existsSync(join(other, ".harness"))).toBe(false);
+});
 
 test("first launch picks a plan, remembers the model and reopens setup after sign-out", async () => {
   const f = fixture();

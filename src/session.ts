@@ -23,6 +23,10 @@ export interface ParentRun {
   runDir: string;
   logPath: string;
   transcriptPath: string;
+  provider?: string;
+  model?: string;
+  /** A terminal reply that older versions could hide by immediately closing the chat. */
+  limitReply?: string;
   /** The parent's pinned task, which the new run keeps. */
   task: string;
   /** Hash of the parent log's last entry. */
@@ -88,7 +92,15 @@ export function loadParent(runDir: string, store?: string): ParentRun {
   const entries = readEntries(logPath);
   const start = entries[0];
   if (start?.event !== "run_start" || typeof start.task !== "string") throw new Error(`Run ${basename(runDir)} has no run_start entry`);
-  return { runId: basename(runDir), runDir, logPath, transcriptPath, task: start.task, logHash: String(entries.at(-1)!.hash) };
+  const last = entries.findLast(e => e.event === "model_change") ?? start;
+  const end = entries.at(-1), reply = entries.at(-2);
+  const limitReply = end?.event === "run_end" && end.reason === "max_turns" &&
+    reply?.event === "model_turn" && Array.isArray(reply.tool_calls) && !reply.tool_calls.length &&
+    typeof reply.text === "string" ? reply.text.trim() : undefined;
+  return { runId: basename(runDir), runDir, logPath, transcriptPath, task: start.task, logHash: String(entries.at(-1)!.hash),
+    limitReply,
+    provider: typeof last.provider === "string" ? last.provider : undefined,
+    model: typeof last.model === "string" ? last.model : undefined };
 }
 
 /** The transcript after the pinned task. */

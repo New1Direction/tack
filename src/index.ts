@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+import { Changes, diff, type Change } from "./changes.ts";
+import { ChatQueue } from "./chat-queue.ts";
 import { randomBytes } from "node:crypto";
 import { acceptance, checkFeedback, runCheck, SELF_REVIEW, statusFor, type Acceptance, type CheckResult } from "./check.ts";
 import { instructionsSection, loadProjectInstructions } from "./project-instructions.ts";
@@ -11,11 +13,12 @@ import { estimateTurnsLeft, pastRunTurns } from "./turns-left.ts";
 import { applyCuts, cutCommand, cutQueuePath, largestBlocks, queuedCuts, setQueue } from "./cut.ts";
 import { cutNudge, NUDGE_BLOCKS, shouldNudge } from "./nudge.ts";
 import { BYTES_PER_TOKEN, compactTranscript, keepRecentTokens, SUMMARY_PROMPT } from "./compact.ts";
-import { ContextLimit, contextBudget, estimateRequest, fitRequest, isOverflow, requiredReplay } from "./context-window.ts";
+import { ContextLimit, contextBudget, estimateRequest, messageTokens, fitRequest, isOverflow, requiredReplay } from "./context-window.ts";
 import { CommandProgress } from "./anim/command.ts";
 import { type AnimEvent } from "./anim/state.ts";
 import { demo } from "./anim/demo.ts";
 import { CLEAR, readChatMessage, type ModelChoice } from "./chat-commands.ts";
+import { chatDirectory, defaultChatWorkspace, prepareChatWorkspace, workspaceLabel } from "./chat-workspace.ts";
 import { providerChoices, savedChatModel, type SetupOptions } from "./chat-providers.ts";
 import { openChatView, type ChatView } from "./chat-view.ts";
 import { parseArgs } from "node:util";
@@ -61,13 +64,14 @@ ${!cutEnabled ? '' : shell
     : 'For room or focus, use the cut tool: {"list": true} shows blocks (chars, estimated suffix tokens), {"blocks": ["r8", "c12"]} cuts them. Batch recent large results. Deep cuts rebuild any cached suffix. For cN@RUN or rN@RUN use the earlier run’s log. Read full log entries with offset=seq and limit=1. Pass next_column as column for later pages.'}
 Treat the meter as a usage report.
 ${interactive
-    ? "You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
+    ? "For complex multi-step tasks, show your plan as Markdown checkboxes and repeat the list with completed items checked when progress changes. You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
     : "A reply without a tool call ends this run. Finish when the objective is verified or progress is blocked. Briefly report the result, location, evidence and limitations."}`;
 }
 
 const USAGE = `Tack
 
   tack [options]                 Open a terminal chat
+                                 From home, chat in ~/.tack/scratch or use /cd <project>
                                  Choose a provider on first launch. /provider switches, /login signs in
                                  Type / for commands or /model to switch models
   tack --version                 Print the version
@@ -280,6 +284,13 @@ async function main(): Promise<number> {
     err(logoutChatGPT() ? "Signed out." : "Was not signed in.");
     return 0;
   }
+  // Only implicit chat workspaces and their session commands use the home fallback.
+  // Never redirect an explicit -w or a standalone task into a different folder.
+  const chatRequested = () => !positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY;
+  const explicitWorkspace = values.workspace !== undefined;
+  const sessionCommand = (cmd === "runs" && positionals.length === 1) || (cmd === "recover" && positionals.length <= 2)
+    || values.resume !== undefined || values.branch !== undefined;
+  if (!explicitWorkspace && (chatRequested() || sessionCommand)) values.workspace = defaultChatWorkspace();
   if (cmd === "runs" && positionals.length === 1) {
     const rows = listRuns(canonical(resolve((values.workspace as string | undefined) ?? ".")));
     if (values.plain || !process.stdin.isTTY || !process.stdout.isTTY || !rows.length) {
@@ -330,7 +341,11 @@ async function main(): Promise<number> {
     : openSession(canonical(resolve((values.workspace as string | undefined) ?? ".")), parentRef, values.at as string | undefined);
   if (session) err(`[tack] continuing run ${session.parent.runId}${session.at === null ? "" : ` up to the turn of r${session.at}`}`);
 
-  const interactive = !positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY;
+  const interactive = chatRequested();
+  if (interactive && session && !values.provider && !values.model && !values["base-url"]) {
+    values.provider = session.parent.provider;
+    values.model = session.parent.model;
+  }
   const useDefault = interactive && !session && values.provider === undefined && values.model === undefined && values["base-url"] === undefined;
   const saved = useDefault ? savedChatModel() : undefined;
   if (saved) Object.assign(values, saved);
@@ -350,7 +365,12 @@ async function main(): Promise<number> {
     if (values.check !== undefined || values["check-file"]) throw new Error("--check needs an unattended task");
     const name = (values.provider ?? "claude-api") as ProviderName;
     if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
-    const chat = await openChatView(resolve(values.workspace ?? "."), values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
+    const workspace = canonical(values.workspace ?? ".");
+    if (values.sandbox !== "none") assertWorkspace(workspace);
+    if (explicitWorkspace && !statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`workspace is not a directory: ${workspace}`);
+    }
+    const chat = await openChatView(workspace, values.model ?? defaultModel(name) ?? "(set --model)", values.effort);
     try {
       return await run(values, undefined, chat, undefined, session, undefined, useDefault);
     } finally {
@@ -423,21 +443,54 @@ function selectModel(values: Values, next: ModelChoice, activate?: (config: Retu
 }
 
 type Prepare = (transcript: Transcript, runtime: ToolRuntime, log: ExecutionLog) => Promise<void>;
+type TurnLimit = { workspace: string; runId: string; maxTurns: number };
+interface ChatControls {
+  account?: AccountModels;
+  setup: SetupOptions;
+  resume: (id: string) => string | typeof CLEAR;
+  cd: (path: string) => string | typeof CLEAR;
+}
 
-/** /clear seals the run and releases its resources before the next task starts. */
+/** /clear and /cd seal the run and release its resources before the next task starts. */
 export async function run(options: Values, task: string | undefined, chat?: Chat, prepare?: Prepare, session?: Session,
   recovered?: Recovered, useDefault = false): Promise<number> {
   const values = { ...options };
   const account = chat ? new AccountModels(!!values["base-url"]) : undefined;
   const setup: SetupOptions = { customEndpoint: !!values["base-url"], noBrowser: !!values["no-browser"],
     port: values.port ? Number(values.port) : undefined, remember: useDefault };
+  let nextWorkspace: string | undefined;
+  let nextSession: Session | undefined;
+  let opening = true;
+  const controls: ChatControls = {
+    account, setup,
+    resume(id) {
+      nextSession = openSession(canonical(String(values.workspace ?? ".")), id);
+      return CLEAR;
+    },
+    cd(path) {
+      const current = canonical((values.workspace as string | undefined) ?? ".");
+      if (!path) return `Working in ${workspaceLabel(current)}. Use /cd <project folder> to start a fresh chat.`;
+      const target = chatDirectory(current, path);
+      if (target === current) return `Already working in ${workspaceLabel(current)}.`;
+      nextWorkspace = target;
+      return CLEAR;
+    },
+  };
+  const showPreviousReply = () => {
+    if (chat && session?.at === null && session.parent.limitReply) {
+      chat.activity("Last reply from the saved run");
+      chat.reply(session.parent.limitReply);
+    }
+  };
+  showPreviousReply();
   for (;;) {
     if (task === undefined) {
       if (!chat) throw new Error("Missing task");
       const provider = String(values.provider ?? (useDefault ? "" : "claude-api"));
       const first = await readChatMessage(chat, {
         current: { provider, model: String(values.model ?? defaultModel(provider) ?? "") },
-        account, setup, effort: values.effort as string | undefined,
+        showProviderPicker: opening,
+        ...controls, effort: values.effort as string | undefined,
         setEffort: value => { values.effort = value; },
         select: (next, effort) => {
           const notice = selectModel(values, next);
@@ -449,21 +502,51 @@ export async function run(options: Values, task: string | undefined, chat?: Chat
       if (first === null) return 0;
       if (first !== CLEAR) task = first;
     }
+    let limit: TurnLimit | undefined;
     if (task !== undefined) {
-      const result = await runOnce(values, task, chat, prepare, session, recovered, account, setup);
-      if (result !== CLEAR) return result;
+      if (chat && typeof values.workspace === "string") prepareChatWorkspace(values.workspace);
+      const result = await runOnce(values, task, chat, prepare, session, recovered, controls);
+      if (typeof result === "number") return result;
+      if (result !== CLEAR) limit = result;
     }
+    // Keep setup dismissed across /clear and /cd. A message still prompts for a provider.
+    opening = false;
     task = undefined;
-    session = undefined;
+    session = nextSession;
+    nextSession = undefined;
     recovered = undefined;
     prepare = undefined;
+    if (limit && chat) {
+      // Keep the screen, but no live handles to the sealed run or automatic queued requests.
+      chat.controls?.(undefined);
+      chat.activity(`Turn limit reached (${limit.maxTurns}/${limit.maxTurns}). Run saved · ${limit.runId.slice(-16)}`);
+      try {
+        session = openSession(limit.workspace, limit.runId);
+        chat.activity("Send a message to continue with fresh run limits, /clear to start over, or /exit.");
+      } catch (error) {
+        chat.activity(`Could not reopen the saved chat. ${(error as Error).message} Your next message starts a new chat.`);
+      }
+      continue;
+    }
     chat?.clear?.();
-    chat?.activity("New chat. Previous runs are saved.");
+    if (nextWorkspace) {
+      // The old run has sealed. Do not reinterpret relative read grants in another project.
+      values.workspace = nextWorkspace;
+      const granted = values["allow-read"];
+      delete values["allow-read"];
+      chat?.setWorkspace?.(nextWorkspace);
+      chat?.activity(`New chat in ${workspaceLabel(nextWorkspace)}.${granted ? " Previous read grants cleared." : ""}`);
+      nextWorkspace = undefined;
+    } else if (session) {
+      chat?.activity("Continuing " + session.parent.runId + " · " + session.parent.task.slice(0, 180) + " · next message shares this history with the selected provider.");
+      showPreviousReply();
+    } else chat?.activity("New chat. Previous runs are saved.");
   }
 }
 
 async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prepare, session?: Session,
-  recovered?: Recovered, account?: AccountModels, setup?: SetupOptions): Promise<number | typeof CLEAR> {
+  recovered?: Recovered, controls?: ChatControls): Promise<number | typeof CLEAR | TurnLimit> {
+  const account = controls?.account;
   let { providerName, model, priceOverride, isSub, cacheTtl, knownPrice } = modelConfig(values);
   let effort = values.effort as string | undefined;
   const workspace = canonical((values.workspace as string | undefined) ?? ".");
@@ -575,7 +658,9 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const problem = probeSandbox(isolatedSpec(spec, false));
     if (problem) throw new Error(`Extension/MCP sandbox unavailable: ${problem}`);
   }
+  const changes = new Changes(workspace, spec);
   const runtime = new ToolRuntime({
+    onOutput: chat?.preview ? chunk => chat.preview?.(chunk) : undefined,
     extensions,
     hiddenEnv: [...installed.extensions.flatMap((e) => e.secrets), ...Object.values(mcpServers).flatMap((s) => s.secrets)],
     keepEnv: (values["keep-env"] as string[] | undefined) ?? [],
@@ -600,7 +685,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     runId,
     onRetry: (info) => {
       log.append({ event: "api_retry", ...info });
-      if (chat) chat.activity(`Retrying in ${fmtDur(info.waitMs)} · ${info.reason}`);
+      if (chat) chat.activity(`Retry ${info.attempt} in ${Math.ceil(info.waitMs / 1000)}s · ${info.reason}`);
       else {
         const message = `[harness] API retry ${info.attempt} in ${info.waitMs}ms: ${info.reason}`;
         if (progress) progress.message(message); else err(message);
@@ -690,6 +775,35 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     else err(`[harness] warning: ${w}`);
   }
 
+  const chatQueue = chat ? new ChatQueue(rj, chat) : undefined;
+  let interrupted = !!recovered && rj.records.some(r => r.state === "interrupted" && r.turn === recovered.turn && !recovered.waiting);
+  chat?.controls?.({
+    runId,
+    enqueue: input => chatQueue!.add(input),
+    interrupt: () => {
+      interrupted = true;
+      runtime.cleanup();
+      rj.record("chat.input", "interrupted", { turn: lastTurn });
+    },
+    changes(command, args) {
+      if (command === "diff") {
+        const edits = changes.list().filter(c => !args || c.path === args);
+        return edits.map(c => {
+          const patch = diff(c);
+          return (c.before === null ? "A " : "M ") + c.path + "  +" + patch.added + " −" + patch.removed + "\n" + patch.rows.join("\n");
+        }).join("\n") || "No matching tracked text edits in this session. Shell changes are not tracked.";
+      }
+      const confirm = args.startsWith("--yes ");
+      const result = changes.restore(command === "redo", confirm ? args.slice(6).trim() : args, confirm);
+      if (confirm) {
+        log.append({event: "user_restore", command, result});
+        transcript.appendNotes(["User action: " + result + " Re-read before editing."]);
+        check = undefined;
+        rj.waiting(lastTurn, transcript.path, log, {provider:providerName, model, price: values.price as string | undefined, cacheTtl, effort, contextWindow:budget.window});
+      }
+      return result;
+    },
+  });
   const started = performance.now() - (recovered?.restore.activeMs ?? 0);
   progress = chat ? undefined : new CommandProgress(task, started);
   const emit = (event: AnimEvent) => chat ? chat.event(event) : progress?.event(event);
@@ -698,8 +812,15 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   let apiCost = recovered?.restore.apiCost ?? 0;
   let unknownPrice = recovered?.restore.unknownPrice ?? false;
   const atCostLimit = () => !isSub && knownPrice && apiCost >= maxCost;
+  let lastUsage = emptyUsage();
+  let breakdown = "";
   const updateMeter = () => chat?.meter(fmtTok(contextTokens(total) + total.outputTokens),
-    apiCost || (knownPrice && !isSub) ? `$${apiCost.toFixed(4)}` : "");
+    apiCost || (knownPrice && !isSub) ? "$" + apiCost.toFixed(4) : "", {
+      input: contextTokens(lastUsage), window: budget.window, cached: lastUsage.cacheReadTokens,
+      breakdown,
+      totals: total.inputTokens + " uncached input · " + total.cacheReadTokens + " cache read · " + total.cacheWriteTokens + " cache write" + (missingCacheReads ? " (partial cache reporting)" : ""),
+      output: total.outputTokens, cost: unknownPrice || !knownPrice ? "Pricing unavailable or incomplete" : costLabel(),
+    });
   let missingCacheReads = recovered?.restore.missingCacheReads ?? 0;
   const unaccountedCalls = recovered?.restore.unaccountedCalls ?? 0;
   for (const [key, output] of recovered?.restore.outputs ?? []) transcript.restoreOutput(key, output);
@@ -791,6 +912,16 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     err(`[harness] stopped: ${message}`);
     out(`Run stopped by the runtime: ${message}\nTranscript: ${transcript.path}\nLog: ${log.path}\n`);
     return 2;
+  };
+
+  const turnLimit = (answered: boolean): number | TurnLimit => {
+    if (!chat || values.json) return stop("max_turns", `turn limit of ${maxTurns} reached`);
+    if (!answered) {
+      emit({ type: "Done" });
+      chat.activity("Stopped before a final reply. Check the last tool results before continuing.");
+    }
+    finish("max_turns");
+    return { workspace, runId, maxTurns };
   };
 
   /** Context size at each nudge so far. */
@@ -911,7 +1042,8 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       return runtime.record(call, raw, op, decision.kind);
     }
     const cls = toolClass(call.name);
-    const edit = cls === "edit" ? runtime.editPlan(call) : null;
+    let snapshot: Change | undefined;
+    const edit = cls === "edit" ? runtime.editPlan(call, chat ? c => { snapshot = c; } : undefined) : null;
     rj.record(op, "intended", { turn, index, call, class: cls, ...(edit ? { edit } : {}), ...(decision ? { rerun: decision.why } : {}) });
     crashPoint(`tool.after-intent`);
     const gated = cls === "effect" || cls === "escape";
@@ -920,7 +1052,12 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     } : undefined);
     crashPoint(`tool.before-done`);
     rj.record(op, "done", { raw });
-    crashPoint(`tool.after-done`);
+    crashPoint("tool.after-done");
+    if (!raw.isError && snapshot) {
+      const tracked = changes.record(snapshot);
+      if (tracked) chat?.change?.(tracked);
+      else if (snapshot.before !== snapshot.after) chat?.activity("Edit not checkpointed (size, path or content changed).");
+    }
     return runtime.record(call, raw, op, decision ? "rerun" : undefined);
   };
 
@@ -964,6 +1101,12 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
           estimated_after: view.after, omitted_rounds: view.omitted, shortened_results: view.shortened };
         logOnce(smaller ? op + ".retry" : op, { event: "context_window", ...detail });
         chat?.activity(`Fitted context to ~${view.after} tokens. Full transcript retained.`);
+      }
+      if (chat) {
+        const assistant = view.messages.reduce((sum,m) => sum + (m.role === "assistant" ? messageTokens(m) : 0),0);
+        const user = view.messages.reduce((sum,m) => sum + (m.role === "user" ? messageTokens(m) : 0),0);
+        breakdown = "Estimated request: " + (view.after - assistant - user) + " instructions & tools · " + assistant + " assistant · " + user + " user & tool results.\n" +
+          view.omitted + " rounds omitted · " + view.shortened + " results shortened · /compact summarize · /clear start fresh";
       }
       return view;
     };
@@ -1021,6 +1164,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
    * Returns the calls to run; a call cut off by the output limit is dropped with a note for the model.
    */
   const recordAnswer = (turn: number, op: string, resp: ModelResponse): { calls: ToolCall[]; notes: string[] } => {
+    lastUsage = resp.usage;
     if (resp.reportedCache?.cached_tokens === null) missingCacheReads++;
     const billing = addUsage(resp.usage);
     logOnce(op, {
@@ -1052,7 +1196,11 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
    * The model answered without tool calls. Unattended: print the answer and finish. In a chat: show it and wait
    * for the next message. Returns an exit code, or null when the chat continues with a new message.
    */
-  const endOfAnswer = async (turn: number, resp: ModelResponse): Promise<number | null | typeof CLEAR> => {
+  const endOfAnswer = async (turn: number, resp: ModelResponse): Promise<number | null | typeof CLEAR | TurnLimit> => {
+    if (interrupted && chat) {
+      transcript.appendNotes(["The user interrupted this task. Verify incomplete operations before resuming."]);
+      rj.waiting(turn, transcript.path, log, {provider:providerName, model, price: values.price as string | undefined, cacheTtl, effort, contextWindow:budget.window});
+    }
     const refused = resp.stopReason === "refusal";
     emit(refused ? {type:"Failed", msg:"Provider refused the request"} : {type:"Done"});
     const reply = resp.text.trim() || (refused ? "Provider refused the request." : "");
@@ -1066,7 +1214,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       out(`${finalText}\n`);
     }
     if (chat) {
-      if (turn >= maxTurns) return stop("max_turns", `turn limit of ${maxTurns} reached`);
+      if (turn >= maxTurns) return turnLimit(true);
       if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached`);
       const summarize = async () => {
         const size = Math.ceil(transcript.bytes() / BYTES_PER_TOKEN);
@@ -1079,9 +1227,12 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       };
       // A crash may have saved a summary just before replacing the transcript or checkpoint.
       if (recovered?.turn === turn && recovered.replaySummary) chat.activity(await summarize());
-      const next = await readChatMessage(chat, {
+      const queued = !interrupted && !refused ? chatQueue?.take(false) : undefined;
+      if (queued) chat.activity("Queued follow-up: " + queued);
+      interrupted = false;
+      const next = queued ?? await readChatMessage(chat, {
         current: { provider: providerName, model },
-        account, setup, effort,
+        ...controls, effort,
         setEffort: value => {
           if (value === effort) return;
           log.append({ event: "effort_change", turn, provider: providerName, model, effort: value ?? "default", by: "user" });
@@ -1203,15 +1354,20 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const results: ToolResult[] = [];
     if (chat && calls.length && resp.text.trim()) chat.reply(resp.text.trim());
     for (const [index, c] of calls.entries()) {
+      if (interrupted && !rj.journal.find(`t${turn}.c${index}`, "done")) {
+        results.push({name:c.name, tool_call_id:c.id, is_error:true, content:"Not run: user interrupted."});
+        continue;
+      }
       const target = c.arguments.command ?? c.arguments.pattern ?? c.arguments.path ?? "";
       emit({type:"ToolStart",name:c.name,args_short:String(target).slice(0,140)});
       if (chat) chat.toolCall(c);
       else progress!.message(`[turn ${turn}] ${c.name} ${JSON.stringify(c.arguments).slice(0, 160)}`);
       const result = await durableTool(`t${turn}.c${index}`, turn, index, c);
-      const ok = !result.is_error && (result.name !== "bash" || result.content.startsWith("exit_code: 0\n") || result.content === "exit_code: 0");
+      const shell = result.name === "bash" || result.name === "bash_outside_sandbox";
+      const ok = !result.is_error && (!shell || /^exit_code: 0(?:\n|$)/.test(result.content));
       emit({type:"ToolEnd",ok});
       results.push(result);
-      chat?.toolResult(result);
+      chat?.toolResult(result, ok);
     }
     return results;
   };
@@ -1258,8 +1414,9 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     for (const r of results) if (r.log_seq !== undefined) blockTurn.set(r.log_seq, turn);
     const contextNow = contextTokens(resp.usage);
     maybeNudge(turn, contextNow);
-    if (compactAt !== undefined && contextNow >= compactAt && turn < maxTurns && !atCostLimit()) {
-      await compact(turn, contextNow, compactAt);
+    if (!interrupted && compactAt !== undefined && contextNow >= compactAt && turn < maxTurns && !atCostLimit()) {
+      const result = await compact(turn, contextNow, compactAt);
+      chat?.activity(result);
     }
     if (chat) updateMeter();
     else progress!.message(`[meter] ${meter}`);
@@ -1269,7 +1426,10 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   if (recovered?.waiting) {
     const saved = rj.journal.find(`t${firstTurn}.m`, "answered");
     if (!chat || !saved) throw new Error("Missing chat answer for recovery");
-    const code = await endOfAnswer(firstTurn, saved.response as ModelResponse);
+    lastUsage = (saved.response as ModelResponse).usage;
+    interrupted = rj.records.some(r => r.state === "interrupted" && r.turn === firstTurn);
+    const response = saved.response as ModelResponse;
+    const code = await endOfAnswer(firstTurn, interrupted ? {...response,text:"Recovered after interruption. Review unfinished operations before continuing."} : response);
     if (code !== null) return code;
     firstTurn++;
   }
@@ -1281,6 +1441,14 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     if (atCostLimit() && !(replaying && rj.journal.find(op, "answered"))) {
       return stop("max_cost", `cost limit of $${maxCost} reached ($${apiCost.toFixed(4)})`);
     }
+    if (chat && !replaying && turn > 1 && !interrupted) {
+      const steer = chatQueue?.take(true);
+      if (steer) {
+        transcript.appendUser(steer);
+        log.append({event: "user_message", text: steer, steer: true});
+        chat.activity("Steering: " + steer);
+      }
+    }
     const messages = loadContext(turn, replaying);
     let resp: ModelResponse;
     try { resp = await askModel(turn, op, replaying, messages); }
@@ -1290,6 +1458,12 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       return providerFailed(turn, e);
     }
     const { calls, notes } = recordAnswer(turn, op, resp);
+    if (chat && interrupted && !calls.length) {
+      chat.replyReset?.();
+      const code = await endOfAnswer(turn, {...resp, text: "Interrupted by you. Completed edits are retained. Verification incomplete."});
+      if (code === null) continue;
+      return code;
+    }
     if (resp.stopReason === "refusal" || (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0)) {
       if (plan && resp.stopReason !== "refusal") {
         const verdict = await verify(turn, selfReview && reviewTurn === undefined ? "review" : "final");
@@ -1305,6 +1479,11 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     }
     const results = await runTools(turn, calls, resp);
     await afterTools(turn, resp, results, notes);
+    if (chat && interrupted) {
+      const code = await endOfAnswer(turn, {...resp, text:"Interrupted by you. Check unfinished command effects before continuing. Completed edits are retained."});
+      if (code === null) continue;
+      return code;
+    }
     if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached ($${apiCost.toFixed(4)})`);
     if (plan && values["check-after-edit"] && turn < maxTurns && results.some((r, index) => {
       if (r.name !== "edit" || r.is_error) return false;
@@ -1316,7 +1495,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       if (typeof verdict === "number") return verdict;
     }
   }
-  return stop("max_turns", `turn limit of ${maxTurns} reached`);
+  return turnLimit(false);
 }
 
 /** `tack providers`: every provider with its key variable, or one catalog provider's models and prices. */

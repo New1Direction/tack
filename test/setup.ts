@@ -36,7 +36,7 @@ export function fingerprint(dir: string): string[] {
 const before = new Map(REAL_CONFIG_DIRS.map((d) => [d, fingerprint(d)]));
 
 const fakeHome = realpathSync(mkdtempSync(join(tmpdir(), "tack-test-home-")));
-for (const sub of [".config", ".cache", ".local/share", ".local/state"]) mkdirSync(join(fakeHome, sub), { recursive: true });
+for (const sub of [".config/tack", ".cache", ".local/share", ".local/state"]) mkdirSync(join(fakeHome, sub), { recursive: true });
 process.env.HOME = fakeHome;
 process.env.XDG_CONFIG_HOME = join(fakeHome, ".config");
 process.env.XDG_CACHE_HOME = join(fakeHome, ".cache");
