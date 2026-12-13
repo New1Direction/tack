@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TrialBridge } from "./bridge.ts";
+import { tackProgress } from "./progress.ts";
 import { InvalidCall } from "./tool-calls.ts";
 import { ROOT, snapshot } from "./fixtures.ts";
 import { grade, inventory, diff } from "./run.ts";
@@ -48,7 +49,7 @@ export function prompt(task: Bug, ws: string) {
 // The checkout, runner environment, git metadata, other trials, and grading scripts are absent.
 function box(client: Client, model: string, dir: string, issue: string) {
   const prefix = process.env.BENCH_CLIENTS;
-  if (!prefix || !existsSync(join(prefix,"node_modules/.bin",client === "tack" ? "pi" : client))) {
+  if (!prefix || !existsSync(client === "tack" ? prefix : join(prefix,"node_modules/.bin",client))) {
     throw Error("Missing benchmark client installation");
   }
   const bin = "/clients/node_modules/.bin:/tools:/usr/bin:/bin";
@@ -118,7 +119,8 @@ async function trial(task: Bug, client: Client, model: string, probe: boolean) {
     const row: Measurement = {client,task:task.id,completed:code===0,requests:adapter.attempts,corrections:adapter.corrected,
       invalid:adapter.invalid,changed:changes.changed.length>0,seconds:elapsed,timedOut:code===124,
       result:!ready ? "unavailable" : passed ? "pass" : "fail"};
-    console.log("CHECK "+JSON.stringify(row));
+    const progress = client === "tack" ? tackProgress(ws, start) : undefined;
+    console.log("CHECK "+JSON.stringify({ ...row, progress }));
     return ready;
   } finally {
     abort.abort();
@@ -137,10 +139,11 @@ async function main() {
   const check = await isolatedCommand(ROOT,[process.execPath,"--no-install","-e","console.log(1)"],10000);
   if (check.exitCode !== 0 || check.stdout.trim() !== "1") throw Error("Grader sandbox preflight failed");
   let complete = true;
+  const selected = process.env.BENCH_TACK_ONLY === "true" ? ["tack"] as const : clients;
   for (const [i,task] of TASKS.entries()) {
     if (mode !== "run" ? i !== 1 : i%size !== index) continue;
-    for (let j=0; j<clients.length; j++) {
-      const client = clients[(i+j)%clients.length]!;
+    for (let j=0; j<selected.length; j++) {
+      const client = selected[(i+j)%selected.length]!;
       if (!await trial(task,client,model,mode === "probe")) complete = false;
     }
   }

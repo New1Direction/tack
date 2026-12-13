@@ -50,17 +50,18 @@ import { type Recovered, sweepRecovery } from "./recover.ts";
  */
 export function buildSystemPrompt(tools: ToolDefinition[], interactive = false, cutEnabled = true, shell = true): string {
   const toolsList = tools.map((t) => t.name).join(", ");
-  return `You are a coding agent in a minimal runtime. A loop sends you this context, executes your tool calls, and appends their results. You choose the approach.
-Tools: ${toolsList}. Schemas describe their inputs and effects. The runtime enforces permissions and resource limits.
-The execution log is read-only and records every tool call and its full result; the latest run note in your context gives its path${shell ? ' (in commands, "$TACK_LOG")' : ""}. Establish external state through evidence. If an operation's outcome is unknown, reconcile it before retrying.
-Your context is kept in the transcript file that note names. It is read-only to you; Tack writes it. The task block at the top is pinned. The execution log remains independent of context changes. To view an image, write ${IMAGE_PART_SYNTAX} in your reply.
+  return `You are Tack, a coding agent. Tools: ${toolsList}.
+For a requested code change, use edit as soon as you have enough evidence. Use supplied source directly when it suffices. Otherwise read only the missing lines with offset and limit.
+Patch with a short unique old_text copied exactly, including whitespace but without the N| line labels. Put the replacement in new_text. Missing or empty old_text overwrites the entire file. Preserve unrelated code.
+${shell ? "Verify changes with focused checks." : "No shell is available. Check the change against the requested behavior. Report any tests you could not run."} If an operation's outcome is unknown, reconcile it before retrying.
+The task is pinned. The latest run note names the read-only transcript and independent log of calls and results${shell ? ' ("$TACK_LOG")' : ""}. To view an image, write ${IMAGE_PART_SYNTAX}.
 ${!cutEnabled ? '' : shell
     ? 'For room or focus, use "$TACK_BIN" cut --list (chars, estimated suffix tokens). Batch recent large results and edit args: "$TACK_BIN" cut r8 c12. Deep cuts rebuild any cached suffix. Use jq on "$TACK_LOG" for this run. For cN@RUN or rN@RUN use entry N in that earlier run’s log.'
     : 'For room or focus, use the cut tool: {"list": true} shows blocks (chars, estimated suffix tokens), {"blocks": ["r8", "c12"]} cuts them. Batch recent large results. Deep cuts rebuild any cached suffix. For cN@RUN or rN@RUN use the earlier run’s log. Read full log entries with offset=seq and limit=1. Pass next_column as column for later pages.'}
-After each turn, a meter reports turn, context size, tokens, cost and elapsed time.
+Treat the meter as a usage report.
 ${interactive
     ? "You are Tack in a live terminal conversation. Answer the user's latest message. A reply without a tool call returns control to the user, who can follow up."
-    : "This is an unattended run. Finish when the objective is verified, or when evidence shows further progress is blocked.\nA reply without a tool call ends the run. Report the result, its location, verification evidence and any unresolved limitations."}`;
+    : "A reply without a tool call ends this run. Finish when the objective is verified or progress is blocked. Briefly report the result, location, evidence and limitations."}`;
 }
 
 const USAGE = `Tack
@@ -1211,6 +1212,9 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   /** Appends the results, then the work that follows them: the nudge, compaction and the meter. */
   const afterTools = async (turn: number, resp: ModelResponse, results: ToolResult[], notes: string[]) => {
     const meter = meterLine(turn, resp, results);
+    if (!chat && turn === maxTurns - 1) {
+      notes.push("One model turn remains. Finish any requested changes now if you have enough evidence. No further tool results will reach you.");
+    }
     crashPoint("turn.before-results");
     transcript.appendResults(results, meter, notes);
     crashPoint("turn.after-results");

@@ -55,4 +55,8 @@ The separate `compare.ts` runner uses the same 20 starting revisions, visible ch
 - The score measures the submitted patch. An unchanged submission, altered reproducer or failing held-out check earns no pass. A final edit can pass even if the client later exhausts its response budget. Completion status, invalid calls and timeouts are recorded independently.
 - Job logs contain per-case counters and verdicts. Workspaces, transcripts, model output and submitted patches are discarded. Keep local results outside the checkout.
 
+Select `tack_only` to repeat all 20 tasks with Tack and Qwen3.5 9B alone. This keeps the prompts, caps and grader identical. On the benchmark branch, a commit subject beginning with `Run Tack benchmark` selects this run. Compare results against the same model and tasks, and report unavailable trials separately. The four-client summary requires a full run.
+
+Tack rows include read and edit counts, rejected edits, unchanged edits, and the time in milliseconds and model turn of the first edit that changed content. Timing starts at trial setup and ends when Tack records the edit. A later edit can undo it. Only the submitted files determine the score. A missing progress record means the diagnostic data was unavailable.
+
 To summarize a single model, concatenate its job logs with timestamps and log prefixes removed and pipe them to `bun eval/bugs/results.ts`. Only lines beginning with `CHECK ` are parsed. Duplicate observations are errors. A missing or unavailable observation excludes the entire task from every client’s denominator and makes the comparison inconclusive. Use one set of observations per revision and model.

@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { checkedReply, decode, InvalidCall } from "../eval/bugs/tool-calls.ts";
 import { TrialBridge, MAX_REQUESTS } from "../eval/bugs/bridge.ts";
+import { tackProgress } from "../eval/bugs/progress.ts";
 import { applyChunk, finishResponse } from "../src/providers/chat-completions.ts";
 import { parseResponse } from "../src/providers/responses.ts";
 import { serveMock } from "./mock-transport.ts";
 import { fixtureSandbox } from "./host.ts";
 import { outcomeOf, readLog, runCli, tmpWorkspace } from "./helpers.ts";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CLIENTS, summarizeMatched, type Measurement } from "../eval/bugs/results.ts";
 
@@ -158,6 +159,49 @@ test("a broken local-model edit is corrected before Tack executes it exactly onc
   } finally {server.stop();}
 },30000);
 
+
+test("the CLI can retry a rejected patch within budget and only reports numeric progress", async () => {
+  const ws = tmpWorkspace();
+  const path = "target.ts";
+  const file = join(ws, path);
+  const original = "  first\n  second\n";
+  writeFileSync(file, original);
+  const start = Date.now();
+  const seen: string[] = [];
+  const bridge = new TrialBridge("local", async body => {
+    seen.push(body.messages.slice(-2).map((m: any) => m.content).join("\n"));
+    const call = (name: string, args: object) => ({message: {tool_calls: [{function:{name, arguments:args}}]}});
+    switch (seen.length) {
+      case 1: return call("read", {path,offset:1,limit:2});
+      case 2: return call("edit", {path,old_text:"first\nsecond",new_text:"changed"});
+      case 3: return call("edit", {path,old_text:"  first",new_text:"  first"});
+      default: return call("edit", {path,old_text:original,new_text:"  changed\n"});
+    }
+  });
+  const server = serveMock({fetch:req => bridge.respond(req)});
+  try {
+    const o = outcomeOf(await runCli([...fixtureSandbox,"--no-shell","--no-cut","--json","--max-turns","4",
+      "--provider","openai-compatible","--model","local","--base-url",server.url+"/v1","-w",ws,"Patch target.ts"],{},ws));
+    expect(o.reason).toBe("max_turns");
+    expect(bridge.attempts).toBe(4);
+    expect(seen[2]).toContain('old_text="  first\\n  second"');
+    expect(seen[3]).toContain("Unchanged");
+    expect(seen[3]).toContain("One model turn remains");
+    expect(readFileSync(file,"utf8")).toBe("  changed\n");
+    expect(tackProgress(ws,start)).toEqual({reads:1, edits:3, rejected:1, unchanged:1,
+      firstChangeTurn:4, firstChangeMs:expect.any(Number)});
+  } finally { server.stop(); }
+}, 30000);
+
+test("progress reporting ignores a workspace link even when the target looks like a run", () => {
+  const ws = tmpWorkspace();
+  const outside = tmpWorkspace();
+  const log = join(outside, "runs", "other", "log");
+  mkdirSync(log,{recursive:true});
+  writeFileSync(join(log, "execution.log.jsonl"), "");
+  symlinkSync(outside, join(ws, ".harness"));
+  expect(tackProgress(ws, 0)).toBeNull();
+});
 
 test("comparison excludes all clients for an unavailable task and rejects duplicates", () => {
   const rows = CLIENTS.map((client): Measurement => ({

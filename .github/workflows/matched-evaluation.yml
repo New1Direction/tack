@@ -1,24 +1,33 @@
 name: Matched harness evaluation
 on:
   workflow_dispatch:
+    inputs:
+      tack_only:
+        description: Run only Tack on the 20 tasks with Qwen3.5 9B
+        type: boolean
+        default: false
   push:
     branches: [feat/paired-harness-benchmark]
 permissions:
   contents: read
 jobs:
   compare:
-    if: github.repository == 'New1Direction/tack' && (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Run paired model tests'))
+    if: >-
+      github.repository == 'New1Direction/tack' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'Run paired model tests')
+      || startsWith(github.event.head_commit.message, 'Run Tack benchmark'))
     strategy:
       fail-fast: false
       max-parallel: 10
       matrix:
-        model: ['qwen3.5:9b', 'qwen3:14b']
-        part: [0, 1, 2, 3, 4]
+        model: ${{ fromJSON((inputs.tack_only || startsWith(github.event.head_commit.message, 'Run Tack benchmark')) && '["qwen3.5:9b"]' || '["qwen3.5:9b","qwen3:14b"]') }}
+        part: ${{ fromJSON((inputs.tack_only || startsWith(github.event.head_commit.message, 'Run Tack benchmark')) && '[0,1,2,3,4,5,6,7,8,9]' || '[0,1,2,3,4]') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 183
     env:
       MODEL: ${{ matrix.model }}
       PART: ${{ matrix.part }}
+      BENCH_TACK_ONLY: ${{ inputs.tack_only || startsWith(github.event.head_commit.message, 'Run Tack benchmark') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +48,7 @@ jobs:
           sudo apt-get install -y bubblewrap socat
           bun install --frozen-lockfile
           mkdir -p "$BENCH_CLIENTS"
+          if [[ "$BENCH_TACK_ONLY" == true ]]; then exit 0; fi
           npm install --prefix "$BENCH_CLIENTS" --no-audit --no-fund --loglevel=error \
             @earendil-works/pi-coding-agent@1.2.0 @openai/codex@0.177.3 @anthropic-ai/claude-code@2.1.346
       - name: Check grading and agent isolation before inference
@@ -52,15 +62,18 @@ jobs:
           curl -fsSL --max-time 240 --retry 2 https://ollama.com/download/ollama-linux-amd64.tar.zst |
             tar --zstd -xf - -C "$RUNNER_TEMP/ollama" --exclude='*cuda*' --exclude='*rocm*' --exclude='*vulkan*'
           bash eval/bugs/with-model.sh download
-      - name: Evaluate task 1 of 4
+      - name: Evaluate first task
         if: always() && !cancelled() && steps.weights.outcome == 'success'
         run: bash eval/bugs/with-model.sh "$((PART + 0))"
-      - name: Evaluate task 2 of 4
+      - name: Evaluate second task
         if: always() && !cancelled() && steps.weights.outcome == 'success'
-        run: bash eval/bugs/with-model.sh "$((PART + 5))"
+        run: |
+          stride=5
+          if [[ "$BENCH_TACK_ONLY" == true ]]; then stride=10; fi
+          bash eval/bugs/with-model.sh "$((PART + stride))"
       - name: Evaluate task 3 of 4
-        if: always() && !cancelled() && steps.weights.outcome == 'success'
+        if: always() && !cancelled() && steps.weights.outcome == 'success' && env.BENCH_TACK_ONLY != 'true'
         run: bash eval/bugs/with-model.sh "$((PART + 10))"
       - name: Evaluate task 4 of 4
-        if: always() && !cancelled() && steps.weights.outcome == 'success'
+        if: always() && !cancelled() && steps.weights.outcome == 'success' && env.BENCH_TACK_ONLY != 'true'
         run: bash eval/bugs/with-model.sh "$((PART + 15))"
