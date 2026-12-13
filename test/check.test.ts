@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { acceptance, checkFeedback, runCheck, statusFor } from "../src/check.ts";
-import { CLI, ROOT, readLog, tmpWorkspace } from "./helpers.ts";
+import { CLI, ROOT, outcomeOf, readLog, runCli, tmpWorkspace } from "./helpers.ts";
+import { anthropicServer } from "./mock-apis.ts";
 import { hasSandbox } from "./host.ts";
 
 test("check criteria stay pinned across edits, deletions and links", async () => {
@@ -56,6 +57,8 @@ if (script.checks) {
   const realSandbox = { ...await import(sandbox) };
   const realCheck = { ...await import(check) };
   mock.module(sandbox, () => ({...realSandbox, probeSandbox: () => null }));
+  const { ToolRuntime } = await import(${JSON.stringify(join(ROOT, "src/tools.ts"))});
+  ToolRuntime.prototype.perform = async () => ({output:"ok",isError:false,extra:{},durationMs:0});
   mock.module(check, () => ({...realCheck, runCheck: async (_, plan) => {
     if (plan.command !== "pinned") throw Error("changed plan");
     const code = script.checks.shift();
@@ -65,6 +68,8 @@ if (script.checks) {
 }
 globalThis.fetch = async (_, init) => {
   const text = script.answers.shift();
+  if (text === "edit") return Response.json({content:[{type:"tool_use",id:"e",name:"edit",
+    input:{path:"item",new_text:"fixed"}}],stop_reason:"tool_use",usage:{input_tokens:1000}});
   if (!text || (text === "repaired" && !init.body.includes("missing parser case"))) throw Error("unexpected request");
   return Response.json({ content: [{type: "text", text}], stop_reason: "end_turn", usage: {input_tokens: 1000} });
 };
@@ -85,6 +90,57 @@ function cli(ws: string, args: string[], answers: string[], checks?: number[], c
 }
 
 const task = ["--check", "pinned", "fix"];
+const early = ["--check-after-edit", ...task];
+test("early checking is opt-in, requires a command, and never substitutes for final verification", () => {
+  expect(cli(tmpWorkspace(), ["--check-after-edit", "fix"], [])).toMatchObject({ exit_code: 1 });
+  const plain = cli(tmpWorkspace(), task, ["edit","done"], [0]);
+  expect(plain.reason).toBe("verified");
+  expect(readLog(plain.log).filter(e=>e.event === "check").map(e=>e.phase)).toEqual(["final"]);
+  const r = cli(tmpWorkspace(), ["--max-turns","2",...early], ["edit","done"], [0,1]);
+  expect(r).toMatchObject({ reason:"check_failed", result:null });
+  expect(readLog(r.log).filter(e=>e.event==="check").map(e=>e.phase)).toEqual(["edit","final"]);
+  const last = cli(tmpWorkspace(), ["--max-turns","1", ...early], ["edit"], []);
+  expect(last.reason).toBe("max_turns");
+  expect(readLog(last.log).some(e=>e.event==="check")).toBe(false);
+});
+
+test("recovery repeats the interrupted read-only check without replaying the write", () => {
+  const ws = tmpWorkspace();
+  cli(ws, early, ["edit"], [0], "check.after-result");
+  const r = cli(ws, ["recover","last"], ["repaired"], [1,0]);
+  expect(r.reason).toBe("verified");
+  const log = readLog(r.log);
+  expect(log.filter(e=>e.event==="tool_exec")).toHaveLength(1);
+  expect(log.filter(e=>e.event==="check").map(e=>e.phase)).toEqual(["edit","edit","final"]);
+});
+
+test.skipIf(!hasSandbox)("one check per changed batch, no check on a failed or unchanged edit, then a fresh final verdict", async () => {
+  const ws = tmpWorkspace();
+  writeFileSync(join(ws,"check.sh"),'test "$(cat a)" = fixed && test "$(cat b)" = ok || { echo repair-a; exit 1; }');
+  const edit = (id: string, path: string, new_text: string, old_text?: string) =>
+    ({type:"tool_use",id,name:"edit",input:{path,new_text,old_text}});
+  const api = anthropicServer(turn => {
+    const batches = [
+      [edit("a1","a","wrong"),edit("b1","b","ok")],
+      [edit("a2","a","wrong"),edit("b2","b","oops","absent")],
+      [edit("a3","a","fixed","wrong")],
+    ];
+    if (turn <= batches.length) return {stop_reason:"tool_use",content:batches[turn-1]};
+    return {stop_reason:"end_turn",content:[{type:"text",text:"Done"}]};
+  });
+  try {
+    const r = outcomeOf(await runCli(["--json","--no-shell","--no-extensions","--provider","claude-api",
+      "--check-after-edit","--check","bash check.sh","--check-file","check.sh","--max-turns","4","fix"],
+      {ANTHROPIC_BASE_URL:api.url,ANTHROPIC_API_KEY:"test-key"},ws));
+    expect(r.reason).toBe("verified");
+    expect(JSON.stringify(api.rec.bodies[1]!.messages)).toContain("repair-a");
+    expect(JSON.stringify(api.rec.bodies[3]!.messages)).toContain("passed after editing");
+    expect(readLog(r.log).filter(e=>e.event==="check").map(e=>[e.turn,e.phase,e.passed])).toEqual([
+      [1,"edit",false],[3,"edit",true],[4,"final",true],
+    ]);
+  } finally { api.stop(); }
+},30000);
+
 test("a premature answer is withheld, failure reaches the model, only the verified answer escapes", () => {
   const r = cli(tmpWorkspace(), task, ["premature", "repaired"], [1, 0]);
   expect(r).toMatchObject({ reason: "verified", status: "verified", turns: 2, exit_code: 0, result: "repaired" });

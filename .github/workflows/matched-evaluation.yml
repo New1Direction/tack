@@ -7,9 +7,10 @@ on:
         type: boolean
         default: false
       visible_check:
-        description: In Tack-only mode, require the visible reproducer before accepting a final reply
-        type: boolean
-        default: false
+        description: In Tack-only mode, choose when to run the pinned visible test
+        type: choice
+        options: ["off", "final", "edit-and-final"]
+        default: "off"
   push:
     branches: [feat/paired-harness-benchmark]
 permissions:
@@ -32,7 +33,10 @@ jobs:
       MODEL: ${{ matrix.model }}
       PART: ${{ matrix.part }}
       BENCH_TACK_ONLY: ${{ inputs.tack_only || startsWith(github.event.head_commit.message, 'Run Tack benchmark') }}
-      BENCH_VISIBLE_CHECK: ${{ (inputs.tack_only && inputs.visible_check) || startsWith(github.event.head_commit.message, 'Run Tack benchmark with checks') }}
+      BENCH_VISIBLE_CHECK: >-
+        ${{ inputs.tack_only && inputs.visible_check ||
+        startsWith(github.event.head_commit.message, 'Run Tack benchmark with checks after edits') && 'edit-and-final' ||
+        startsWith(github.event.head_commit.message, 'Run Tack benchmark with checks') && 'final' || 'off' }}
 
     steps:
       - uses: actions/checkout@v4

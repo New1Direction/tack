@@ -98,6 +98,7 @@ Options
   -w, --workspace <dir>  Default: current directory
   --task-file <path>     Read the task from a file instead of the arguments
   --check <command>      Require a passing read-only sandboxed check before success (unattended)
+  --check-after-edit     Also run --check after an edit batch when another turn remains
   --check-file <path>    Pin a workspace file by hash before the task starts (repeatable, requires --check)
   --max-turns <n>        Default 100
   --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub or gemini-sub)
@@ -202,6 +203,7 @@ async function main(): Promise<number> {
       workspace: { type: "string", short: "w" },
       "task-file": { type: "string" },
       check: { type: "string" },
+      "check-after-edit": { type: "boolean" },
       "check-file": { type: "string", multiple: true },
       "max-turns": { type: "string" },
       "max-cost": { type: "string" },
@@ -332,6 +334,7 @@ async function main(): Promise<number> {
     }
   }
 
+  if (values["check-after-edit"] && !values.check) throw new Error("--check-after-edit requires --check");
   if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
     if (values.check !== undefined || values["check-file"]) throw new Error("--check needs an unattended task");
     const name = (values.provider ?? "claude-api") as ProviderName;
@@ -525,6 +528,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     "Before accepting a final reply Tack will run this read-only check without network access: " +
     JSON.stringify(plan.command) + ". Fix failures when reported. Leave these pinned files unchanged: " +
     JSON.stringify(plan.files.map(f => f.path)),
+    ...(values["check-after-edit"] ? ["Tack will also check changed files after edit batches while turns remain. Use failures to repair the code. When done, reply without tools for a fresh final check."] : []),
   ]);
   if (session) transcript.appendUser(task);
   const warnings: string[] = [];
@@ -613,7 +617,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
 
   if (!recovered) log.append({
     event: "run_start",
-    acceptance: plan,
+    acceptance: plan, check_after_edit: !!values["check-after-edit"],
     run_id: runId,
     on_unknown: onUnknown,
     env_removed: runtime.removedEnv,
@@ -1127,36 +1131,41 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   };
 
   /** A read-only check can be repeated after interruption. Never reuse a pass against a changed workspace. */
-  const verifyAnswer = async (turn: number): Promise<"pass" | "retry" | number> => {
+  const verify = async (turn: number, phase: "edit" | "final"): Promise<"pass" | "retry" | number> => {
     if (!plan) return "pass";
     const remaining = () => Math.floor(maxTimeMs - (performance.now() - started));
     if (remaining() <= 0) return stop("max_time", "Time limit reached before verification");
-    const killed = runtime.cleanup();
-    const op = `t${turn}.v`;
+    // A progress check cannot stop background work or authorize completion.
+    const killed = phase === "final" ? runtime.cleanup() : 0;
+    const op = phase === "final" ? `t${turn}.v` : `t${turn}.edit-check`;
     rj.record(op, "checking", { turn });
     emit({ type: "ToolStart", name: "check", args_short: "" });
-    check = await runCheck(workspace, plan, Math.min(bashTimeoutMs, remaining()), {
+    const result = await runCheck(workspace, plan, Math.min(bashTimeoutMs, remaining()), {
       release: pgid => {
         checkGroup = pgid;
         rj.record(op, "released", { pgid, at: Date.now() }, "full");
       },
     }, undefined, allowRead);
     checkGroup = undefined;
-    log.append({ event: "check", turn, op, killed_process_groups: killed, ...check });
+    check = phase === "final" || result.blocked ? result : undefined;
+    log.append({ event: "check", phase, turn, op, killed_process_groups: killed, ...result });
     crashPoint("check.after-result");
-    emit({ type: "ToolEnd", ok: check.passed });
-    progress?.message(`[check] ${check.passed ? "passed" : "failed"} in ${check.duration_ms}ms`);
+    emit({ type: "ToolEnd", ok: result.passed });
+    progress?.message(`[check] ${result.passed ? "passed" : "failed"} in ${result.duration_ms}ms`);
     if (remaining() <= 0) return stop("max_time", "Time limit reached during verification");
-    if (check.passed) return "pass";
-    if (!check.blocked) {
+    if (result.passed) {
+      if (phase === "edit") transcript.appendNotes(["The check passed after editing. If done, reply without tools for final verification."]);
+      return "pass";
+    }
+    if (!result.blocked) {
       if (atCostLimit()) return stop("max_cost", "Cost limit reached with a failing check");
       if (turn < maxTurns) {
-        transcript.appendUser(checkFeedback(check, maxResultChars));
+        transcript.appendUser(checkFeedback(result, maxResultChars));
         return "retry";
       }
     }
-    const error = check.blocked ? "Could not run the required check" : "Required check failed";
-    finish(check.blocked ? "check_blocked" : "check_failed", { turn, error });
+    const error = result.blocked ? "Could not run the required check" : "Required check failed";
+    finish(result.blocked ? "check_blocked" : "check_failed", { turn, error });
     err(`[check] ${error}. See ${log.path}`);
     return 1;
   };
@@ -1255,7 +1264,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const { calls, notes } = recordAnswer(turn, op, resp);
     if (resp.stopReason === "refusal" || (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0)) {
       if (plan && resp.stopReason !== "refusal") {
-        const verdict = await verifyAnswer(turn);
+        const verdict = await verify(turn, "final");
         if (verdict === "retry") continue;
         if (verdict !== "pass") return verdict;
       }
@@ -1269,6 +1278,15 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const results = await runTools(turn, calls, resp);
     await afterTools(turn, resp, results, notes);
     if (atCostLimit()) return stop("max_cost", `cost limit of $${maxCost} reached ($${apiCost.toFixed(4)})`);
+    if (plan && values["check-after-edit"] && turn < maxTurns && results.some((r, index) => {
+      if (r.name !== "edit" || r.is_error) return false;
+      // Use the recorded hashes even when output was truncated or recovery reused the edit.
+      const edit = rj.journal.find(`t${turn}.c${index}`, "intended")?.edit as ReturnType<ToolRuntime["editPlan"]> | undefined;
+      return !!edit && edit.before !== edit.after;
+    })) {
+      const verdict = await verify(turn, "edit");
+      if (typeof verdict === "number") return verdict;
+    }
   }
   return stop("max_turns", `turn limit of ${maxTurns} reached`);
 }

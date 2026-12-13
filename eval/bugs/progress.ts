@@ -17,7 +17,7 @@ export function tackProgress(workspace: string, start: number) {
   const stat = lstatSync(file, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.size > 8 * 1024 * 1024) return null;
   let reads = 0, edits = 0, rejected = 0, unchanged = 0, turn = 0;
-  let checks = 0, failedChecks = 0, blockedChecks = 0;
+  let checks = 0, failedChecks = 0, blockedChecks = 0, editChecks = 0;
   let firstChangeMs: number | null = null, firstChangeTurn: number | null = null;
   for (const line of readFileSync(file, "utf8").split("\n").slice(0, -1)) {
     let event;
@@ -25,6 +25,7 @@ export function tackProgress(workspace: string, start: number) {
     if (event?.event === "model_turn") turn++;
     if (event?.event === "check") {
       checks++;
+      if (event.phase === "edit") editChecks++;
       if (event.blocked) blockedChecks++;
       else if (!event.passed) failedChecks++;
     }
@@ -41,5 +42,5 @@ export function tackProgress(workspace: string, start: number) {
       firstChangeTurn = turn;
     }
   }
-  return { reads, edits, rejected, unchanged, firstChangeMs, firstChangeTurn, checks, failedChecks, blockedChecks };
+  return { reads, edits, rejected, unchanged, firstChangeMs, firstChangeTurn, checks, failedChecks, blockedChecks, editChecks };
 }

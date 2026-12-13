@@ -227,6 +227,8 @@ tack --json --max-cost 2 \
 
 When the model proposes a final answer, Tack stops its shell jobs and runs your command from the project root. A failed check sends bounded diagnostics back to the model if time, money and turns remain. The proposed answer stays in the log. A passing check releases the final answer. A refusal ends the run without running a check.
 
+For a fast test, add `--check-after-edit` to the command above. Tack also runs the check once after a batch of tools that changed content with `edit`, provided another model turn remains. The model sees the result on its next turn. These extra checks use the same time budget, leave background jobs running and never authorize completion. The final answer still requires a fresh pass. Writes made only through shell commands do not trigger early checks.
+
 Tack records the command and the SHA-256 of each `--check-file` before the first turn. Repeat the flag for additional files. If a pinned file changes, disappears, or becomes a link, the check fails. Recovery uses the original criteria. A new run, including a resume or branch, needs its own flags.
 
 The command runs in Bash with `pipefail`, a read-only project, a temporary home and scratch space, no network, and a minimal environment. Use `$TMPDIR` for artifacts. The timeout is bounded by `--bash-timeout` and the remaining run time. Checks require the OS sandbox and exclude `--approve-unsandboxed`. A `--no-shell` run still permits the caller's check.

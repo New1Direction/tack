@@ -13,14 +13,16 @@ import { CLIENTS as clients, type Client, type Measurement } from "./results.ts"
 const endpoint = "http://127.0.0.1:19100";
 const capSeconds = 600;
 
-export function command(client: Client, model: string, issue: string, checked = false) {
-  if (checked && client !== "tack") throw Error("The visible check is only available for standalone Tack runs");
+type Timing = "off" | "final" | "edit-and-final";
+export function command(client: Client, model: string, issue: string, timing: Timing = "off") {
+  if (timing !== "off" && client !== "tack") throw Error("The visible check is only available for standalone Tack runs");
   switch (client) {
     case "tack": return ["bun","/tack/src/index.ts","--provider","openai-compatible","--base-url",endpoint+"/v1",
       "--model",model,"--max-turns","4","--max-tokens","768","--context-window","16384","--json","--no-cut",
       "--no-mcp","--no-skills","--no-extensions","--no-project-instructions","--no-shell",
-      ...(checked ? ["--sandbox","workspace","--check","bun --no-install repro.ts","--check-file","repro.ts"]
-        : ["--sandbox","none","--network"]), "--",issue];
+      ...(timing === "off" ? ["--sandbox","none","--network"]
+        : ["--sandbox","workspace","--check","bun --no-install repro.ts","--check-file","repro.ts"]),
+      ...(timing === "edit-and-final" ? ["--check-after-edit"] : []), "--",issue];
     case "pi": return ["pi","--offline","--no-session","--no-context-files","--no-skills","--no-extensions","--no-mcp",
       "--no-prompt-templates","--no-themes","--provider","localtest","--model",model,"--tools","read,edit,write","--thinking","off","-p",issue];
     case "claude": return ["claude","--bare","-p","--model",model,"--no-session-persistence","--strict-mcp-config",
@@ -50,7 +52,7 @@ export function prompt(task: Bug, ws: string) {
 
 // The only connection out of the network namespace is a per-trial socket to a model-only adapter.
 // The checkout, runner environment, git metadata, other trials, and grading scripts are absent.
-function box(client: Client, model: string, dir: string, issue: string, checked: boolean) {
+function box(client: Client, model: string, dir: string, issue: string, timing: Timing) {
   const prefix = process.env.BENCH_CLIENTS;
   if (!prefix || !existsSync(client === "tack" ? prefix : join(prefix,"node_modules/.bin",client))) {
     throw Error("Missing benchmark client installation");
@@ -68,10 +70,11 @@ function box(client: Client, model: string, dir: string, issue: string, checked:
     "--setenv","ANTHROPIC_AUTH_TOKEN","offline","--setenv","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC","1",
     "--setenv","NO_COLOR","1","--setenv","TERM","dumb","--setenv","CODEX_HOME","/client-home",
     "/bin/bash","-ec",'socat TCP4-LISTEN:19100,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/endpoint & sleep 0.1; exec "$@"',
-    "client",...command(client,model,issue,checked)];
+    "client",...command(client,model,issue,timing)];
 }
 
-async function trial(task: Bug, client: Client, model: string, probe: boolean, checked: boolean) {
+async function trial(task: Bug, client: Client, model: string, probe: boolean, timing: Timing) {
+  const checked = timing !== "off";
   const dir = mkdtempSync(join(tmpdir(),"paired-"));
   const ws = join(dir,"ws");
   const start = Date.now();
@@ -113,7 +116,7 @@ async function trial(task: Bug, client: Client, model: string, probe: boolean, c
       baseUrl:endpoint+"/v1",api:"openai-completions",apiKey:"offline",models:[
         {id:model,name:model,reasoning:false,input:["text"],contextWindow:16384,maxTokens:768}],
     }}}));
-    const argv = box(client,model,dir,probe ? "Reply only with ready." : prompt(task,ws),checked);
+    const argv = box(client,model,dir,probe ? "Reply only with ready." : prompt(task,ws),timing);
     const p = Bun.spawn(["timeout","-k","5",String(probe ? 60 : capSeconds),...argv],{
       stdin:"ignore",stdout:"ignore",stderr:"pipe",env:{PATH:"/usr/bin:/bin"},
     });
@@ -121,7 +124,8 @@ async function trial(task: Bug, client: Client, model: string, probe: boolean, c
     const elapsed = Math.round((Date.now()-start)/1000);
     const progress = client === "tack" ? tackProgress(ws, start) : undefined;
     if (probe) {
-      if (!adapter.answers || code || (checked && (progress?.checks !== 2 || progress.failedChecks !== 1 ||
+      const expectedChecks = timing === "edit-and-final" ? 3 : 2;
+      if (!adapter.answers || code || (checked && (progress?.checks !== expectedChecks || progress.failedChecks !== 1 ||
           progress.blockedChecks || progress.firstChangeTurn !== 2))) {
         console.log("probe",client,code,adapter.attempts,err.slice(-500).replaceAll(/[^ -~]/g," "));
         return false;
@@ -137,7 +141,7 @@ async function trial(task: Bug, client: Client, model: string, probe: boolean, c
     const row: Measurement = {client,task:task.id,completed:code===0,requests:adapter.attempts,corrections:adapter.corrected,
       invalid:adapter.invalid,changed:changes.changed.length>0,seconds:elapsed,timedOut:code===124,
       result:!ready ? "unavailable" : passed ? "pass" : "fail"};
-    console.log("CHECK "+JSON.stringify({ ...row, checked, progress }));
+    console.log("CHECK "+JSON.stringify({ ...row, checked, timing, progress }));
     return ready;
   } finally {
     abort.abort();
@@ -157,13 +161,14 @@ async function main() {
   if (check.exitCode !== 0 || check.stdout.trim() !== "1") throw Error("Grader sandbox preflight failed");
   let complete = true;
   const selected = process.env.BENCH_TACK_ONLY === "true" ? ["tack"] as const : clients;
-  const checked = process.env.BENCH_VISIBLE_CHECK === "true";
-  if (checked && selected.length !== 1) throw Error("BENCH_VISIBLE_CHECK requires BENCH_TACK_ONLY");
+  const timing = process.env.BENCH_VISIBLE_CHECK ?? "off";
+  if (timing !== "off" && timing !== "final" && timing !== "edit-and-final") throw Error("Invalid BENCH_VISIBLE_CHECK");
+  if (timing !== "off" && selected.length !== 1) throw Error("BENCH_VISIBLE_CHECK requires BENCH_TACK_ONLY");
   for (const [i,task] of TASKS.entries()) {
     if (mode !== "run" ? i !== 1 : i%size !== index) continue;
     for (let j=0; j<selected.length; j++) {
       const client = selected[(i+j)%selected.length]!;
-      if (!await trial(task,client,model,mode === "probe",checked)) complete = false;
+      if (!await trial(task,client,model,mode === "probe",timing)) complete = false;
     }
   }
   if (!complete) throw Error("Incomplete comparison");

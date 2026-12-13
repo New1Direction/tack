@@ -190,7 +190,7 @@ test("the CLI can retry a rejected patch within budget and only reports numeric 
     expect(seen[3]).toContain("One model turn remains");
     expect(readFileSync(file,"utf8")).toBe("  changed\n");
     expect(tackProgress(ws,start)).toEqual({reads:1, edits:3, rejected:1, unchanged:1, checks:0, failedChecks:0, blockedChecks:0,
-      firstChangeTurn:4, firstChangeMs:expect.any(Number)});
+      editChecks:0, firstChangeTurn:4, firstChangeMs:expect.any(Number)});
   } finally { server.stop(); }
 }, 30000);
 
@@ -207,14 +207,17 @@ test("progress reporting ignores a workspace link even when the target looks lik
 test("a visible check pins only the public reproducer and preserves limits and user input", () => {
   const issue = "fix an issue";
   const plain = command("tack","m",issue);
-  const checked = command("tack","m",issue,true);
+  const checked = command("tack","m",issue,"final");
+  const early = command("tack","m",issue,"edit-and-final");
+  expect(early.filter(x=>x!=="--check-after-edit")).toEqual(checked);
+  expect(early).toContain("--check-after-edit");
   expect(checked.slice(0,checked.indexOf("--sandbox"))).toEqual(plain.slice(0,plain.indexOf("--sandbox")));
   expect(checked.slice(checked.indexOf("--sandbox"))).toEqual(["--sandbox","workspace",
     "--check","bun --no-install repro.ts","--check-file","repro.ts","--",issue]);
   expect(checked).toContain("--no-shell");
   expect(checked).not.toContain("--network");
   expect(plain).not.toContain("--check");
-  expect(() => command("pi","m",issue,true)).toThrow("standalone");
+  expect(() => command("pi","m",issue,"final")).toThrow("standalone");
 });
 
 test("comparison excludes all clients for an unavailable task and rejects duplicates", () => {
