@@ -8,13 +8,18 @@ permissions:
   contents: read
 concurrency:
   group: external-50-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ startsWith(github.event.head_commit.message, 'Stop External 50') }}
 env:
   EXERCISES: ${{ github.workspace }}/exercises
   MODEL: qwen3:4b
 jobs:
+  stop:
+    if: startsWith(github.event.head_commit.message, 'Stop External 50')
+    runs-on: ubuntu-22.04
+    steps:
+      - run: echo "Cancel the previous run without launching more trials."
   validate:
-    if: github.repository == 'New1Direction/tack'
+    if: github.repository == 'New1Direction/tack' && !startsWith(github.event.head_commit.message, 'Stop External 50')
     runs-on: ubuntu-22.04
     timeout-minutes: 12
     steps:
