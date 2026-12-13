@@ -1,8 +1,9 @@
-import { TASKS } from "./tasks.ts";
+import { SUITE_VERSION, TASKS } from "./tasks.ts";
 import { readFileSync } from "node:fs";
 export const CLIENTS = ["tack", "pi", "claude", "codex"] as const;
 export type Client = typeof CLIENTS[number];
 export interface Measurement {
+  suiteVersion?: number;
   checked?: boolean;
   client: Client; task: string; result: "pass" | "fail" | "unavailable";
   completed: boolean; changed: boolean; requests: number; corrections: number; invalid: number;
@@ -11,6 +12,11 @@ export interface Measurement {
 
 /** Compare only matched cohorts. Never convert an infrastructure failure into a model failure. */
 export function summarizeMatched(rows: Measurement[], ids = TASKS.map(t => t.id)) {
+  // Historical rows predate version tags. They can be compared to each other only.
+  const suiteVersion = rows.length ? rows[0]!.suiteVersion ?? 1 : SUITE_VERSION;
+  if (![1, SUITE_VERSION].includes(suiteVersion) || rows.some(r => (r.suiteVersion ?? 1) !== suiteVersion)) {
+    throw Error("Mixed or unsupported benchmark versions");
+  }
   const seen = new Set<string>();
   for (const r of rows) {
     if (r.checked) throw Error("A standalone visible-check trial cannot enter the four-client comparison");
@@ -28,6 +34,7 @@ export function summarizeMatched(rows: Measurement[], ids = TASKS.map(t => t.id)
     rows.some(r => r.task === id && r.client === client && r.result !== "unavailable")));
   const excluded = ids.filter(id => !matched.includes(id));
   return {
+    suiteVersion,
     comparison: excluded.length ? "inconclusive" : "complete",
     requested: ids.length, matched: matched.length, excluded,
     clients: CLIENTS.map(client => {

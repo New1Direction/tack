@@ -68,7 +68,13 @@ if (script.checks) {
 }
 globalThis.fetch = async (_, init) => {
   const text = script.answers.shift();
-  if (text === "edit") return Response.json({content:[{type:"tool_use",id:"e",name:"edit",
+  const prompt = JSON.stringify(JSON.parse(init.body).messages.at(-1));
+  if (text === "reviewed" || text === "review-edit") {
+    if (!prompt.includes("previous answer as a draft") || !prompt.includes("edge case") ||
+        !prompt.includes("original task")) throw Error("missing review instruction");
+  }
+  if (text === "refused") return Response.json({content:[],stop_reason:"refusal",usage:{input_tokens:1000}});
+  if (text === "edit" || text === "review-edit") return Response.json({content:[{type:"tool_use",id:"e",name:"edit",
     input:{path:"item",new_text:"fixed"}}],stop_reason:"tool_use",usage:{input_tokens:1000}});
   if (!text || (text === "repaired" && !init.body.includes("missing parser case"))) throw Error("unexpected request");
   return Response.json({ content: [{type: "text", text}], stop_reason: "end_turn", usage: {input_tokens: 1000} });
@@ -91,6 +97,55 @@ function cli(ws: string, args: string[], answers: string[], checks?: number[], c
 
 const task = ["--check", "pinned", "fix"];
 const early = ["--check-after-edit", ...task];
+const review = ["--self-review", ...task];
+
+test("only the first passing draft triggers review and its answer needs a fresh pass", () => {
+  expect(cli(tmpWorkspace(), ["--self-review", "fix"], [])).toMatchObject({exit_code:1});
+  const r = cli(tmpWorkspace(), review, ["premature","repaired","reviewed","repaired"], [1,0,1,0]);
+  expect(r).toMatchObject({reason:"verified", turns:4, result:"repaired"});
+  const log = readLog(r.log);
+  expect(log[0]?.self_review).toBe(true);
+  expect(log.filter(e=>e.event==="check").map(e=>[e.phase,e.passed])).toEqual([
+    ["review",false],["review",true],["final",false],["final",true],
+  ]);
+  expect(log.filter(e=>e.event==="model_turn" && e.self_review).map(e=>e.turn)).toEqual([3]);
+});
+
+test("review may repair a gap, with edit checks and a separate final verdict", () => {
+  const r = cli(tmpWorkspace(), ["--self-review",...early], ["draft","review-edit","done"], [0,0,0]);
+  expect(r).toMatchObject({reason:"verified", result:"done", turns:3});
+  expect(readLog(r.log).filter(e=>e.event==="check").map(e=>e.phase)).toEqual(["review","edit","final"]);
+  const failed = cli(tmpWorkspace(), ["--max-turns","2",...review], ["draft","reviewed"], [0,1]);
+  expect(failed).toMatchObject({reason:"check_failed", result:null});
+});
+
+test("review respects turn and cost caps, never releasing the draft on exhaustion or refusal", () => {
+  for (const [flag,cap,reason] of [["--max-turns","1","max_turns"],["--max-cost","0.001","max_cost"]] as const) {
+    const r = cli(tmpWorkspace(), [flag,cap,...review], ["draft"], [0]);
+    expect(r).toMatchObject({reason, status:"budget_exhausted", turns:1, result:null});
+    expect(r.check).toBeUndefined();
+  }
+  const r = cli(tmpWorkspace(), review, ["draft","refused"], [0]);
+  expect(r.reason).toBe("refusal");
+  expect(r.result).not.toBe("draft");
+  expect(readLog(r.log).filter(e=>e.event==="check")).toHaveLength(1);
+});
+
+test("recovery restores a pending review or reuses its saved response exactly once", () => {
+  for (const [crash,answers,checks] of [
+    ["check.after-result",["reviewed"],[0,0]],
+    ["model.before-call:2",["reviewed"],[0]],
+    ["model.after-save:2",[],[0]],
+  ] as const) {
+    const ws = tmpWorkspace();
+    cli(ws, review, ["draft","reviewed"], [0], crash);
+    expect(cli(ws, ["recover","last","--self-review"], [], [])).toMatchObject({exit_code:1});
+    const r = cli(ws, ["recover","last"], [...answers], [...checks]);
+    expect(r).toMatchObject({reason:"verified", turns:2, result:"reviewed"});
+    expect(readLog(r.log).filter(e=>e.event==="model_turn" && e.self_review)).toHaveLength(1);
+  }
+}, 30_000);
+
 test("early checking is opt-in, requires a command, and never substitutes for final verification", () => {
   expect(cli(tmpWorkspace(), ["--check-after-edit", "fix"], [])).toMatchObject({ exit_code: 1 });
   const plain = cli(tmpWorkspace(), task, ["edit","done"], [0]);

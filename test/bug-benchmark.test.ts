@@ -23,6 +23,27 @@ test("20 distinct cases expose only the visible assertions to both arms", () => 
   }
 });
 
+test("only the reused-ID fixture repeats a provider ID across two calls", () => {
+  const root = tmpWorkspace();
+  for (const id of ["short-result", "reused-id", "branch-collision"]) {
+    const task = TASKS.find(t=>t.id===id)!;
+    // Inspect the actual fixture after its held-out assertions on trusted reference code.
+    const inspect = `
+      import { HEADER_RE, parseMeta } from "./src/transcript.ts";
+      const calls = [...body().matchAll(new RegExp(HEADER_RE.source, "gm"))]
+        .filter(m => m[1] === "TOOL_CALL").map(m => parseMeta(m[2]).id);
+      assert.equal(calls.length, 2);
+      assert.ok(calls.every(Boolean));
+      assert.equal(new Set(calls).size, ${id==="reused-id" ? 1 : 2});
+    `;
+    const result = Bun.spawnSync([process.execPath,"--no-install","-e",script(task,true)+inspect],{
+      cwd:ROOT, env:{HOME:root,TMPDIR:root,PATH:process.env.PATH},
+    });
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  }
+});
+
 test("metrics charge failed runs, distinguish false completions, and withhold incomplete comparisons", () => {
   const a: Trial = { task:"one", base:"revision", arm:"baseline", reason:"completed", cost_usd:1,
     elapsed_ms:900, changed:[], outside_scope:[], completed:true, passed:true };

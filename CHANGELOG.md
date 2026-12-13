@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Unattended runs with `--check` can opt into `--self-review`. Tack holds the first passing answer for one review and checks the final answer again within the same budget.
+- Version 2 of the bug benchmark separates repeated call IDs from shortening and branching tests, clarifies task requirements and labels results by suite version.
+
 ## v0.7.0
 
 ### Added

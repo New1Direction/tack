@@ -232,6 +232,9 @@ test("comparison excludes all clients for an unavailable task and rejects duplic
   expect(partial.excluded).toEqual(["second"]);
   expect(partial.clients.map(c=>c.passed)).toEqual([1,0,0,0]);
   expect(summarizeMatched(rows,["first"]).comparison).toBe("complete");
+  expect(summarizeMatched(rows,["first"]).suiteVersion).toBe(1);
+  expect(summarizeMatched(rows.map(r=>({...r,suiteVersion:2})),["first"]).suiteVersion).toBe(2);
+  expect(()=>summarizeMatched(rows.map((r,i)=>i ? r : {...r,suiteVersion:2}),["first"])).toThrow("Mixed");
   expect(() => summarizeMatched(rows.map(r=>({...r,checked:r.client==="tack"})),["first"])).toThrow("standalone");
   expect(() => summarizeMatched([...rows,rows[0]!],["first"])).toThrow("Duplicate");
 });

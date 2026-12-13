@@ -6,7 +6,7 @@ import { tackProgress } from "./progress.ts";
 import { InvalidCall } from "./tool-calls.ts";
 import { ROOT, snapshot } from "./fixtures.ts";
 import { grade, inventory, diff } from "./run.ts";
-import { TASKS, script, type Bug } from "./tasks.ts";
+import { SUITE_VERSION, TASKS, script, type Bug } from "./tasks.ts";
 import { isolatedCommand } from "../../src/check.ts";
 
 import { CLIENTS as clients, type Client, type Measurement } from "./results.ts";
@@ -40,12 +40,12 @@ const lines: Record<string, [number,number]> = {
   "reused-id":[1,60], "log-pages":[248,312], "byte-savings":[60,125], "gemini-block":[47,96],
   "response-refusal":[64,98], "stream-refusal":[60,120], "branch-collision":[1,60],
 };
-export function prompt(task: Bug, ws: string) {
+export function prompt(task: Bug, ws: string, calls = 4) {
   const file = task.scope[0]!;
   const [start,end] = lines[task.id] ?? [1,80];
   const excerpt = existsSync(join(ws,file)) ? readFileSync(join(ws,file),"utf8").split("\n").slice(start-1,end).join("\n") : "(new file)";
   return [task.issue, "Fix the implementation in this workspace. Use the available tools to edit files directly. " +
-    "There are four model calls including corrections. Prefer one small edit. Leave repro.ts unchanged. " +
+    `There are ${calls === 4 ? "four" : calls} model calls including corrections. Prefer one small edit. Leave repro.ts unchanged. ` +
     "Do not delegate or use the network. Reply briefly once done.", "Relevant files: "+task.scope.join(", "),
     "Visible check (repro.ts):\n"+script(task,false), file+" (from line "+start+"):\n"+excerpt].join("\n\n");
 }
@@ -138,7 +138,7 @@ async function trial(task: Bug, client: Client, model: string, probe: boolean, t
     const ready = adapter.attempts > 0 && !adapter.error && (adapter.answers > 0 || adapter.invalid > 0)
       && (!checked || progress?.blockedChecks === 0);
     const passed = ready && changes.changed.length > 0 && !changes.changed.includes("repro.ts") && await grade(task,ws,after);
-    const row: Measurement = {client,task:task.id,completed:code===0,requests:adapter.attempts,corrections:adapter.corrected,
+    const row: Measurement = {suiteVersion:SUITE_VERSION,client,task:task.id,completed:code===0,requests:adapter.attempts,corrections:adapter.corrected,
       invalid:adapter.invalid,changed:changes.changed.length>0,seconds:elapsed,timedOut:code===124,
       result:!ready ? "unavailable" : passed ? "pass" : "fail"};
     console.log("CHECK "+JSON.stringify({ ...row, checked, timing, progress }));

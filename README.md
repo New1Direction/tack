@@ -229,6 +229,10 @@ When the model proposes a final answer, Tack stops its shell jobs and runs your 
 
 For a fast test, add `--check-after-edit` to the command above. Tack also runs the check once after a batch of tools that changed content with `edit`, provided another model turn remains. The model sees the result on its next turn. These extra checks use the same time budget, leave background jobs running and never authorize completion. The final answer still requires a fresh pass. Writes made only through shell commands do not trigger early checks.
 
+Add `--self-review` with `--check` to hold back the first proposed answer that passes. Tack asks the same model to review the changes against the full task, trace an uncovered edge case and repair any gaps. The next proposed answer needs a fresh pass. The review happens once per run, even after recovery. The model can use its existing tools and spends at least one additional turn from the original budget. If the budget runs out before review, Tack withholds the draft.
+
+The log marks the preliminary check with `phase: "review"` and the first review response with `self_review: true`. Only a passing `final` check can release an answer. Self-review cannot guarantee that the model spotted every defect.
+
 Tack records the command and the SHA-256 of each `--check-file` before the first turn. Repeat the flag for additional files. If a pinned file changes, disappears, or becomes a link, the check fails. Recovery uses the original criteria. A new run, including a resume or branch, needs its own flags.
 
 The command runs in Bash with `pipefail`, a read-only project, a temporary home and scratch space, no network, and a minimal environment. Use `$TMPDIR` for artifacts. The timeout is bounded by `--bash-timeout` and the remaining run time. Checks require the OS sandbox and exclude `--approve-unsandboxed`. A `--no-shell` run still permits the caller's check.

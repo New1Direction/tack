@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { randomBytes } from "node:crypto";
-import { acceptance, checkFeedback, runCheck, statusFor, type Acceptance, type CheckResult } from "./check.ts";
+import { acceptance, checkFeedback, runCheck, SELF_REVIEW, statusFor, type Acceptance, type CheckResult } from "./check.ts";
 import { instructionsSection, loadProjectInstructions } from "./project-instructions.ts";
 import { migrateConfig } from "./config-migrate.ts";
 import { decideDropThinking } from "./thinking.ts";
@@ -99,6 +99,7 @@ Options
   --task-file <path>     Read the task from a file instead of the arguments
   --check <command>      Require a passing read-only sandboxed check before success (unattended)
   --check-after-edit     Also run --check after an edit batch when another turn remains
+  --self-review          Review the first passing answer and recheck before success (requires --check)
   --check-file <path>    Pin a workspace file by hash before the task starts (repeatable, requires --check)
   --max-turns <n>        Default 100
   --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub or gemini-sub)
@@ -204,6 +205,7 @@ async function main(): Promise<number> {
       "task-file": { type: "string" },
       check: { type: "string" },
       "check-after-edit": { type: "boolean" },
+      "self-review": { type: "boolean" },
       "check-file": { type: "string", multiple: true },
       "max-turns": { type: "string" },
       "max-cost": { type: "string" },
@@ -297,7 +299,9 @@ async function main(): Promise<number> {
     return 0;
   }
   if (cmd === "recover" && positionals.length <= 2) {
-    if (values.check !== undefined || values["check-file"]) throw new Error("Recovery uses the original checks. Start a new run to change them.");
+    if (values.check !== undefined || values["check-file"] || values["check-after-edit"] || values["self-review"]) {
+      throw new Error("Recovery uses the original checks. Start a new run to change them.");
+    }
     const { recoverCli } = await import("./recover-cli.ts");
     const code = await recoverCli(values, arg, await version(), run, result => { outcome = result; });
     if (code === 3) outcome ??= { reason: "halted" };
@@ -335,6 +339,7 @@ async function main(): Promise<number> {
   }
 
   if (values["check-after-edit"] && !values.check) throw new Error("--check-after-edit requires --check");
+  if (values["self-review"] && !values.check) throw new Error("--self-review requires --check");
   if (!positionals.length && values["task-file"] === undefined && process.stdin.isTTY && process.stdout.isTTY) {
     if (values.check !== undefined || values["check-file"]) throw new Error("--check needs an unattended task");
     const name = (values.provider ?? "claude-api") as ProviderName;
@@ -473,6 +478,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   const requested = ((values.sandbox as string | undefined) ?? "workspace") as SandboxMode;
   const plan = recovered ? recovered.meta.acceptance as Acceptance | undefined
     : acceptance(workspace, values.check as string | undefined, values["check-file"] as string[] | undefined);
+  const selfReview = !!values["self-review"];
   if (plan && (chat || requested === "none" || values["approve-unsandboxed"])) {
     throw new Error("--check requires an unattended run with the OS sandbox enabled and no unsandboxed commands");
   }
@@ -617,7 +623,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
 
   if (!recovered) log.append({
     event: "run_start",
-    acceptance: plan, check_after_edit: !!values["check-after-edit"],
+    acceptance: plan, check_after_edit: !!values["check-after-edit"], self_review: selfReview,
     run_id: runId,
     on_unknown: onUnknown,
     env_removed: runtime.removedEnv,
@@ -692,6 +698,9 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     log.opSeq(op, event.event) ?? log.append({ ...event, op });
   let stopping = false;
   let check: CheckResult | undefined;
+  // Only a checkpoint containing the review instruction consumes the one review.
+  // Before that checkpoint, recovery replays the draft and its read-only check.
+  let reviewTurn = rj.records.find(r => r.state === "requested" && r.self_review === true)?.turn as number | undefined;
   let checkGroup: number | undefined;
   const cancelCheck = () => {
     if (checkGroup) try { process.kill(-checkGroup, "SIGKILL"); } catch { /* already gone */ }
@@ -950,7 +959,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     };
     let view = fit(limit, !!retry);
     const attempt = rj.records.filter(r => r.op === op && r.state === "requested").length + 1;
-    rj.checkpoint(turn, transcript.path, log, attempt);
+    rj.checkpoint(turn, transcript.path, log, attempt, turn === reviewTurn);
     crashPoint("model.before-call");
     const call = () => provider.call(systemPrompt, view.messages, runtime.definitions, effort, {
       onTokens: (tokens_delta) => { crashPoint("model.streaming"); emit({ type: "Streaming", tokens_delta }); },
@@ -1006,6 +1015,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const billing = addUsage(resp.usage);
     logOnce(op, {
       event: "model_turn", ...billing,
+      ...(turn === reviewTurn ? { self_review: true } : {}),
       turn,
       stop_reason: resp.rawStopReason,
       usage: resp.usage,
@@ -1131,13 +1141,13 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   };
 
   /** A read-only check can be repeated after interruption. Never reuse a pass against a changed workspace. */
-  const verify = async (turn: number, phase: "edit" | "final"): Promise<"pass" | "retry" | number> => {
+  const verify = async (turn: number, phase: "edit" | "review" | "final"): Promise<"pass" | "retry" | number> => {
     if (!plan) return "pass";
     const remaining = () => Math.floor(maxTimeMs - (performance.now() - started));
     if (remaining() <= 0) return stop("max_time", "Time limit reached before verification");
     // A progress check cannot stop background work or authorize completion.
-    const killed = phase === "final" ? runtime.cleanup() : 0;
-    const op = phase === "final" ? `t${turn}.v` : `t${turn}.edit-check`;
+    const killed = phase === "edit" ? 0 : runtime.cleanup();
+    const op = phase === "edit" ? `t${turn}.edit-check` : `t${turn}.v`;
     rj.record(op, "checking", { turn });
     emit({ type: "ToolStart", name: "check", args_short: "" });
     const result = await runCheck(workspace, plan, Math.min(bashTimeoutMs, remaining()), {
@@ -1147,13 +1157,21 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
       },
     }, undefined, allowRead);
     checkGroup = undefined;
-    check = phase === "final" || result.blocked ? result : undefined;
+    check = phase === "final" || result.blocked || (phase === "review" && !result.passed) ? result : undefined;
     log.append({ event: "check", phase, turn, op, killed_process_groups: killed, ...result });
     crashPoint("check.after-result");
     emit({ type: "ToolEnd", ok: result.passed });
     progress?.message(`[check] ${result.passed ? "passed" : "failed"} in ${result.duration_ms}ms`);
     if (remaining() <= 0) return stop("max_time", "Time limit reached during verification");
     if (result.passed) {
+      if (phase === "review") {
+        if (turn >= maxTurns) return stop("max_turns", "Turn limit reached before self-review");
+        if (atCostLimit()) return stop("max_cost", "Cost limit reached before self-review");
+        reviewTurn = turn + 1;
+        transcript.appendUser(SELF_REVIEW);
+        progress?.message("[check] reviewing the proposed fix");
+        return "retry";
+      }
       if (phase === "edit") transcript.appendNotes(["The check passed after editing. If done, reply without tools for final verification."]);
       return "pass";
     }
@@ -1264,7 +1282,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
     const { calls, notes } = recordAnswer(turn, op, resp);
     if (resp.stopReason === "refusal" || (calls.length === 0 && resp.stopReason === "end" && resp.toolCalls.length === 0)) {
       if (plan && resp.stopReason !== "refusal") {
-        const verdict = await verify(turn, "final");
+        const verdict = await verify(turn, selfReview && reviewTurn === undefined ? "review" : "final");
         if (verdict === "retry") continue;
         if (verdict !== "pass") return verdict;
       }

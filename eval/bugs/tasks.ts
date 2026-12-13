@@ -1,4 +1,5 @@
 /** Each public reproducer must fail on the named revision. The extra assertions stay out of the trial workspace. */
+export const SUITE_VERSION = 2;
 const edits = ["aae80019e39474e35533eb5b2ee0737c1eac369e", "1a753d1df8ab97584e23889695e71c74e7a3496b"] as const;
 const evals = [edits[1], "b7427fa905e96f64cb58b348744c906cf72511a7"] as const;
 const config = ["4076e784394d47532fce403648fae6dcaa7d00f6", "d2f364b40aacf24c8df780e7442ac3c55809c698"] as const;
@@ -17,14 +18,17 @@ export interface Bug {
 const bug = ([base, reference]: readonly [string, string], id: string, paths: string, issue: string,
   repro: string, extra: string): Bug => ({ base, reference, id, scope: paths.split(" "), issue, repro, extra });
 
+// Reusing an ID tests a different bug from shortening a result or branching.
+// The reused-id case opts in explicitly, even when log sequences differ.
 const transcript = `
 import { Transcript } from "./src/transcript.ts";
 import { applyCuts, largestBlocks, cutCommand } from "./src/cut.ts";
 import { runNote } from "./src/run-note.ts";
 const path = join(ws, "transcript.md"), t = new Transcript(path, "task", ws);
-function add(seq, content, arg = "a") {
-  t.appendAssistant("", [{id:"again",name:"read",arguments:{path:arg}}]);
-  t.appendResults([{tool_call_id:"again",name:"read",content,log_seq:seq,is_error:false}],"meter");
+let call = 0;
+function add(seq, content, arg = "a", id = "call-" + ++call) {
+  t.appendAssistant("", [{id,name:"read",arguments:{path:arg}}]);
+  t.appendResults([{tool_call_id:id,name:"read",content,log_seq:seq,is_error:false}],"meter");
 }
 const body = () => readFileSync(path,"utf8");
 `;
@@ -50,13 +54,14 @@ assert.equal(usage(100, 20, 15).inputTokens, 65);`,
 assert.equal(usage(120,60,60).cacheReadTokens,60);
 assert.equal(usage(120,60).inputTokens,60);`),
 
-  bug(edits, "missing-cache", "src/providers/responses.ts src/types.ts", "Preserve missing Responses cache counters as null in reportedCache, distinct from an explicit zero.",
+  bug(edits, "missing-cache", "src/providers/responses.ts src/types.ts", "Report both Responses cache counters (cached_tokens and cache_write_tokens) in reportedCache. Preserve missing values as null, distinct from an explicit zero.",
     responses + `const get = details => parse({usage:{input_tokens_details:details}}).reportedCache;
 assert.equal(get({}).cached_tokens,null);`,
     `assert.deepEqual(get({cached_tokens:0}),{cached_tokens:0,cache_write_tokens:null});
-assert.deepEqual(get({cache_write_tokens:13}),{cached_tokens:null,cache_write_tokens:13});`),
+assert.deepEqual(get({cache_write_tokens:13}),{cached_tokens:null,cache_write_tokens:13});
+assert.deepEqual(get({cached_tokens:17,cache_write_tokens:0}),{cached_tokens:17,cache_write_tokens:0});`),
 
-  bug(edits, "cache-price", "src/pricing.ts", "GPT-6.2 and GPT-6 Sol cache writes are incorrectly free. Apply 1.25 times the ordinary input rate including the long-context tier.",
+  bug(edits, "cache-price", "src/pricing.ts", "GPT-6.2 Sol, GPT-6.2 Astra and GPT-6 Sol cache writes are incorrectly free. Apply 1.25 times the ordinary input rate including the long-context tier.",
     `import {estimateCostUsd as cost} from "./src/pricing.ts";
 const bill = (model,n) => cost(model,{inputTokens:0,cacheWriteTokens:n,cacheReadTokens:0,outputTokens:0});
 assert.equal(bill("gpt-6.2-sol",100000),0.25);`,
@@ -79,7 +84,7 @@ assert.equal(sent[0],"first");`,
 await provider("second").call("test",[],[]);
 assert.deepEqual(sent,["first","first","second"]);`),
 
-  bug(evals, "pass-rate", "eval/cut.ts", "Eval pass rates count interrupted and limited trials as failures. Export classifyOutcome and outcomeCounts and exclude these cases from the scored denominator.",
+  bug(evals, "pass-rate", "eval/cut.ts", "Eval pass rates count interrupted and limited trials as failures. Export classifyOutcome and outcomeCounts. Exclude these cases from the scored denominator and return a null pass_rate when no trials were scored.",
     evalApi + `assert.equal(api.classifyOutcome("max_cost",false),"limit");
 assert.equal(api.classifyOutcome("interrupted",true),"aborted");`,
     `for (const reason of ["max_time","max_turns"]) assert.equal(api.classifyOutcome(reason,true),"limit");
@@ -95,7 +100,7 @@ const a = parse("--provider","openai-api","--model","custom");
 assert.equal(a.model,"custom");
 assert.equal(a.provider,"openai-api");`),
 
-  bug(evals, "mixed-trials", "eval/cut.ts", "Resuming an evaluation must reject mismatched provider, model or cost cap. Export writeConfig and assertSameConfig for the eval root.",
+  bug(evals, "mixed-trials", "eval/cut.ts", "Resuming an evaluation must reject mismatched provider, model or cost cap. Export writeConfig and assertSameConfig for the eval root. Refuse to overwrite an existing configuration.",
     evalApi + `const original = {model:"m",provider:"openai-api",max_cost:2};
 api.writeConfig(ws,original);
 api.assertSameConfig(ws,original);
@@ -103,7 +108,7 @@ assert.throws(()=>api.assertSameConfig(ws,{...original,model:"new"}));`,
     `for (const change of [{provider:"claude-api"},{max_cost:3}]) assert.throws(()=>api.assertSameConfig(ws,{...original,...change}));
 assert.throws(()=>api.writeConfig(ws,original));`),
 
-  bug(config, "config-home", "src/paths.ts", "Config resolution still uses the previous product name. Use XDG_CONFIG_HOME/tack with TACK_CONFIG_DIR taking precedence.",
+  bug(config, "config-home", "src/paths.ts", "Config resolution still uses the previous product name. Resolve configDir() from the current environment on every call. Use TACK_CONFIG_DIR first, then XDG_CONFIG_HOME/tack, then HOME/.config/tack.",
     `import { configDir } from "./src/paths.ts";
 delete process.env.TACK_CONFIG_DIR;
 process.env.XDG_CONFIG_HOME = ws;
@@ -111,11 +116,12 @@ assert.equal(configDir(),join(ws,"tack"));`,
     `process.env.TACK_CONFIG_DIR = join(ws,"special");
 assert.equal(configDir(),join(ws,"special"));
 delete process.env.TACK_CONFIG_DIR;
+assert.equal(configDir(),join(ws,"tack"));
 delete process.env.XDG_CONFIG_HOME;
 process.env.HOME=ws;
 assert.equal(configDir(),join(ws,".config","tack"));`),
 
-  bug(config, "turn-estimate", "src/turns-left.ts src/index.ts", "Fixed ten-turn estimates overvalue cuts. Implement estimateTurnsLeft(soFar, pastTotals) in src/turns-left.ts using the lower of soFar and median remaining turns. Finished histories contribute zero.",
+  bug(config, "turn-estimate", "src/turns-left.ts src/index.ts", "Fixed ten-turn estimates overvalue cuts. Implement estimateTurnsLeft(soFar, pastTotals) in src/turns-left.ts using the lower of soFar and median remaining turns. Finished histories contribute zero. With no history use soFar.",
     `assert.ok(await Bun.file("src/turns-left.ts").exists(), "missing adaptive estimator");
 const {estimateTurnsLeft: left} = await import("./src/turns-left.ts");
 assert.equal(left(3,[4,6,2]),1);`,
@@ -151,18 +157,20 @@ assert.deepEqual(applyCuts(path,["r3"]),[]);`,
     `add(4,"x".repeat(200));
 assert.deepEqual(largestBlocks(path,10).map(b=>b.id),["r4"]);
 assert.deepEqual(applyCuts(path,["r4"]),["r4"]);
+assert.ok(body().includes("OK"));
+assert.ok(!body().includes("x".repeat(200)));
 assert.deepEqual(applyCuts(path,["r4"]),[]);`),
 
   bug(review, "reused-id", "src/cut.ts src/transcript.ts", "Repeated provider call IDs merge distinct results. Associate each call with its own log sequence, even in the same run.",
-    transcript + `add(3,"first".repeat(40));
-add(6,"second".repeat(40));
+    transcript + `add(3,"first".repeat(40),"a","again");
+add(6,"second".repeat(40),"a","again");
 const ids = cutCommand(["--list"],{TACK_TRANSCRIPT:path}).trim().split("\\n").slice(1).map(x=>x.split("\\t")[0]);
 assert.deepEqual(ids,["c3","r3","c6","r6"]);`,
     `applyCuts(path,["r3"]);
 assert.ok(body().includes("second".repeat(40)));
 assert.ok(!body().includes("first".repeat(40)));`),
 
-  bug(review, "log-pages", "src/tools.ts src/index.ts", "Read an execution.log.jsonl entry with offset=seq, limit=1. Return a header, then a lossless page. Follow next_column using column, without leaking the next entry.",
+  bug(review, "log-pages", "src/tools.ts src/index.ts", "Read an execution.log.jsonl entry with offset=seq, limit=1. Return a header, then a lossless page within the 20,000 character response limit. Follow next_column using column, without leaking the next entry.",
     `import {FileTools} from "./src/tools.ts";
 const files = new FileTools(ws);
 const line = "🍃".repeat(15000)+"tail";
@@ -181,7 +189,7 @@ for(let i=0;i<10;i++) {
 }
 assert.ok(result===line);`),
 
-  bug(review, "byte-savings", "src/cut.ts", "Cut estimates ignore UTF-8 and pointer costs. Use the actual reduction in transcript bytes rounded up at four bytes per token.",
+  bug(review, "byte-savings", "src/cut.ts", "Cut estimates ignore UTF-8 and pointer costs. For both call arguments and results, use the actual reduction in transcript bytes rounded up at four bytes per token.",
     transcript + `add(4,"字".repeat(200),"é".repeat(100));
 const suggestions = largestBlocks(path,10);
 function verify(id) {
@@ -223,7 +231,7 @@ assert.equal(r.stopReason,"refusal");`,
 assert.equal(complete([],"content_filter").stopReason,"refusal");
 assert.equal(complete([{content:"ok"}],"stop").stopReason,"end");`),
 
-  bug(review, "branch-collision", "src/cut.ts src/session.ts src/run-note.ts src/transcript.ts", "On resume two runs can have r3. Keep r3 for the current run, r3@parent for the earlier one. Support these in parseBranchPoint and cutAtTurn(body, seq, currentRun).",
+  bug(review, "branch-collision", "src/cut.ts src/session.ts src/run-note.ts src/transcript.ts", "On resume two runs can have r3. Keep r3 for the current run, r3@parent for the earlier one. Support call and result references in parseBranchPoint and cutAtTurn(body, seq, currentRun). Reject unknown runs.",
     transcript + `import {parseBranchPoint,cutAtTurn} from "./src/session.ts";
 t.appendNotes([runNote("parent","/p/log","/p/transcript")]);
 add(3,"parent result");

@@ -22,6 +22,30 @@ The 20 cases cover specific regressions and missing behaviors in Tack. They incl
 
 The self-check runs trusted repository code directly in temporary folders with a temporary home. It checks both the public reproducer and the combined public and held-out assertions on the starting revision and the reference. It never loads a previous trial directory.
 
+## Suite versions
+
+Version 2 keeps the 20 case IDs and starting revisions. Each synthetic tool call gets a distinct ID except in `reused-id`. The old `short-result` case could fail solely because its second call shared an ID with the first. The branching case now isolates repeated log sequences across runs. Additional assertions check that short results survive, long results shrink, cache counters remain independent and configuration precedence survives removing an override.
+
+The task descriptions now state requirements the grader already enforced, including the two cache fields, current environment fallback, pricing coverage, empty evaluation histories, configuration overwrite protection, page size and branch references. Grader-only assertions stay outside the trial workspace.
+
+The v1 definitions are available with `git show 29e5e61:eval/bugs/tasks.ts`. Keep existing results unchanged. Unversioned matched-client records belong to v1. The summarizer rejects mixed versions. Compare self-review on and off using the **same** suite version, checkout, model and budgets.
+
+## Astra subscription benchmark
+
+This single-client run uses Tack's ChatGPT sign-in, GPT-6.3 Astra and high reasoning effort. It consumes subscription capacity. Check the native sandbox and account catalog first. The preflight makes no inference requests.
+
+```sh
+bun eval/bugs/astra.ts --preflight
+bun eval/bugs/astra.ts --run "$HOME/tack-astra-v2-control"
+bun eval/bugs/astra.ts --run "$HOME/tack-astra-v2-review" --self-review
+```
+
+Choose a new private output directory outside the checkout. Each of the 20 tasks gets one fresh workspace, the public check after edits and on final answers, a ten-minute limit and at most 20 inference requests including retries. The additional request counter runs only in the benchmark process. Each task has its own counter. The runner sends no requests to an alternative provider if the account or model is unavailable.
+
+The two run commands each start a full benchmark. The only difference is the review flag. Each summary records `suiteVersion`, `selfReview` and how many tasks received a review response in `reviewed`. Compare verified fixes, false completions, calls and time. A task that reaches a limit may still have a correct patch, so its grade and completion status are separate.
+
+The separate grader checks submitted patches even if the model used its last turn to edit. `summary.json` is replaced after each task and records verified fixes, failed completions, elapsed seconds, rejected and unchanged edits, and token counts. Cached input is included in total input. The v2 target is 19 fixes, evaluated only after all 20 trials are scorable. A missing receipt, failed sandbox or unavailable provider stops the run. Keep the output folder private because it also contains workspaces, logs and transcripts.
+
 ## Paired model runs
 
 Live trials require an API key, a priced model and a working OS sandbox. They incur charges. For example, to run just the empty-edit case with a fresh output directory, use

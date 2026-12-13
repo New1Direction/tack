@@ -9,7 +9,7 @@ import { canonical, within } from "../../src/paths.ts";
 import { lookupRates } from "../../src/pricing.ts";
 import { catalogRates } from "../../src/providers/catalog.ts";
 import { PROVIDERS } from "../../src/providers/index.ts";
-import { script, TASKS, type Bug } from "./tasks.ts";
+import { script, SUITE_VERSION, TASKS, type Bug } from "./tasks.ts";
 import { ROOT, selfCheck, snapshot } from "./fixtures.ts";
 
 export type Arm = "baseline" | "checked";
@@ -48,6 +48,7 @@ export function summarize(rows: Trial[], ids: string[]) {
     };
   };
   return {
+    suiteVersion: SUITE_VERSION,
     comparison: pairs.length === ids.length && rows.length === 2 * ids.length ? "complete" : "inconclusive",
     paired: pairs.length, requested: ids.length, baseline: arm("baseline"), checked: arm("checked"),
   };
@@ -161,7 +162,7 @@ async function main() {
   const root = resolve(v.out);
   mkdirSync(root, { mode:0o700 });
   const ids = tasks.map(t => t.id);
-  writeFileSync(join(root,"config.json"),JSON.stringify({ ...cfg, ids, version:1 },null,2));
+  writeFileSync(join(root,"config.json"),JSON.stringify({ ...cfg, ids, version:1, suiteVersion:SUITE_VERSION },null,2));
   const rows: Trial[] = [];
   let spent = 0;
   const save = () => writeFileSync(join(root,"summary.json"),JSON.stringify(summarize(rows,ids),null,2));
@@ -174,7 +175,7 @@ async function main() {
       const row = await trial(t,arm,cfg,root);
       spent += row.cost_usd;
       rows.push(row);
-      appendFileSync(join(root,"trials.jsonl"),JSON.stringify(row)+"\n");
+      appendFileSync(join(root,"trials.jsonl"),JSON.stringify({suiteVersion:SUITE_VERSION,...row})+"\n");
       save();
       console.log(t.id, arm, row.reason, row.passed ? "pass" : "fail", row.cost_usd);
     }
