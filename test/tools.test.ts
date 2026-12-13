@@ -65,6 +65,37 @@ test("edit: create, unique patch, ambiguity error, literal $ patterns", async ()
   expect(readFileSync(join(ws, "src/x.ts"), "utf8")).toBe("a = 9\nb = '$&$1'\n");
 });
 
+test("edit suggests a unique exact retry without changing whitespace or adjacent lines", async () => {
+  const { ws, call } = setup();
+  const file = join(ws, "sample");
+  const original = "private context\r\n\tone\r\n  two\r\nlast\r\n";
+  writeFileSync(file, original);
+  const patch = (old_text: string) => call("edit", { path: "sample", old_text, new_text: "done" });
+  const miss = await patch("  one\ntwo");
+  expect(miss.is_error).toBe(true);
+  expect(miss.content).toContain("line 2");
+  expect(miss.content).toContain('old_text="\\tone\\r\\n  two"');
+  expect(miss.content).not.toContain("private context");
+  expect((await patch("2| \tone\n3|   two")).content).toContain("Remove the N|");
+  expect((await patch("  one\nother")).content).not.toContain("old_text=");
+  expect(readFileSync(file,"utf8")).toBe(original);
+  expect((await patch("\tone\r\n  two")).is_error).toBe(false);
+  expect(readFileSync(file,"utf8")).toBe("private context\r\ndone\r\nlast\r\n");
+});
+
+test("edit reports ambiguous locations and leaves repeated or unchanged text intact", async () => {
+  const { ws, call } = setup();
+  const file = join(ws, "sample");
+  const original = "x\ny\nx\ny\n  x\ny\n";
+  writeFileSync(file, original);
+  const patch = (old_text: string, new_text = "z") => call("edit", { path:"sample", old_text, new_text });
+  expect((await patch("x\ny")).content).toContain("lines 1, 3, 5");
+  expect((await patch("\tx\ny")).content).not.toContain("old_text=");
+  expect((await patch("  x", "  x")).content).toContain("Unchanged");
+  expect((await patch("",original)).content).toContain("Unchanged");
+  expect(readFileSync(file,"utf8")).toBe(original);
+});
+
 test("edit refuses the log directory", async () => {
   const { log, call } = setup();
   const r = await call("edit", { path: log.path, new_text: "x" });

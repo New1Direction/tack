@@ -61,11 +61,11 @@ export class AccountModels {
     return this.entries.get(provider)?.find(m => m.model === model)?.levels ?? effortLevels(provider, model);
   }
 
-  async list(provider: string, refresh: boolean): Promise<AccountModel[] | undefined> {
+  async list(provider: string, refresh: boolean, timeoutMs = 4500): Promise<AccountModel[] | undefined> {
     if (this.customEndpoint) return;
     if (!refresh && this.entries.has(provider)) return this.entries.get(provider);
     this.entries.delete(provider);
-    const signal = AbortSignal.timeout(4500);
+    const signal = AbortSignal.timeout(timeoutMs);
     // OAuth refresh can take longer than discovery. Keep the picker usable while it finishes.
     const timeout = new Promise<never>((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
