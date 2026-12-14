@@ -8,6 +8,7 @@ import type { RetryOptions } from "./http.ts";
 import { ResponsesProvider } from "./responses.ts";
 import type { CacheTtl } from "../cache-policy.ts";
 import { GEMINI_SUB, GeminiCliProvider } from "./gemini-cli.ts";
+import { CLAUDE_SUB, ClaudeCliProvider } from "./claude-cli.ts";
 import { storedSecret } from "../secrets.ts";
 
 /**
@@ -21,11 +22,13 @@ export function providerKey(name: string): string | undefined {
 const missingKey = (name: string, provider: string) =>
   new Error(`${name} is not set (needed for --provider ${provider}). Set it in the environment, or store it with: tack secret set ${name}`);
 
-const BUILTIN: BuiltinProvider[] = ["claude-api", "openai-api", "chatgpt-sub", "gemini-sub"];
+const BUILTIN: BuiltinProvider[] = ["claude-api", "claude-sub", "openai-api", "chatgpt-sub", "gemini-sub"];
 export const PROVIDERS: ProviderName[] = [...BUILTIN, ...Object.keys(CATALOG).sort(), OPENAI_COMPATIBLE];
 
 export const DEFAULT_MODELS: Record<BuiltinProvider, string> = {
   "claude-api": "claude-sonnet-5-5",
+  // Claude Code picks the model the plan offers.
+  "claude-sub": "default",
   "openai-api": "gpt-6.2-sol",
   "chatgpt-sub": "gpt-6.2-sol",
   // The Gemini CLI picks the model the plan offers.
@@ -60,6 +63,8 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
       if (!key) throw missingKey("ANTHROPIC_API_KEY", name);
       return new AnthropicProvider(model, key, opts.maxTokens, { onRetry: opts.onRetry }, opts.baseUrl, opts.cacheTtl);
     }
+    case CLAUDE_SUB:
+      return new ClaudeCliProvider(model, { runId: opts.runId });
     case "openai-api": {
       const key = providerKey("OPENAI_API_KEY");
       if (!key) throw missingKey("OPENAI_API_KEY", name);

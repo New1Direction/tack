@@ -22,7 +22,7 @@ tack
 
 In a project, Tack works in the current directory. From your home directory, it opens a chat in `~/.tack/scratch`. Use `/cd ~/path/to/project` to start a fresh chat in a project without leaving Tack.
 
-Choose a provider on first launch. Select **ChatGPT subscription** to sign in through your browser, or select an API provider and enter your key in the hidden prompt. Tack remembers your provider and model.
+Choose a provider on first launch. Select **ChatGPT subscription** to sign in through your browser, **Claude Code plan** or **Gemini plan** to use an existing CLI sign-in, or select an API provider and enter your key in the hidden prompt. Tack remembers your provider and model.
 
 Try asking **“Run the tests and tell me what they cover.”**
 

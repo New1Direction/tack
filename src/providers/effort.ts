@@ -9,7 +9,7 @@ const geminiBudgets: Record<string, number> = { off: 0, low: 1024, medium: 4096,
 
 /** Empty means leave reasoning to the provider. Never assume all reasoning models take an effort. */
 export function effortLevels(provider: string, model: string): string[] {
-  const id = provider === "chatgpt-sub" ? "openai-api" : provider === "gemini-sub" ? "gemini" : provider;
+  const id = provider === "chatgpt-sub" ? "openai-api" : provider === "gemini-sub" ? "gemini" : provider === "claude-sub" ? "claude-api" : provider;
   const entry = catalogModel(id, model);
   if (entry?.reasoning === false) return [];
   const levels = catalog[id]?.[model];
@@ -29,7 +29,8 @@ export function effortLevels(provider: string, model: string): string[] {
     if (Array.isArray(native)) return native;
   }
   if (id === "claude-api" || entry?.wire === "anthropic") {
-    const base = model.split("/").at(-1)!.replaceAll(".", "-").replace(/-\d{8}$/, "");
+    const base = model.split("/").at(-1)!.replace(/\[[^\]]+\]$/, "").replaceAll(".", "-").replace(/-\d{8}$/, "");
+    if (provider === "claude-sub" && /^(default|opus|sonnet|haiku|fable)$/.test(base)) return full;
     if (/^claude-(haiku|sonnet|opus|fable)-latest$/.test(base)) return full;
     if (base === "claude-opus-4-5") return ["low", "medium", "high"];
     const native = catalog["claude-api"]?.[base];

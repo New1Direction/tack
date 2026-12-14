@@ -60,6 +60,8 @@ test("Astra 6.3 has five effort levels and uses long-context pricing above 272k"
   expect(estimateCostUsd(model, { ...emptyUsage(), inputTokens: 300000, outputTokens: 1000 })).toBeCloseTo(4.86);
   expect(effortLevels("claude-api", "claude-opus-4-6")).toEqual(["low", "medium", "high", "max"]);
   expect(effortLevels("claude-api", "claude-sonnet-5-5")).toContain("xhigh");
+  expect(effortLevels("claude-sub", "default")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  expect(effortLevels("claude-sub", "claude-fable-5-2[1m]")).toEqual(["low", "medium", "high", "xhigh", "max"]);
   expect(effortLevels("chatgpt-sub", "gpt-6-sol")).toContain("none");
   expect(effortLevels("gemini-sub", "auto")).toEqual([]);
 });

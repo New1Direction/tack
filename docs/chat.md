@@ -25,6 +25,7 @@ Changing folders saves the current run and starts a fresh chat with the same mod
 | Provider | Setup inside Tack |
 | --- | --- |
 | ChatGPT subscription | Choose **ChatGPT subscription**. If you need to sign in, finish in your browser and return to Tack. |
+| Claude Code plan | Choose **Claude Code plan** to use your existing [Claude Code](https://code.claude.com/) sign-in. For initial setup, run `claude auth login` once. |
 | Anthropic, OpenAI and other APIs | Choose the API, then paste your key into the **Input hidden** prompt. Tack saves it in its private secret store. An environment key takes priority. |
 | Gemini plan | Choose **Gemini plan** to use your existing [Gemini CLI](https://github.com/google-gemini/gemini-cli) sign-in. For initial Google setup, run `gemini` once. |
 
@@ -35,6 +36,7 @@ Keep credentials out of ordinary messages and slash commands. Explicit flags suc
 Run `tack providers` to see which environment variable each provider uses. Run `tack providers <name>` to list its models, context windows and prices. Tack selects the request format for each model.
 
 - **ChatGPT subscription.** Use `/login chatgpt` in chat or `tack login chatgpt` from the shell. To sign out, run `tack logout chatgpt`.
+- **Claude Code plan.** Use `tack --provider claude-sub` with the official signed-in Claude Code CLI (`claude auth login`). Claude Code manages your subscription sign-in, and Tack strips API keys so it never falls back to API billing. Tack disables Claude Code’s built-in tools, hooks, settings, skills, auto-memory and auto-compaction and routes tool calls through Tack. After a context cut or summary, Tack starts a fresh CLI session with the conversation as text.
 - **API keys.** Use `/login` and select the provider. You can also run `tack secret set DEEPSEEK_API_KEY` and supply the value on stdin, then start `tack --provider deepseek`. Other API providers follow the same pattern.
 - **Gemini API.** Use `tack --provider gemini` with `GEMINI_API_KEY` from Google AI Studio.
 - **Gemini plan.** Use `tack --provider gemini-sub` with the official signed-in Gemini CLI. The CLI manages Google credentials. Tack disables the CLI’s built-in tools, hooks, extensions and skills and routes tool calls through Tack. After a context cut or summary, Tack starts a fresh CLI session with the conversation as text. Token counts arrive once per answer.

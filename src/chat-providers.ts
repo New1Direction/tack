@@ -6,6 +6,7 @@ import type { ChatView } from "./chat-view.ts";
 import { configDir } from "./paths.ts";
 import { CATALOG, OPENAI_COMPATIBLE } from "./providers/catalog.ts";
 import { loginChatGPT, readCreds } from "./providers/chatgpt-auth.ts";
+import { resolveClaudeExecutable } from "./providers/claude-cli.ts";
 import { defaultModel, PROVIDERS } from "./providers/index.ts";
 import { listSecrets, setSecret } from "./secrets.ts";
 
@@ -14,12 +15,13 @@ export interface SetupOptions { customEndpoint?: boolean; noBrowser?: boolean; p
 type SetupView = Pick<ChatView, "chooseProvider" | "readPrivate" | "activity">;
 
 const defaultsFile = () => join(configDir(), "chat-default.json");
-const providers = [...new Set(["chatgpt-sub", "claude-api", "openai-api", "gemini-sub", "gemini", "openrouter",
+const providers = [...new Set(["chatgpt-sub", "claude-api", "claude-sub", "openai-api", "gemini-sub", "gemini", "openrouter",
   ...PROVIDERS.filter(p => p !== OPENAI_COMPATIBLE)])];
 const keyName = (p: string) => p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "openai-api" ? "OPENAI_API_KEY" : CATALOG[p]?.keyEnv;
 const titles: Record<string, string> = {
   "chatgpt-sub": "ChatGPT subscription", "gemini-sub": "Gemini plan",
-  "claude-api": "Anthropic Claude API", "openai-api": "OpenAI API", gemini: "Google Gemini API",
+  "claude-api": "Anthropic Claude API", "claude-sub": "Claude Code plan",
+  "openai-api": "OpenAI API", gemini: "Google Gemini API",
 };
 
 export function providerChoices(login = false): ProviderChoice[] {
@@ -29,6 +31,10 @@ export function providerChoices(login = false): ProviderChoice[] {
     if (provider === "chatgpt-sub") {
       const ready = !!readCreds()?.access_token;
       return { provider, title, ready, detail: ready ? login ? "Sign in again" : "Signed in" : "Sign in with browser" };
+    }
+    if (provider === "claude-sub") {
+      const ready = !!resolveClaudeExecutable();
+      return { provider, title, ready, detail: ready ? "Uses Claude Code sign-in" : "Requires Claude Code CLI" };
     }
     if (provider === "gemini-sub") {
       const ready = !!Bun.which(process.env.TACK_GEMINI_CLI ?? "gemini");
@@ -65,13 +71,16 @@ export async function setupProvider(chat: SetupView, args: string, login: boolea
   options: SetupOptions): Promise<ModelChoice | null> {
   if (options.customEndpoint) throw new Error("Start Tack without --base-url to change providers.");
   const choices = providerChoices(login);
-  const id = args === "chatgpt" ? "chatgpt-sub" : args === "claude" ? "claude-api" : args === "openai" ? "openai-api" : args;
+  const id = args === "chatgpt" ? "chatgpt-sub" : args === "claude" ? "claude-api" : args === "claude-code" ? "claude-sub" : args === "openai" ? "openai-api" : args;
   const provider = id || await chat.chooseProvider?.(choices, login);
   if (!provider) return null;
   if (provider === OPENAI_COMPATIBLE) throw new Error("Custom endpoints require --provider openai-compatible, --base-url and --model.");
   const choice = choices.find(c => c.provider === provider);
   if (!choice) throw new Error("Choose a provider with /provider. Enter API keys only in the hidden prompt.");
-  if (provider === "gemini-sub") {
+  if (provider === "claude-sub") {
+    if (!choice.ready) throw new Error("Install Claude Code and run `claude auth login`, then choose Claude Code plan.");
+    chat.activity("Claude Code plan uses the Claude account signed in through `claude auth login`.");
+  } else if (provider === "gemini-sub") {
     if (!choice.ready) throw new Error("Install the Gemini CLI and sign in with gemini, then choose Gemini plan.");
     chat.activity("Gemini plan uses the Google account signed in through the Gemini CLI.");
   } else if (login || !choice.ready) {

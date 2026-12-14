@@ -44,7 +44,8 @@ export function modelChoices(current: ModelChoice, live?: AccountModel[]): Model
       continue;
     }
     const ids = new Set([provider === current.provider ? current.model : undefined, defaultModel(provider)]);
-    const prefix = provider === "claude-api" ? "claude-" : ["chatgpt-sub", "openai-api"].includes(provider) ? "gpt-" : null;
+    if (provider === "claude-sub") for (const id of ["default", "opus", "sonnet", "haiku", "fable"]) ids.add(id);
+    const prefix = provider === "claude-api" || provider === "claude-sub" ? "claude-" : ["chatgpt-sub", "openai-api"].includes(provider) ? "gpt-" : null;
     if (prefix) for (const id of PRICED_MODELS) if (id.startsWith(prefix)) ids.add(id);
     const catalog = CATALOG[provider === "gemini-sub" ? "gemini" : provider];
     for (const id of Object.keys(catalog?.models ?? {})) ids.add(id);

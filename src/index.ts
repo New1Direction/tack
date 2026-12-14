@@ -94,7 +94,8 @@ const USAGE = `Tack
   tack secret set NAME | list | rm NAME   Secrets for extensions and MCP servers (value on stdin)
 
 Options
-  --provider <p>         claude-api (ANTHROPIC_API_KEY) | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt)
+  --provider <p>         claude-api (ANTHROPIC_API_KEY) | claude-sub (Claude plan, through the signed-in Claude Code CLI)
+                         | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt)
                          | gemini-sub (Gemini plan, through the signed-in Gemini CLI). Unattended default claude-api
                          Also any provider from tack providers, or openai-compatible with --base-url
   --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}; catalog providers: their first model
@@ -108,7 +109,7 @@ Options
   --self-review          Review the first passing answer and recheck before success (requires --check)
   --check-file <path>    Pin a workspace file by hash before the task starts (repeatable, requires --check)
   --max-turns <n>        Default 100
-  --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub or gemini-sub)
+  --max-cost <usd>       Stop when the API cost estimate reaches this. Default 5 (not applied to chatgpt-sub, claude-sub or gemini-sub)
   --max-time <minutes>   Default 120
   --bash-timeout <ms>    Default bash timeout. Default 120000
   --max-tokens <n>       Reserve per reply, capped where supported. Default up to 32000 or 1/4 of the window
@@ -354,7 +355,7 @@ async function main(): Promise<number> {
     const provider = values.provider ?? "claude-api";
     const model = values.model ?? defaultModel(provider) ?? "";
     const levels = effortLevels(provider, model);
-    if (!levels.includes(values.effort) && (levels.length || CATALOG[provider]?.models[model] || provider === "gemini-sub")) {
+    if (!levels.includes(values.effort) && (levels.length || CATALOG[provider]?.models[model] || provider === "gemini-sub" || provider === "claude-sub")) {
       throw new Error(`--effort for ${model} must be ${["default", ...levels].join(", ")}`);
     }
   }
@@ -411,7 +412,7 @@ function modelConfig(values: Values) {
   const model = (values.model as string | undefined) ?? defaultModel(providerName);
   if (!model) throw new Error(`--provider ${providerName} needs --model`);
   const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : catalogRates(providerName, model);
-  const isSub = providerName === "chatgpt-sub" || providerName === "gemini-sub";
+  const isSub = providerName === "chatgpt-sub" || providerName === "gemini-sub" || providerName === "claude-sub";
   const ttls = cacheTtlsFor(providerName);
   const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;
   if (!ttls.includes(cacheTtl)) throw new Error(`--cache-ttl for ${providerName} must be ${ttls.join(" or ")}`);
@@ -428,6 +429,7 @@ function selectModel(values: Values, next: ModelChoice, activate?: (config: Retu
   const entry = providerChoices().find(c => c.provider === next.provider);
   if (entry && !entry.ready) {
     if (next.provider === "chatgpt-sub") throw new Error("Sign in here with /login chatgpt.");
+    if (next.provider === "claude-sub") throw new Error("Install Claude Code and run `claude auth login` first.");
     if (next.provider === "gemini-sub") throw new Error("Install the Gemini CLI and sign in first.");
     throw new Error(`${entry.keyEnv} is missing. Use /login ${next.provider} to add your key here.`);
   }
@@ -1154,7 +1156,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
 
   /** Spend so far, as the meters show it. */
   const costLabel = (): string => {
-    const subscriptionName = providerName === "gemini-sub" ? "Gemini plan" : "ChatGPT plan";
+    const subscriptionName = providerName === "gemini-sub" ? "Gemini plan" : providerName === "claude-sub" ? "Claude plan" : "ChatGPT plan";
     if (!isSub) return `$${apiCost.toFixed(4)}`;
     const amount = `~$${(cost - apiCost).toFixed(4)} API-equivalent`;
     return apiCost ? `$${apiCost.toFixed(4)} API + ${amount} on plans` : `${amount} (billed to ${subscriptionName})`;
@@ -1504,7 +1506,7 @@ export function providersListing(name?: string): string {
   if (!name) {
     const rows = PROVIDERS.map((p) => {
       const c = CATALOG[p];
-      const key = c ? c.keyEnv : p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "openai-api" ? "OPENAI_API_KEY" : p === "chatgpt-sub" ? "tack login chatgpt" : p === "gemini-sub" ? "signed-in Gemini CLI" : "--base-url, OPENAI_COMPATIBLE_API_KEY";
+      const key = c ? c.keyEnv : p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "claude-sub" ? "signed-in Claude Code CLI" : p === "openai-api" ? "OPENAI_API_KEY" : p === "chatgpt-sub" ? "tack login chatgpt" : p === "gemini-sub" ? "signed-in Gemini CLI" : "--base-url, OPENAI_COMPATIBLE_API_KEY";
       return `${p}\t${c ? c.name : "built in"}\t${key}\t${c ? Object.keys(c.models).length + " models" : ""}`;
     });
     return `provider\tname\tkey\tmodels\n${rows.join("\n")}\n`;

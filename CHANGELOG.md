@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Claude Code plan** (`--provider claude-sub`) runs the official Claude Code CLI with your existing `claude auth login` sign-in. Tack never reads or copies your Claude credentials and strips API-key environment variables so it never falls back to API billing. The CLI runs in a private, empty directory with its own tools, setting sources, hooks, skills, auto-memory and auto-compaction disabled, and routes tool calls through Tack's sandbox and sealed execution log via an in-band MCP server.
 - Start `tack` from your home directory to chat in `~/.tack/scratch`. Use `/cd <folder>` to switch to a project in a fresh chat.
 - Run `tack` to choose a provider, sign in with ChatGPT or add an API key in a hidden prompt. Use `/provider` and `/login` inside chat. Tack remembers the selected provider and model for future interactive sessions.
 
