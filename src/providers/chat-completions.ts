@@ -155,7 +155,14 @@ export class ChatCompletionsProvider implements Provider {
     for (let attempt = 0; ; attempt++) {
       const resp = await fetchWithRetry(
         `${this.opts.baseUrl.replace(/\/+$/, "")}/chat/completions`,
-        () => ({ method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${this.opts.apiKey}` }, body: payload }),
+        () => ({
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
+          },
+          body: payload,
+        }),
         { label: this.name, onRetry: this.opts.onRetry },
       );
       const state: StreamState = { text: "", reasoning: "", calls: new Map(), finish: null, usage: null };

@@ -37,6 +37,11 @@ async function dispatch(): Promise<void> {
     process.exitCode = await secretCli(Bun.argv.slice(3));
     return;
   }
+  if (sub === "providers") {
+    const { providersCli } = await import("./providers/custom.ts");
+    process.exitCode = providersCli(Bun.argv.slice(3));
+    return;
+  }
   if (sub === "mcp") {
     const rest = Bun.argv.slice(3);
     const { mcpClientCli, mcpConfigCli } = await import("./mcp.ts");

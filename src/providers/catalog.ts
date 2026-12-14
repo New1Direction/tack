@@ -35,7 +35,53 @@ export interface CatalogProvider {
   models: Record<string, CatalogModel>;
 }
 
-export const CATALOG: Readonly<Record<string, CatalogProvider>> = (data as { providers: Record<string, CatalogProvider> }).providers;
+export const EXTRA_PROVIDERS: Readonly<Record<string, CatalogProvider>> = {
+  abliteration: {
+    name: "Abliteration AI",
+    baseUrl: "https://api.abliteration.ai/v1",
+    anthropicBaseUrl: "https://api.abliteration.ai",
+    keyEnv: "ABLITERATION_API_KEY",
+    models: {
+      "abliterated-model-large-v2": {
+        reasoning: true,
+        images: false,
+        contextWindow: 1_000_000,
+        maxTokens: 999_990,
+        cost: { in: 3, out: 5, cacheRead: 0.3, cacheWrite: 0 },
+        compat: { maxTokensField: "max_tokens", supportsReasoningEffort: true },
+      },
+      "abliterated-model-large-flash": {
+        reasoning: true,
+        images: true,
+        contextWindow: 1_048_576,
+        maxTokens: 262_144,
+        cost: { in: 1, out: 2, cacheRead: 0.1, cacheWrite: 0 },
+        compat: { maxTokensField: "max_tokens", supportsReasoningEffort: true },
+      },
+      "abliterated-model": {
+        reasoning: true,
+        images: true,
+        contextWindow: 262_144,
+        maxTokens: 262_134,
+        cost: { in: 1, out: 3, cacheRead: 0.1, cacheWrite: 0 },
+        compat: { maxTokensField: "max_tokens", supportsReasoningEffort: true },
+      },
+      "abliterated-model-large": {
+        reasoning: true,
+        images: false,
+        contextWindow: 1_000_000,
+        maxTokens: 999_990,
+        cost: { in: 3, out: 5, cacheRead: 0.3, cacheWrite: 0 },
+        compat: { maxTokensField: "max_tokens", supportsReasoningEffort: true },
+      },
+    },
+  },
+};
+
+export const CATALOG: Readonly<Record<string, CatalogProvider>> = {
+  ...(data as { providers: Record<string, CatalogProvider> }).providers,
+  ...EXTRA_PROVIDERS,
+};
 
 /** Any Chat Completions endpoint, given with --base-url. Its key, if it needs one, is in OPENAI_COMPATIBLE_API_KEY. */
 export const OPENAI_COMPATIBLE = "openai-compatible";

@@ -73,10 +73,14 @@ export class AnthropicProvider implements Provider {
 
     for (let attempt = 0; ; attempt++) {
       const resp = await fetchWithRetry(
-        `${this.baseUrl}/v1/messages`,
+        `${this.baseUrl.replace(/\/+$/, "")}/v1/messages`,
         () => ({
           method: "POST",
-          headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": this.apiKey },
+          headers: {
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+            ...(this.apiKey ? { "x-api-key": this.apiKey } : {}),
+          },
           body,
         }),
         { label: this.name === "claude-api" ? "Anthropic" : this.name, ...this.retry },

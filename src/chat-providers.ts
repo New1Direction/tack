@@ -5,9 +5,10 @@ import type { ModelChoice } from "./chat-commands.ts";
 import type { ChatView } from "./chat-view.ts";
 import { configDir } from "./paths.ts";
 import { CATALOG, OPENAI_COMPATIBLE } from "./providers/catalog.ts";
+import { loadCustomProviders, lookupProvider } from "./providers/custom.ts";
 import { loginChatGPT, readCreds } from "./providers/chatgpt-auth.ts";
 import { resolveClaudeExecutable } from "./providers/claude-cli.ts";
-import { defaultModel, PROVIDERS } from "./providers/index.ts";
+import { allProviders, defaultModel } from "./providers/index.ts";
 import { listSecrets, setSecret } from "./secrets.ts";
 
 export interface ProviderChoice { provider: string; title: string; detail: string; ready: boolean; keyEnv?: string }
@@ -15,9 +16,9 @@ export interface SetupOptions { customEndpoint?: boolean; noBrowser?: boolean; p
 type SetupView = Pick<ChatView, "chooseProvider" | "readPrivate" | "activity">;
 
 const defaultsFile = () => join(configDir(), "chat-default.json");
-const providers = [...new Set(["chatgpt-sub", "claude-api", "claude-sub", "openai-api", "gemini-sub", "gemini", "openrouter",
-  ...PROVIDERS.filter(p => p !== OPENAI_COMPATIBLE)])];
-const keyName = (p: string) => p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "openai-api" ? "OPENAI_API_KEY" : CATALOG[p]?.keyEnv;
+const interactiveProviders = () => [...new Set(["chatgpt-sub", "claude-api", "claude-sub", "openai-api", "gemini-sub", "gemini", "openrouter",
+  ...allProviders().filter(p => p !== OPENAI_COMPATIBLE)])];
+const keyName = (p: string) => p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "openai-api" ? "OPENAI_API_KEY" : lookupProvider(p)?.keyEnv;
 const titles: Record<string, string> = {
   "chatgpt-sub": "ChatGPT subscription", "gemini-sub": "Gemini plan",
   "claude-api": "Anthropic Claude API", "claude-sub": "Claude Code plan",
@@ -26,8 +27,9 @@ const titles: Record<string, string> = {
 
 export function providerChoices(login = false): ProviderChoice[] {
   const stored = new Set(listSecrets());
-  return providers.map(provider => {
-    const title = titles[provider] ?? CATALOG[provider]!.name;
+  const custom = loadCustomProviders();
+  return interactiveProviders().map(provider => {
+    const title = titles[provider] ?? (custom[provider] ? `${custom[provider]!.name} (custom)` : CATALOG[provider]!.name);
     if (provider === "chatgpt-sub") {
       const ready = !!readCreds()?.access_token;
       return { provider, title, ready, detail: ready ? login ? "Sign in again" : "Signed in" : "Sign in with browser" };
@@ -40,7 +42,15 @@ export function providerChoices(login = false): ProviderChoice[] {
       const ready = !!Bun.which(process.env.TACK_GEMINI_CLI ?? "gemini");
       return { provider, title, ready, detail: ready ? "Uses Gemini CLI sign-in" : "Requires Gemini CLI" };
     }
-    const name = keyName(provider)!;
+    if (provider === "abliteration") {
+      const name = "ABLITERATION_API_KEY";
+      const hasEnv = !!process.env[name] || !!process.env.ABLIT_KEY;
+      const ready = hasEnv || stored.has(name) || stored.has("ABLIT_KEY");
+      const detail = hasEnv ? "Key from environment" : ready ? login ? "Replace saved API key" : "Saved API key" : "Add API key";
+      return { provider, title, ready, detail, keyEnv: name };
+    }
+    const name = keyName(provider);
+    if (!name) return { provider, title, ready: true, detail: "Custom endpoint (no key)" };
     const ready = !!process.env[name] || stored.has(name);
     const detail = process.env[name] ? "Key from environment" : ready ? login ? "Replace saved API key" : "Saved API key" : "Add API key";
     return { provider, title, ready, detail, keyEnv: name };
@@ -57,7 +67,7 @@ export function savedChatModel(): ModelChoice | undefined {
 }
 
 export function saveChatModel({ provider, model }: ModelChoice): void {
-  if (!providers.includes(provider) || !model) return;
+  if (!interactiveProviders().includes(provider) || !model) return;
   mkdirSync(configDir(), { recursive: true, mode: 0o700 });
   const tmp = defaultsFile() + "." + randomUUID();
   try {
@@ -83,6 +93,8 @@ export async function setupProvider(chat: SetupView, args: string, login: boolea
   } else if (provider === "gemini-sub") {
     if (!choice.ready) throw new Error("Install the Gemini CLI and sign in with gemini, then choose Gemini plan.");
     chat.activity("Gemini plan uses the Google account signed in through the Gemini CLI.");
+  } else if (!choice.keyEnv && provider !== "chatgpt-sub") {
+    if (login) chat.activity(`${choice.title} does not use an API key.`);
   } else if (login || !choice.ready) {
     if (!chat.readPrivate) throw new Error("Sign-in needs an interactive terminal.");
     if (provider === "chatgpt-sub") {
@@ -116,5 +128,5 @@ export async function setupProvider(chat: SetupView, args: string, login: boolea
       }
     }
   }
-  return { provider, model: current.provider === provider && current.model ? current.model : defaultModel(provider)! };
+  return { provider, model: current.provider === provider && current.model ? current.model : (defaultModel(provider) ?? "") };
 }

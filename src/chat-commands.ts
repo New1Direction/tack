@@ -1,10 +1,10 @@
 import type { ChatView } from "./chat-view.ts";
 import { saveChatModel, setupProvider, type SetupOptions } from "./chat-providers.ts";
 import { PRICED_MODELS } from "./pricing.ts";
-import { CATALOG } from "./providers/catalog.ts";
+import { lookupProvider } from "./providers/custom.ts";
 import { effortLevels } from "./providers/effort.ts";
 import type { AccountModel, AccountModels } from "./providers/account-models.ts";
-import { defaultModel, PROVIDERS } from "./providers/index.ts";
+import { allProviders, defaultModel } from "./providers/index.ts";
 import { parseSandboxCommand, type SandboxCommand } from "./sandbox-command.ts";
 
 export interface ChatCommand { name: string; description: string; extension?: string }
@@ -37,7 +37,7 @@ export const COMMANDS: ChatCommand[] = [
 /** Local suggestions only. A provider or plan may offer a different set of models. */
 export function modelChoices(current: ModelChoice, live?: AccountModel[]): ModelChoice[] {
   const choices: ModelChoice[] = [];
-  const providers = new Set([current.provider, ...PROVIDERS]);
+  const providers = new Set([current.provider, ...allProviders()]);
   for (const provider of providers) {
     if (provider === current.provider && live) {
       for (const { model, label } of live) choices.push({ provider, model, label });
@@ -47,7 +47,7 @@ export function modelChoices(current: ModelChoice, live?: AccountModel[]): Model
     if (provider === "claude-sub") for (const id of ["default", "opus", "sonnet", "haiku", "fable"]) ids.add(id);
     const prefix = provider === "claude-api" || provider === "claude-sub" ? "claude-" : ["chatgpt-sub", "openai-api"].includes(provider) ? "gpt-" : null;
     if (prefix) for (const id of PRICED_MODELS) if (id.startsWith(prefix)) ids.add(id);
-    const catalog = CATALOG[provider === "gemini-sub" ? "gemini" : provider];
+    const catalog = lookupProvider(provider === "gemini-sub" ? "gemini" : provider);
     for (const id of Object.keys(catalog?.models ?? {})) ids.add(id);
     for (const model of ids) if (model) choices.push({ provider, model });
   }
@@ -56,7 +56,7 @@ export function modelChoices(current: ModelChoice, live?: AccountModel[]): Model
 
 function parseModel(args: string, current: ModelChoice): ModelChoice {
   const [first, second, extra] = args.split(/\s+/);
-  const named = PROVIDERS.includes(first!);
+  const named = allProviders().includes(first!);
   if (extra || (!named && second)) throw new Error("Use /model [provider] <model> or /model for the picker.");
   const provider = named ? first! : current.provider;
   const model = named ? second ?? defaultModel(provider) : first;
@@ -185,11 +185,24 @@ export async function readChatMessage(chat: Input, handlers: Handlers): Promise<
           chat.activity("This account listed no compatible models. Check the account or choose another provider.");
           if (direct) continue;
         }
-        const next = direct ?? await chat.chooseModel?.(modelChoices(current, live));
+        let pickedDirect = direct;
+        if (pickedDirect && !pickedDirect.model) {
+          if (live && live.length) {
+            const picked = live.length === 1 || !chat.chooseModel
+              ? { provider: pickedDirect.provider, model: live[0]!.model }
+              : await chat.chooseModel(live.map(({ model, label }) => ({ provider: pickedDirect!.provider, model, label })));
+            if (!picked) continue;
+            pickedDirect = { provider: picked.provider, model: picked.model };
+          } else {
+            chat.activity(`Connected ${pickedDirect.provider}. Use /model ${pickedDirect.provider} <model> to choose a model.`);
+            continue;
+          }
+        }
+        const next = pickedDirect ?? await chat.chooseModel?.(modelChoices(current, live));
         if (next === undefined) chat.activity(`Current model is ${current.provider} ${current.model}. Use /model [provider] <model>.`);
         else if (next && (setup || next.provider !== current.provider || next.model !== current.model)) {
           let chosen = { provider: next.provider, model: next.model };
-          const available = !direct && chosen.provider !== current.provider ? await discover(chosen.provider, true) : live;
+          const available = !pickedDirect && chosen.provider !== current.provider ? await discover(chosen.provider, true) : live;
           if (chosen.provider === "chatgpt-sub" && available && !available.some(m => m.model === next.model)) {
             chat.activity(`${next.model} isn't listed for this account.`);
             if (!available.length || !chat.chooseModel) continue;
