@@ -1,5 +1,6 @@
 import type { Message, ModelResponse, Provider, StreamHandlers, ToolCall, ToolDefinition } from "../types.ts";
 import type { CacheTtl } from "../cache-policy.ts";
+import { mergeHeaders } from "./custom.ts";
 import { fetchWithRetry, readSse, type RetryOptions } from "./http.ts";
 
 type Block = Record<string, unknown>;
@@ -50,6 +51,7 @@ export class AnthropicProvider implements Provider {
     private readonly cacheTtl: CacheTtl = "5m",
     /** The provider as Tack names it: claude-api, or a third party that serves the Anthropic format. */
     readonly name: string = "claude-api",
+    private readonly extraHeaders?: Record<string, string>,
   ) {}
 
   async call(systemPrompt: string, messages: Message[], tools: ToolDefinition[], effort?: string, stream?: StreamHandlers): Promise<ModelResponse> {
@@ -76,11 +78,11 @@ export class AnthropicProvider implements Provider {
         `${this.baseUrl.replace(/\/+$/, "")}/v1/messages`,
         () => ({
           method: "POST",
-          headers: {
+          headers: mergeHeaders({
             "content-type": "application/json",
             "anthropic-version": "2023-06-01",
             ...(this.apiKey ? { "x-api-key": this.apiKey } : {}),
-          },
+          }, this.extraHeaders),
           body,
         }),
         { label: this.name === "claude-api" ? "Anthropic" : this.name, ...this.retry },

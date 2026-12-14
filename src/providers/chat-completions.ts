@@ -7,6 +7,7 @@
  * @earendil-works/pi-ai (MIT, Copyright (c) 2026 Earendil Inc.).
  */
 import type { Message, ModelResponse, Provider, ToolCall, ToolDefinition, StreamHandlers } from "../types.ts";
+import { mergeHeaders } from "./custom.ts";
 import { fetchWithRetry, readSse, type RetryOptions } from "./http.ts";
 import { reasoningFields } from "./effort.ts";
 
@@ -136,6 +137,7 @@ export class ChatCompletionsProvider implements Provider {
       apiKey: string;
       maxTokens: number;
       compat?: ChatCompat;
+      headers?: Record<string, string>;
     } & Pick<RetryOptions, "onRetry">,
   ) {}
 
@@ -157,10 +159,10 @@ export class ChatCompletionsProvider implements Provider {
         `${this.opts.baseUrl.replace(/\/+$/, "")}/chat/completions`,
         () => ({
           method: "POST",
-          headers: {
+          headers: mergeHeaders({
             "content-type": "application/json",
             ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
-          },
+          }, this.opts.headers),
           body: payload,
         }),
         { label: this.name, onRetry: this.opts.onRetry },
