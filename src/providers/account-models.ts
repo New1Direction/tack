@@ -151,7 +151,7 @@ export class AccountModels {
       }
       default: {
         const custom = loadCustomProviders()[provider];
-        if (!custom || custom.wire !== "chat") return;
+        if (!custom || custom.wire === "anthropic") return;
         const headers: Record<string, string> = {};
         if (custom.keyEnv) {
           const key = providerKey(custom.keyEnv);

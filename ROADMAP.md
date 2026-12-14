@@ -85,7 +85,7 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 
 ## 5. MCP, dogu-style
 
-**Status:** done. Tested against a mock server; a live check against a published server is still to do. Extensions use the same named-secrets mechanism.
+**Status:** done. Tested against a mock server and verified live against `@modelcontextprotocol/server-everything` via `scripts/live-mcp-check.ts`. Extensions use the same named-secrets mechanism.
 
 - `tack mcp add <name> -- <command>` registers an MCP server in the config directory.
 - Each MCP tool appears to the model as a **command** inside the sandbox, `tack mcp <server> <tool> --json '<args>'`, listed in a short index like skills, rather than as dozens of tool schemas in every request.

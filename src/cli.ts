@@ -26,8 +26,8 @@ import { ExecutionLog, receiptStore } from "./log.ts";
 import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
 import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
 import { createProvider, DEFAULT_MODELS, defaultModel, allProviders } from "./providers/index.ts";
-import { CATALOG, catalogRates } from "./providers/catalog.ts";
-import { providersListing } from "./providers/custom.ts";
+import { CATALOG } from "./providers/catalog.ts";
+import { lookupRatesForProvider, providersListing } from "./providers/custom.ts";
 import { AccountModels } from "./providers/account-models.ts";
 import { effortLevels } from "./providers/effort.ts";
 import { runNote } from "./run-note.ts";
@@ -80,7 +80,7 @@ const USAGE = `Tack
   tack logout chatgpt
   tack verify [--chain-only] <path/to/execution.log.jsonl>
   tack providers [name]          List providers, or one provider's models and prices
-  tack providers add <id> --base-url <url> [--model <m>]... [--wire chat|anthropic] [--key-env NAME | --no-key]
+  tack providers add <id> --base-url <url> [--model <m>]... [--wire chat|anthropic|responses] [--key-env NAME | --no-key] [--price in,out] [--effort l1,l2]
   tack providers remove <id>     Add or remove a persistent custom API provider
   tack runs [--plain]            Browse runs in the workspace (Enter resumes one in a chat); --plain prints a table
   tack ... --on-unknown halt|skip|retry   What recovery does with a bash or MCP call whose outcome is unknown (default halt)
@@ -391,7 +391,7 @@ function modelConfig(values: Values) {
   if (!allProviders().includes(providerName)) throw new Error(`--provider must be one of ${allProviders().join(", ")}`);
   const model = (values.model as string | undefined) ?? defaultModel(providerName);
   if (!model) throw new Error(`--provider ${providerName} needs --model`);
-  const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : catalogRates(providerName, model);
+  const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : lookupRatesForProvider(providerName, model);
   const isSub = providerName === "chatgpt-sub" || providerName === "gemini-sub" || providerName === "claude-sub";
   const ttls = cacheTtlsFor(providerName);
   const cacheTtl = ((values["cache-ttl"] as string | undefined) ?? ttls[0]) as CacheTtl;

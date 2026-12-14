@@ -15,11 +15,24 @@ export const legacyConfigDir = () => resolve(join(configHome(), "minimal-harness
 // Resolve missing leaves and dangling symlinks as well as existing files.
 export function canonical(path: string, depth = 0): string {
   path = resolve(path);
-  if (existsSync(path)) return realpathSync(path);
   if (depth > 80) throw new Error("Too many path components or symbolic links");
-  const st = lstatSync(path, { throwIfNoEntry: false });
+  try {
+    if (existsSync(path)) return realpathSync(path);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES" && code !== "ENOENT") throw e;
+  }
+  let st;
+  try {
+    st = lstatSync(path, { throwIfNoEntry: false });
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EACCES") throw e;
+  }
   if (st?.isSymbolicLink()) return canonical(resolve(dirname(path), readlinkSync(path)), depth + 1);
-  return join(canonical(dirname(path), depth + 1), basename(path));
+  const parent = dirname(path);
+  if (parent === path) return path;
+  return join(canonical(parent, depth + 1), basename(path));
 }
 
 export function within(parent: string, path: string): boolean {

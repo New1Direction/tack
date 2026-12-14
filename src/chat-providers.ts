@@ -5,15 +5,17 @@ import type { ModelChoice } from "./chat-commands.ts";
 import type { ChatView } from "./chat-view.ts";
 import { configDir } from "./paths.ts";
 import { CATALOG, OPENAI_COMPATIBLE } from "./providers/catalog.ts";
-import { loadCustomProviders, lookupProvider } from "./providers/custom.ts";
+import { loadCustomProviders, lookupProvider, parseCustomProvider, saveCustomProviders } from "./providers/custom.ts";
 import { loginChatGPT, readCreds } from "./providers/chatgpt-auth.ts";
 import { resolveClaudeExecutable } from "./providers/claude-cli.ts";
 import { allProviders, defaultModel } from "./providers/index.ts";
-import { listSecrets, setSecret } from "./secrets.ts";
+import { listSecrets, setSecret, storedSecret } from "./secrets.ts";
 
 export interface ProviderChoice { provider: string; title: string; detail: string; ready: boolean; keyEnv?: string }
 export interface SetupOptions { customEndpoint?: boolean; noBrowser?: boolean; port?: number; remember?: boolean }
-type SetupView = Pick<ChatView, "chooseProvider" | "readPrivate" | "activity">;
+type SetupView = Pick<ChatView, "chooseProvider" | "readPrivate" | "readPrompt" | "activity">;
+
+export const ADD_CUSTOM_PROVIDER = "__add_custom__";
 
 const defaultsFile = () => join(configDir(), "chat-default.json");
 const interactiveProviders = () => [...new Set(["chatgpt-sub", "claude-api", "claude-sub", "openai-api", "gemini-sub", "gemini", "openrouter",
@@ -76,14 +78,101 @@ export function saveChatModel({ provider, model }: ModelChoice): void {
   } finally { rmSync(tmp, { force: true }); }
 }
 
+/** Interactive wizard to register a custom OpenAI, Responses, or Anthropic API provider from chat. */
+export async function addProviderInteractive(chat: SetupView, initialId?: string): Promise<ModelChoice | null> {
+  if (!chat.readPrompt) {
+    throw new Error("Adding a provider in chat needs an interactive terminal, or use: tack providers add <id> --base-url <url>");
+  }
+  const rawId = initialId ?? await chat.readPrompt(
+    "Add custom provider · ID",
+    "Lowercase ID (letters, digits, dashes — e.g. refuseless, local-llm, xai)",
+  );
+  if (rawId === null) return null;
+  const id = rawId.trim().toLowerCase();
+  // Validate ID syntax and collisions early before prompting through remaining fields.
+  parseCustomProvider(id, { baseUrl: "https://example.invalid/v1" });
+
+  const baseUrl = await chat.readPrompt(
+    `Add ${id} · Base URL`,
+    "API base URL (e.g. https://api.refuseless.com/v1 or http://127.0.0.1:11434/v1)",
+  );
+  if (baseUrl === null) return null;
+
+  const wireInput = await chat.readPrompt(
+    `Add ${id} · Wire format`,
+    "chat (OpenAI Chat Completions, default), responses (OpenAI Responses), or anthropic",
+    { optional: true },
+  );
+  if (wireInput === null) return null;
+  const wire = wireInput.trim().toLowerCase() || "chat";
+
+  const modelInput = await chat.readPrompt(
+    `Add ${id} · Default model`,
+    "Model ID (optional — press Enter to query /models when choosing)",
+    { optional: true },
+  );
+  if (modelInput === null) return null;
+
+  const fallbackKeyEnv = `${id.toUpperCase().replaceAll("-", "_")}_API_KEY`;
+  const keyInput = await chat.readPrompt(
+    `Add ${id} · API key variable`,
+    `Env/secret name (Enter for ${fallbackKeyEnv}, or type none for a keyless local endpoint)`,
+    { optional: true },
+  );
+  if (keyInput === null) return null;
+  const keyTrim = keyInput.trim();
+  const keyEnv = keyTrim === "" ? fallbackKeyEnv : /^(none|no-key)$/i.test(keyTrim) ? "" : keyTrim;
+
+  const priceInput = await chat.readPrompt(
+    `Add ${id} · Price per 1M tokens (optional)`,
+    "USD as in,out[,cacheRead[,cacheWrite]] (e.g. 1,3), or press Enter to skip",
+    { optional: true },
+  );
+  if (priceInput === null) return null;
+
+  const cfg = parseCustomProvider(id, {
+    baseUrl: baseUrl.trim(),
+    wire,
+    keyEnv,
+    models: modelInput.trim() ? [modelInput.trim()] : [],
+    ...(priceInput.trim() ? { cost: priceInput.trim() } : {}),
+  });
+  saveCustomProviders({ ...loadCustomProviders(), [id]: cfg });
+  chat.activity(`Added custom provider ${id} (${cfg.baseUrl}, wire ${cfg.wire}).`);
+
+  if (cfg.keyEnv && !process.env[cfg.keyEnv] && !storedSecret(cfg.keyEnv)) {
+    if (!chat.readPrivate) throw new Error(`Save its API key with: tack secret set ${cfg.keyEnv}`);
+    const secret = await chat.readPrivate(
+      `${cfg.name} · ${cfg.keyEnv}`,
+      "Paste your API key and press Enter to save it in Tack’s private secret store.",
+    );
+    if (secret === null) {
+      chat.activity(`Saved ${id}. Run /login ${id} later to add ${cfg.keyEnv}.`);
+      return null;
+    }
+    if (!secret.trim() || /[\x00-\x20\x7f]/.test(secret.trim())) throw new Error("Enter a single API key without spaces.");
+    setSecret(cfg.keyEnv, secret.trim());
+    chat.activity("API key saved.");
+  }
+
+  return { provider: id, model: cfg.models[0] ?? "" };
+}
+
 /** Credentials are entered separately from chat. Only a provider and model go back to the run. */
 export async function setupProvider(chat: SetupView, args: string, login: boolean, current: ModelChoice,
   options: SetupOptions): Promise<ModelChoice | null> {
   if (options.customEndpoint) throw new Error("Start Tack without --base-url to change providers.");
+  if (!login && (args === "add" || args.startsWith("add "))) {
+    return addProviderInteractive(chat, args.slice(3).trim() || undefined);
+  }
   const choices = providerChoices(login);
+  const pickerChoices = !login && chat.readPrompt
+    ? [...choices, { provider: ADD_CUSTOM_PROVIDER, title: "+ Add custom API provider", detail: "OpenAI, Responses or Anthropic endpoint", ready: true }]
+    : choices;
   const id = args === "chatgpt" ? "chatgpt-sub" : args === "claude" ? "claude-api" : args === "claude-code" ? "claude-sub" : args === "openai" ? "openai-api" : args;
-  const provider = id || await chat.chooseProvider?.(choices, login);
+  const provider = id || await chat.chooseProvider?.(pickerChoices, login);
   if (!provider) return null;
+  if (provider === ADD_CUSTOM_PROVIDER) return addProviderInteractive(chat);
   if (provider === OPENAI_COMPATIBLE) throw new Error("Custom endpoints require --provider openai-compatible, --base-url and --model.");
   const choice = choices.find(c => c.provider === provider);
   if (!choice) throw new Error("Choose a provider with /provider. Enter API keys only in the hidden prompt.");

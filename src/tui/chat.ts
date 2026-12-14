@@ -128,7 +128,7 @@ export class TuiChat implements ChatView {
   private commandList: ChatCommand[] = [];
   private provider?: string;
   private picker?: { kind: PickerKind; choices: Choice[]; done: (choice: Choice | null) => void };
-  private privateInput?: { title: string; hint: string; value: string; done: (text: string | null) => void };
+  private privateInput?: { title: string; hint: string; value: string; hidden: boolean; optional?: boolean; done: (text: string | null) => void };
   private menuStart = 0;
   private menuCount = 0;
   private draft?: string;
@@ -280,8 +280,23 @@ export class TuiChat implements ChatView {
         this.refresh();
         resolve(text);
       };
-      this.privateInput = { title, hint, value: "", done };
+      this.privateInput = { title, hint, value: "", hidden: true, done };
       signal?.addEventListener("abort", cancel, { once: true });
+      this.refresh();
+    });
+  }
+
+  /** Prompts inline for non-secret setup values (provider ID, base URL, model, price). */
+  readPrompt(title: string, hint: string, opts?: { optional?: boolean }): Promise<string | null> {
+    if (this.closed) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const done = (text: string | null) => {
+        this.privateInput = undefined;
+        this.raw.last = "";
+        this.refresh();
+        resolve(text);
+      };
+      this.privateInput = { title, hint, value: "", hidden: false, optional: opts?.optional, done };
       this.refresh();
     });
   }
@@ -588,7 +603,7 @@ export class TuiChat implements ChatView {
       if (isKeyRelease(data)) return { consume: true };
       if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) input.done(null);
       else if (matchesKey(data, "enter")) {
-        if (input.value.trim()) input.done(input.value.trim());
+        if (input.value.trim() || input.optional) input.done(input.value.trim());
       } else if (matchesKey(data, "backspace")) input.value = input.value.slice(0, -1);
       else if (matchesKey(data, "ctrl+u")) input.value = "";
       else {
@@ -805,9 +820,12 @@ export class TuiChat implements ChatView {
     }
     if (this.privateInput) {
       this.ticking(0);
-      const { title, hint, value } = this.privateInput;
-      return [accentBold(title), ...wrapTextWithAnsi(sanitize(hint), Math.max(1, width - 4)).map(muted),
-        value ? "●●●●●●●●" : muted("Input hidden")].map(l => truncateToWidth("  " + l, width));
+      const { title, hint, value, hidden, optional } = this.privateInput;
+      const shown = value
+        ? (hidden ? "●●●●●●●●" : sanitize(value))
+        : muted(hidden ? "Input hidden" : optional ? "Optional · press Enter to skip" : "Type value and press Enter");
+      return [accentBold(title), ...wrapTextWithAnsi(sanitize(hint), Math.max(1, width - 4)).map(muted), shown]
+        .map(l => truncateToWidth("  " + l, width));
     }
     const menu = this.menu();
     if (menu) {
@@ -848,7 +866,12 @@ export class TuiChat implements ChatView {
 
   private footer(width: number): string {
     this.footerTargets = [];
-    if (this.privateInput) return muted(truncateToWidth(" Input hidden  ·  Enter confirm  ·  Ctrl+U clear  ·  Esc cancel", width));
+    if (this.privateInput) {
+      const hint = this.privateInput.hidden
+        ? " Input hidden  ·  Enter confirm  ·  Ctrl+U clear  ·  Esc cancel"
+        : " Enter confirm  ·  Ctrl+U clear  ·  Esc cancel";
+      return muted(truncateToWidth(hint, width));
+    }
     if (this.picker?.kind === "project") return muted(truncateToWidth(" ↑↓ select · Enter choose · Esc cancel · Backspace up", width));
     if (this.menu()) return muted(truncateToWidth(this.picker || this.matchingHistory || this.mention()
       ? " ↑↓ select · Enter choose · Esc cancel"

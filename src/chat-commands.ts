@@ -65,7 +65,7 @@ function parseModel(args: string, current: ModelChoice): ModelChoice {
 }
 
 type Input = Pick<ChatView, "read" | "activity" | "commands" | "chooseModel" | "chooseEffort" | "setModel"
-  | "local" | "chooseProvider" | "chooseWorkspace" | "readPrivate" | "restoreDraft">;
+  | "local" | "chooseProvider" | "chooseWorkspace" | "readPrivate" | "readPrompt" | "restoreDraft">;
 interface Handlers {
   current: ModelChoice;
   showProviderPicker?: boolean;

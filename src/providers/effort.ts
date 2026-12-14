@@ -1,5 +1,6 @@
 import type { ChatCompat } from "./chat-completions.ts";
 import { catalogModel } from "./catalog.ts";
+import { loadCustomProviders } from "./custom.ts";
 import data from "./efforts.json" with { type: "json" };
 
 // Generated from pi-ai by scripts/sync-efforts.ts. These are provider-native values.
@@ -26,6 +27,8 @@ export function effortLevels(provider: string, model: string): string[] {
     return model === "abliterated-model-large-v2" ? ["low", "medium", "high", "xhigh", "max"] : ["none", "low", "medium", "high", "xhigh", "max"];
   }
   if (id === "deepseek") return model.includes("pro") ? ["off", "high", "max"] : ["off", "low", "high", "max"];
+  const customEfforts = loadCustomProviders()[id]?.efforts;
+  if (customEfforts?.length) return [...customEfforts];
   if (id === "openai-api" || model.startsWith("openai/")) {
     const base = model.replace(/^openai\//, "").replace(/-\d{4}-\d\d-\d\d$/, "");
     if (base === "gpt-6.3-astra") return full;
@@ -53,7 +56,7 @@ export function geminiThinking(model: string, effort: string) {
 export function reasoningFields(provider: string, model: string, compat: ChatCompat, effort?: string): Record<string, unknown> {
   if (!effort || catalogModel(provider, model)?.reasoning === false) return {};
   const enabled = !["none", "off"].includes(effort);
-  const level = compat.supportsReasoningEffort !== false && effort !== "on" ? { reasoning_effort: effort } : {};
+  const level = compat.supportsReasoningEffort !== false && !["on", "off"].includes(effort) ? { reasoning_effort: effort } : {};
   if (provider === "openrouter") return { reasoning: { effort } };
   if (provider === "together") return { reasoning: { enabled } };
   if (provider === "baseten" && (model.startsWith("nvidia/") || model === "zai-org/GLM-5.2")) {
@@ -65,5 +68,6 @@ export function reasoningFields(provider: string, model: string, compat: ChatCom
     return enabled ? { thinking: { type: "enabled", ...(zai ? { clear_thinking: false } : {}) }, ...level }
       : { thinking: { type: "disabled" } };
   }
+  if (effort === "on" || effort === "off") return { reasoning: { enabled } };
   return level;
 }

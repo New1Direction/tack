@@ -20,7 +20,7 @@ import { join, relative } from "node:path";
 import { configDir } from "./paths.ts";
 import { readSecrets, SECRET_NAME_RE } from "./secrets.ts";
 import { runProcess } from "./proc.ts";
-import { scratchDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
+import { cacheEnv, scratchDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolDefinition } from "./types.ts";
 
 export interface ExtensionTool { name: string; description: string; input_schema: Record<string, unknown> }
@@ -115,6 +115,7 @@ export function isolatedSpec(run: SandboxSpec, network: boolean): SandboxSpec {
 /** A clean environment: no API keys, no Tack variables, nothing from the person's shell but PATH, HOME and locale; plus its own secrets. */
 export function isolatedEnv(spec: SandboxSpec, extra: Record<string, string>): NodeJS.ProcessEnv {
   return {
+    ...cacheEnv(spec),
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME, LANG: process.env.LANG ?? "C.UTF-8",
     TMPDIR: scratchDir(spec), TACK_WORKSPACE: spec.workspace, ...extra,
   };

@@ -116,6 +116,15 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
   if (custom.wire === "anthropic") {
     return new AnthropicProvider(model, key ?? "", maxTokens, { onRetry: opts.onRetry }, opts.baseUrl ?? custom.baseUrl, "5m", name);
   }
+  if (custom.wire === "responses") {
+    return new ResponsesProvider(
+      name,
+      model,
+      { token: async () => key ?? "" },
+      { onRetry: opts.onRetry, cacheKey: opts.runId, cacheTtl: opts.cacheTtl },
+      opts.baseUrl ?? custom.baseUrl,
+    );
+  }
   return new ChatCompletionsProvider(name, model, {
     baseUrl: opts.baseUrl ?? custom.baseUrl,
     apiKey: key ?? "",
