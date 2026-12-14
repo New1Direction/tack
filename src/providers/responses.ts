@@ -148,18 +148,21 @@ export class ResponsesProvider implements Provider {
       let resp: Response;
       try {
         resp = await fetchWithRetry(
-          `${this.baseUrl}/responses`,
-          async () => ({
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: `Bearer ${await this.auth.token()}`,
-              // Same key as prompt_cache_key: routes every turn of one run to the same cache.
-              "session-id": this.opts.cacheKey,
-              "x-client-request-id": this.opts.cacheKey,
-            },
-            body,
-          }),
+          `${this.baseUrl.replace(/\/+$/, "")}/responses`,
+          async () => {
+            const tok = await this.auth.token();
+            return {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                ...(tok ? { authorization: `Bearer ${tok}` } : {}),
+                // Same key as prompt_cache_key: routes every turn of one run to the same cache.
+                "session-id": this.opts.cacheKey,
+                "x-client-request-id": this.opts.cacheKey,
+              },
+              body,
+            };
+          },
           { label: this.name, onRetry: this.opts.onRetry },
         );
       } catch (e) {

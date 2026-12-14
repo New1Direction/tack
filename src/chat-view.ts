@@ -23,6 +23,7 @@ export interface ChatView {
   commands?(commands: ChatCommand[]): void;
   chooseProvider?(choices: ProviderChoice[], login: boolean): Promise<string | null>;
   readPrivate?(title: string, hint: string, signal?: AbortSignal): Promise<string | null>;
+  readPrompt?(title: string, hint: string, opts?: { optional?: boolean }): Promise<string | null>;
   restoreDraft?(text: string): void;
   chooseModel?(choices: ModelChoice[]): Promise<ModelChoice | null>;
   chooseEffort?(levels: string[], current: string): Promise<string | null>;

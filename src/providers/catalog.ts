@@ -10,7 +10,7 @@ import type { Rates } from "../pricing.ts";
 import data from "./catalog.json" with { type: "json" };
 import type { ChatCompat } from "./chat-completions.ts";
 
-export type Wire = "chat" | "anthropic" | "gemini";
+export type Wire = "chat" | "anthropic" | "gemini" | "responses";
 
 export interface CatalogModel {
   /** Default "chat". */

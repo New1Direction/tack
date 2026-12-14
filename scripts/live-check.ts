@@ -22,6 +22,9 @@ export interface Check { id: string; provider: string; model: string; why: strin
 
 export const CHECKS: readonly Check[] = [
   { id: "deepseek", provider: "deepseek", model: "deepseek-v4-pro", why: "Chat Completions with a stored key: proves this script end to end" },
+  { id: "deepseek-flash", provider: "deepseek", model: "deepseek-flash", why: "DeepSeek V4.1 Flash over Chat Completions (1M context, thinking + vision)" },
+  { id: "abliteration", provider: "abliteration", model: "abliterated-model-large-v2", why: "Abliteration AI Large V2 over Chat Completions (1M context, reasoning_effort)" },
+  { id: "abliteration-flash", provider: "abliteration", model: "abliterated-model-large-flash", why: "Abliteration AI Large Flash over Chat Completions (1M context, vision)" },
   { id: "gemini", provider: "gemini", model: "gemini-3.1-pro-preview", why: "native Gemini API: functionCall, thought signatures, implicit cache" },
   { id: "openrouter", provider: "openrouter", model: "~anthropic/claude-sonnet-latest", why: "OpenRouter over Chat Completions (the default model)" },
   { id: "openrouter-anthropic", provider: "openrouter", model: "anthropic/claude-sonnet-5.5", why: "OpenRouter over the Anthropic Messages format" },
@@ -41,7 +44,8 @@ interface Result { id: string; status: "pass" | "fail" | "skipped"; detail: stri
 
 async function runCheck(c: Check): Promise<Result> {
   const keyEnv = CATALOG[c.provider]!.keyEnv;
-  const key = process.env[keyEnv] ?? storedSecret(keyEnv);
+  const key = process.env[keyEnv] ?? storedSecret(keyEnv)
+    ?? (c.provider === "abliteration" ? (process.env.ABLIT_KEY ?? storedSecret("ABLIT_KEY")) : undefined);
   if (!key) return { id: c.id, status: "skipped", detail: `no ${keyEnv} (store it with: tack secret set ${keyEnv})` };
   const ws = mkdtempSync(join(tmpdir(), `tack-live-${c.id}-`));
   const token = `tack-live-${randomBytes(6).toString("hex")}`;

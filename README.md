@@ -30,7 +30,7 @@ Try asking **“Run the tests and tell me what they cover.”**
 
 Use `/login` to connect an account, `/provider` to switch providers, `/model` to choose a model, and `/effort` to adjust reasoning. Type `/` for all commands.
 
-[Standalone binaries](https://github.com/New1Direction/tack/releases) are available for macOS and Linux on arm64 and x64. If you use v0.8.0, run `tack login chatgpt` and then `tack --provider chatgpt-sub` for ChatGPT. The in-chat picker for provider setup is available on `main`.
+[Standalone binaries](https://github.com/New1Direction/tack/releases) are available for macOS and Linux on arm64 and x64.
 
 ## Running a task
 

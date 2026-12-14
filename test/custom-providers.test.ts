@@ -1,8 +1,9 @@
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import type { Terminal } from "@earendil-works/pi-tui";
 import { modelChoices, readChatMessage } from "../src/chat-commands.ts";
-import { providerChoices, savedChatModel, saveChatModel } from "../src/chat-providers.ts";
+import { ADD_CUSTOM_PROVIDER, providerChoices, savedChatModel, saveChatModel } from "../src/chat-providers.ts";
 import { contextBudget } from "../src/context-window.ts";
 import { ExecutionLog } from "../src/log.ts";
 import { AccountModels } from "../src/providers/account-models.ts";
@@ -18,9 +19,10 @@ import { effortLevels, reasoningFields } from "../src/providers/effort.ts";
 import { allProviders, createProvider, defaultModel, PROVIDERS, providerKey } from "../src/providers/index.ts";
 import { removeSecret, setSecret } from "../src/secrets.ts";
 import { ToolRuntime } from "../src/tools.ts";
+import { TuiChat } from "../src/tui/chat.ts";
 import { outcomeOf, readLog, runCli, tmpWorkspace } from "./helpers.ts";
 import { fixtureSandbox } from "./host.ts";
-import { anthropicServer, chatServer } from "./mock-apis.ts";
+import { anthropicServer, chatServer, responsesServer } from "./mock-apis.ts";
 import { serveMock } from "./mock-transport.ts";
 
 const cli = (args: string[], env: Record<string, string>, cwd: string) =>
@@ -421,5 +423,141 @@ test("custom provider validation and security boundaries reject unsafe inputs", 
   } finally {
     if (prevLog === undefined) delete process.env.TACK_LOG;
     else process.env.TACK_LOG = prevLog;
+  }
+});
+
+test("custom --wire responses provider with --price and --effort runs e2e, discovers /models, and tracks cost", async () => {
+  const api = responsesServer({
+    token: (auth) => auth === "Bearer test-key",
+    script: (body) => {
+      const hasResult = (body.input as Array<{ type?: string }>).some((it) => it.type === "function_call_output");
+      if (!hasResult) {
+        return [
+          { type: "message", content: [{ type: "output_text", text: "Checking." }] },
+          { type: "function_call", call_id: "r1", name: "bash", arguments: '{"command":"echo resp-ok"}' },
+        ];
+      }
+      return [{ type: "message", content: [{ type: "output_text", text: "Responses custom ok." }] }];
+    },
+  });
+  stops.push(api.stop);
+
+  const ws = tmpWorkspace("tack-custom-resp-");
+  const code = providersCli([
+    "add", "resp-custom",
+    "--base-url", api.url,
+    "--wire", "responses",
+    "--model", "ablit-resp-1",
+    "--key-env", "CUSTOM_TEST_KEY",
+    "--price", "2,6,0.2,2",
+    "--effort", "low,high,max",
+  ]);
+  expect(code).toBe(0);
+  expect(effortLevels("resp-custom", "ablit-resp-1")).toEqual(["low", "high", "max"]);
+  expect(providersListing("resp-custom")).toContain("effort low,high,max");
+  expect(providersListing("resp-custom")).toContain("2/6");
+
+  globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+    expect(String(url)).toBe(`${api.url}/models`);
+    expect((init?.headers as Record<string, string>)?.authorization).toBe("Bearer test-key");
+    return Response.json({ data: [{ id: "ablit-resp-1" }, { id: "ablit-resp-2" }] });
+  }) as unknown as typeof fetch;
+  process.env.CUSTOM_TEST_KEY = "test-key";
+  const listed = await new AccountModels(false).list("resp-custom", true);
+  expect(listed?.map((m) => m.model)).toEqual(["ablit-resp-1", "ablit-resp-2"]);
+  globalThis.fetch = savedFetch;
+
+  const r = await cli(
+    [...fixtureSandbox, "--provider", "resp-custom", "--effort", "high", "--json", "-w", ws, "go"],
+    { CUSTOM_TEST_KEY: "test-key" },
+    ws,
+  );
+  expect(api.rec.errors).toEqual([]);
+  expect(api.rec.unauthorized).toBe(0);
+  expect(r.code).toBe(0);
+  const outcome = outcomeOf(r);
+  expect(outcome).toMatchObject({ reason: "completed", result: "Responses custom ok.", log_intact: true });
+  expect(outcome.cost_usd).toBeGreaterThan(0);
+  expect(api.rec.bodies[0]!.reasoning).toEqual({ effort: "high" });
+}, 60_000);
+
+test("in-chat /provider add wizard configures custom provider + hidden key, and TuiChat.readPrompt skips Input hidden", async () => {
+  const pickerSeen: string[] = [];
+  const prompts: Array<[string, boolean | undefined]> = [];
+  const privates: string[] = [];
+  const selected: string[] = [];
+  const activities: string[] = [];
+  const wizardAnswers = ["https://ablit-wiz.example/v1", "chat", "wiz-70b", "CUSTOM_TEST_KEY", "1,3"];
+  const input = ["/provider", "/exit"];
+
+  await readChatMessage({
+    read: async () => input.shift() ?? null,
+    activity: (s) => activities.push(s),
+    chooseProvider: async (choices) => {
+      pickerSeen.push(...choices.map((c) => c.provider));
+      expect(choices[0]!.provider).toBe("chatgpt-sub");
+      expect(choices.at(-1)!.provider).toBe(ADD_CUSTOM_PROVIDER);
+      return ADD_CUSTOM_PROVIDER;
+    },
+    readPrompt: async (title, _hint, opts) => {
+      prompts.push([title, opts?.optional]);
+      if (title.includes("ID")) return "my-wiz";
+      return wizardAnswers.shift() ?? null;
+    },
+    readPrivate: async (title) => {
+      privates.push(title);
+      return "wiz-secret-value";
+    },
+  }, {
+    current: { provider: "chatgpt-sub", model: "gpt-6.2-sol" },
+    setup: {},
+    select: (next) => { selected.push(`${next.provider}:${next.model}`); return ""; },
+    sandbox: () => "",
+  });
+
+  expect(pickerSeen).toContain(ADD_CUSTOM_PROVIDER);
+  expect(prompts.map(([t]) => t)).toEqual([
+    "Add custom provider · ID",
+    "Add my-wiz · Base URL",
+    "Add my-wiz · Wire format",
+    "Add my-wiz · Default model",
+    "Add my-wiz · API key variable",
+    "Add my-wiz · Price per 1M tokens (optional)",
+  ]);
+  expect(privates).toEqual(["my-wiz · CUSTOM_TEST_KEY"]);
+  expect(providerKey("CUSTOM_TEST_KEY")).toBe("wiz-secret-value");
+  expect(selected).toEqual(["my-wiz:wiz-70b"]);
+  expect(loadCustomProviders()["my-wiz"]).toMatchObject({
+    baseUrl: "https://ablit-wiz.example/v1",
+    wire: "chat",
+    models: ["wiz-70b"],
+    cost: { in: 1, out: 3 },
+  });
+  expect(activities.join("\n")).toContain("Switched to my-wiz · wiz-70b.");
+
+  // Verify TuiChat.readPrompt renders optional non-hidden hint without exposing "Input hidden".
+  let rendered = "";
+  const terminal = new Proxy({} as Record<string | symbol, unknown>, {
+    get(_, key) {
+      if (key === "write") return (data: string) => { rendered += data; };
+      if (key === "columns") return 100;
+      if (key === "rows") return 30;
+      if (key === "kittyProtocolActive") return false;
+      if (key === "drainInput") return async () => {};
+      return () => {};
+    },
+  }) as unknown as Terminal;
+  const chat = new TuiChat("/tmp/ws", "test-model", undefined, terminal);
+  try {
+    const pending = chat.readPrompt("Add custom · Wire", "chat or anthropic", { optional: true });
+    await Bun.sleep(40);
+    expect(rendered).toContain("Add custom · Wire");
+    expect(rendered).toContain("Optional");
+    expect(rendered).not.toContain("Input hidden");
+    // Cancel via Esc resolves cleanly to null.
+    (chat as unknown as { onInput: (data: string) => void }).onInput("\x1b");
+    expect(await pending).toBeNull();
+  } finally {
+    chat.close();
   }
 });

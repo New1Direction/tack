@@ -1,10 +1,23 @@
 # Changelog
 
-## Unreleased
+## v0.9.0
+
+### Added
 
 - **Claude Code plan** (`--provider claude-sub`) runs the official Claude Code CLI with your existing `claude auth login` sign-in. Tack never reads or copies your Claude credentials and strips API-key environment variables so it never falls back to API billing. The CLI runs in a private, empty directory with its own tools, setting sources, hooks, skills, auto-memory and auto-compaction disabled, and routes tool calls through Tack's sandbox and sealed execution log via an in-band MCP server.
-- Start `tack` from your home directory to chat in `~/.tack/scratch`. Use `/cd <folder>` to switch to a project in a fresh chat.
-- Run `tack` to choose a provider, sign in with ChatGPT or add an API key in a hidden prompt. Use `/provider` and `/login` inside chat. Tack remembers the selected provider and model for future interactive sessions.
+- **First-launch provider setup & in-chat `/provider add` wizard**: Run `tack` to choose a provider, sign in with ChatGPT or add an API key in a hidden prompt. Use `/provider`, `/login`, or `/provider add` inside chat to register custom endpoints without leaving your session; Tack remembers the selected provider and model for future interactive runs.
+- **Scratch workspace & project switching**: Start `tack` from your home directory to chat in `~/.tack/scratch`, and use `/cd <folder>` to switch into a project in a fresh chat.
+- **Abliteration AI & DeepSeek live discovery**: Built-in `abliteration` provider (`ABLITERATION_API_KEY` or `ABLIT_KEY`) and live `/models` discovery + forward-compatible thinking/reasoning defaults for DeepSeek endpoints.
+- **Persistent custom API providers**: `tack providers add <id> --base-url <url>` (and `tack providers remove <id>`) supports Chat Completions (`chat`), Anthropic Messages (`anthropic`), and OpenAI Responses (`responses`) wires, `--model`, `--no-key`, `--context-window`, `--max-tokens`, `--price`, and `--effort`, storing configs privately in `~/.config/tack/providers.json` and keeping custom keys out of tool sandboxes.
+- **Live MCP smoke check**: Added `scripts/live-mcp-check.ts` alongside expanded DeepSeek and Abliteration AI checks in `scripts/live-check.ts`.
+
+### Improved
+
+- Better terminal text selection, project switching, live activity status feedback, and persistent runtime speedups: persistent sandboxed file worker, lazy CLI dispatch, pruning `glob` / `bwrap` workspace scans, parallel contiguous read-only tool batches, event-driven `fs.watch` MCP IPC with adaptive backoff, 33 ms coalesced TUI streaming, bounded transcript image caching, and faster regex pre-filters for secret redaction.
+
+### Fixed
+
+- Avoided macOS TCC `EPERM` failures in `canonical()` when resolving protected credential paths (`~/Library/Cookies`), and routed package cache variables (`cacheEnv`) into isolated MCP server and extension sandboxes.
 
 ## v0.8.0
 
