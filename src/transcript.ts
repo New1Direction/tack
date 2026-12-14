@@ -3,6 +3,7 @@ import { runNoteId } from "./run-note.ts";
 import { reasoningChars } from "./thinking.ts";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { canonical } from "./paths.ts";
 import { checkPath, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import { appendTranscript, readTranscript, replaceTranscript, withTranscriptLock } from "./transcript-file.ts";
 import { extname, resolve } from "node:path";
@@ -107,7 +108,13 @@ export class Transcript {
   private readonly task: string;
   private readonly workspace: string;
   private readonly providerOutputs = new Map<string, ProviderOutput>();
+  private readonly imageCache = new Map<string, {
+    dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number;
+    mediaType: ImageMediaType; sandboxMode: string; base64: string;
+  }>();
   private requestPrefix = "";
+  /** Number of uncached image reads performed during this Transcript's lifetime. */
+  imageReads = 0;
 
   /** `restore` is a checkpoint's text: the transcript is put back to exactly that instead of being created. */
   constructor(path: string, task: string, workspace: string, private readonly sandbox?: SandboxSpec, restore?: string) {
@@ -351,13 +358,7 @@ export class Transcript {
   }
 
   private loadImage(rawPath: string): ImagePart | { type: "text"; text: string } {
-    const part = this.readImage(rawPath);
-    if (part.type !== "image") return part;
-    // Only real images of the named type: the extension alone proves nothing.
-    if (sniffImage(Buffer.from(part.base64, "base64")) !== part.mediaType) {
-      return { type: "text", text: `[image not shown: ${rawPath} is not a ${part.mediaType} file]` };
-    }
-    return part;
+    return this.readImage(rawPath);
   }
 
   /** Reads under the same rules as the read tool: private Tack state is refused, and with the sandbox on the read goes through it. */
@@ -365,23 +366,49 @@ export class Transcript {
     const full = resolve(this.workspace, rawPath);
     const mediaType = MIME[extname(full).toLowerCase()];
     if (!mediaType) return { type: "text", text: `[image not shown: ${rawPath} is not png/jpeg/webp/gif]` };
-    let size: number;
+    let checked: string;
+    let st: ReturnType<typeof statSync>;
     try {
-      if (this.sandbox) checkPath(this.sandbox, full);
-      size = statSync(full).size;
+      checked = this.sandbox ? checkPath(this.sandbox, full) : canonical(full);
+      st = statSync(checked);
     } catch {
       return { type: "text", text: `[image not shown: ${rawPath} not found]` };
     }
+    const size = st.size;
     if (size > MAX_IMAGE_BYTES) {
       return { type: "text", text: `[image not shown: ${rawPath} is ${size} bytes; limit is ${MAX_IMAGE_BYTES}. Downscale it first.]` };
     }
+    const sandboxMode = this.sandbox?.mode ?? "none";
+    const cached = this.imageCache.get(checked);
+    if (cached && cached.dev === st.dev && cached.ino === st.ino && cached.size === size
+        && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs
+        && cached.mediaType === mediaType && cached.sandboxMode === sandboxMode) {
+      return { type: "image", mediaType, base64: cached.base64, path: full };
+    }
+    let raw: Buffer;
     if (this.sandbox && this.sandbox.mode !== "none") {
       const [cmd, ...args] = wrapCommand(this.sandbox, ["/bin/cat", full]);
       const proc = spawnSync(cmd!, args, { maxBuffer: MAX_IMAGE_BYTES, timeout: 3000 });
       if (proc.status !== 0 || proc.error) return { type: "text", text: `[image not shown: ${rawPath} inaccessible]` };
-      return { type: "image", mediaType, base64: proc.stdout.toString("base64"), path: full };
+      raw = proc.stdout;
+    } else {
+      raw = readFileSync(checked);
     }
-    return { type: "image", mediaType, base64: readFileSync(full).toString("base64"), path: full };
+    this.imageReads++;
+    // Only real images of the named type: the extension alone proves nothing.
+    if (sniffImage(raw) !== mediaType) {
+      return { type: "text", text: `[image not shown: ${rawPath} is not a ${mediaType} file]` };
+    }
+    const base64 = raw.toString("base64");
+    if (this.imageCache.size >= 64) {
+      const oldest = this.imageCache.keys().next().value;
+      if (oldest !== undefined) this.imageCache.delete(oldest);
+    }
+    this.imageCache.set(checked, {
+      dev: st.dev, ino: st.ino, size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs,
+      mediaType, sandboxMode, base64,
+    });
+    return { type: "image", mediaType, base64, path: full };
   }
 }
 

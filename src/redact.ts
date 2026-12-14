@@ -19,38 +19,61 @@ interface Pattern {
   re: RegExp;
   /** Capture group holding the secret (0 = whole match). */
   group: number;
+  pre?: (text: string) => boolean;
   check?: (secret: string) => boolean;
 }
 
 const mixed = (v: string) => /\d/.test(v) && /[A-Za-z]/.test(v);
 
+function hasUrlPasswordCandidate(text: string): boolean {
+  let idx = 0;
+  while ((idx = text.indexOf("://", idx)) !== -1) {
+    const after = idx + 3;
+    let colonAt = -1;
+    for (let j = after; j < text.length; j++) {
+      const c = text.charCodeAt(j);
+      if (c === 47 || c <= 32 || (c >= 128 && /\s/.test(text[j]!))) break;
+      if (c === 58 && colonAt === -1) colonAt = j;
+      else if (c === 64) {
+        if (colonAt > after && j - colonAt - 1 >= 3) return true;
+        break;
+      }
+    }
+    idx = after;
+  }
+  return false;
+}
+
 const PATTERNS: readonly Pattern[] = [
-  { kind: "private_key_pem", group: 0,
+  { kind: "private_key_pem", group: 0, pre: (s) => s.includes("-----BEGIN "),
     re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gd },
-  { kind: "anthropic_api_key", group: 0, re: /\bsk-ant-[A-Za-z0-9_-]{20,}/gd },
-  { kind: "openai_api_key", group: 0, re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/gd, check: mixed },
-  { kind: "aws_access_key_id", group: 0, re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gd },
-  { kind: "github_token", group: 0, re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})/gd },
-  { kind: "slack_token", group: 0, re: /\bxox[baprs]-[A-Za-z0-9-]{10,}/gd },
-  { kind: "google_api_key", group: 0, re: /\bAIza[0-9A-Za-z_-]{35}/gd },
-  { kind: "stripe_secret_key", group: 0, re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/gd },
-  { kind: "huggingface_token", group: 0, re: /\bhf_[A-Za-z0-9]{30,}/gd },
-  { kind: "npm_token", group: 0, re: /\bnpm_[A-Za-z0-9]{36}\b/gd },
-  { kind: "telegram_bot_token", group: 0, re: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/gd },
-  { kind: "jwt", group: 0, re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/gd },
-  { kind: "bearer_token", group: 1, re: /\bBearer\s+([A-Za-z0-9_\-.=+/]{20,})/gid, check: mixed },
+  { kind: "anthropic_api_key", group: 0, pre: (s) => s.includes("sk-ant-"), re: /\bsk-ant-[A-Za-z0-9_-]{20,}/gd },
+  { kind: "openai_api_key", group: 0, pre: (s) => s.includes("sk-"), re: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/gd, check: mixed },
+  { kind: "aws_access_key_id", group: 0, pre: (s) => s.includes("AKIA") || s.includes("ASIA"), re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gd },
+  { kind: "github_token", group: 0,
+    pre: (s) => s.includes("github_pat_") || (s.includes("gh") && (s.includes("ghp_") || s.includes("gho_") || s.includes("ghu_") || s.includes("ghs_") || s.includes("ghr_"))),
+    re: /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})/gd },
+  { kind: "slack_token", group: 0, pre: (s) => s.includes("xox"), re: /\bxox[baprs]-[A-Za-z0-9-]{10,}/gd },
+  { kind: "google_api_key", group: 0, pre: (s) => s.includes("AIza"), re: /\bAIza[0-9A-Za-z_-]{35}/gd },
+  { kind: "stripe_secret_key", group: 0, pre: (s) => s.includes("_live_") || s.includes("_test_"), re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/gd },
+  { kind: "huggingface_token", group: 0, pre: (s) => s.includes("hf_"), re: /\bhf_[A-Za-z0-9]{30,}/gd },
+  { kind: "npm_token", group: 0, pre: (s) => s.includes("npm_"), re: /\bnpm_[A-Za-z0-9]{36}\b/gd },
+  { kind: "telegram_bot_token", group: 0, pre: (s) => s.includes(":AA"), re: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/gd },
+  { kind: "jwt", group: 0, pre: (s) => s.includes("eyJ"), re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/gd },
+  { kind: "bearer_token", group: 1, pre: (s) => s.length >= 27, re: /\bBearer\s+([A-Za-z0-9_\-.=+/]{20,})/gid, check: mixed },
   // Scan a possible scheme once, even in a long unbroken model response. A prefix of
   // digits or punctuation may precede its first letter. Only the password is replaced.
-  { kind: "url_password", group: 1, re: /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:([^@\s/]{3,})@/gd },
-  { kind: "hex_private_key", group: 1,
+  { kind: "url_password", group: 1, pre: hasUrlPasswordCandidate, re: /(?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:([^@\s/]{3,})@/gd },
+  { kind: "hex_private_key", group: 1, pre: (s) => s.length >= 72 && (s.includes(":") || s.includes("=")),
     re: /(?:private[_ -]?key|secret[_ -]?key|priv[_ -]?key|privkey)\w*["']?\s*[:=]\s*["']?(?:0x)?([0-9a-f]{64})\b/gid },
-  { kind: "assigned_secret", group: 1, check: mixed,
-    re: /\b[a-z0-9_-]*(?:api[_-]?key|secret|token|passwd|password|credential)[a-z0-9_-]*["']?\s*[:=]\s*["']?([A-Za-z0-9_\-.+/=]{16,})/gid },
+  { kind: "assigned_secret", group: 1, pre: (s) => s.length >= 22 && (s.includes(":") || s.includes("=")), check: mixed,
+    re: /(?:api[_-]?key|secret|token|passwd|password|credential)[a-z0-9_-]*["']?\s*[:=]\s*["']?([A-Za-z0-9_\-.+/=]{16,})/gid },
 ];
 
 const MIN_SEED_WORDS = 12;
+const MIN_SEED_CHARS = 47;
 const WORD = /[A-Za-z]+/g;
-const SEED_GAP = /^[\s\d,.)]*$/;
+const SEED_CANDIDATE = /(?<![A-Za-z])(?:[A-Za-z]{3,8}[\s\d,.)]+){11,}[A-Za-z]{3,8}(?![A-Za-z])/g;
 
 function hit(kind: string, field: string, secret: string): RedactionHit {
   return { kind, field, length: Buffer.byteLength(secret), fingerprint: createHash("sha256").update(secret).digest("hex").slice(0, 8) };
@@ -58,7 +81,9 @@ function hit(kind: string, field: string, secret: string): RedactionHit {
 
 function redactPatterns(text: string, field: string, hits: RedactionHit[]): string {
   let current = text;
+  if (current.length < 10) return current;
   for (const p of PATTERNS) {
+    if (p.pre && !p.pre(current)) continue;
     let out = "", last = 0;
     for (const m of current.matchAll(p.re)) {
       const secret = m[p.group];
@@ -75,22 +100,24 @@ function redactPatterns(text: string, field: string, hits: RedactionHit[]): stri
 
 /** 12 or more consecutive BIP-39 words, optionally numbered or comma separated. */
 function redactSeedPhrases(text: string, field: string, hits: RedactionHit[]): string {
+  if (text.length < MIN_SEED_CHARS) return text;
   const spans: Array<[number, number]> = [];
-  let start = 0, end = 0, count = 0;
-  const close = () => { if (count >= MIN_SEED_WORDS) spans.push([start, end]); };
-  for (const m of text.matchAll(WORD)) {
-    const word = m[0], at = m.index!;
-    const isWord = word.length >= 3 && word.length <= 8 && BIP39_ENGLISH.has(word.toLowerCase());
-    const joined = count > 0 && SEED_GAP.test(text.slice(end, at));
-    if (isWord && joined) {
-      end = at + word.length;
-      count++;
-      continue;
+  for (const cand of text.matchAll(SEED_CANDIDATE)) {
+    const base = cand.index!;
+    let start = 0, end = 0, count = 0;
+    for (const m of cand[0].matchAll(WORD)) {
+      const word = m[0], at = base + m.index!;
+      if (BIP39_ENGLISH.has(word.toLowerCase())) {
+        if (count === 0) start = at;
+        end = at + word.length;
+        count++;
+      } else {
+        if (count >= MIN_SEED_WORDS) spans.push([start, end]);
+        count = 0;
+      }
     }
-    close();
-    [start, end, count] = isWord ? [at, at + word.length, 1] : [0, 0, 0];
+    if (count >= MIN_SEED_WORDS) spans.push([start, end]);
   }
-  close();
   if (!spans.length) return text;
   let out = "", last = 0;
   for (const [a, b] of spans) {
