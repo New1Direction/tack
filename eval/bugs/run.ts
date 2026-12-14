@@ -152,7 +152,7 @@ async function main() {
   const budget = Number(v.budget), perRun = Number(v["per-run"]);
   if (!v.provider || !v.model || !v.out || !Number.isFinite(budget) || !Number.isFinite(perRun) ||
     perRun <= 0 || budget < 2*perRun) throw Error("--run needs --provider, --model, --out, --per-run and --budget covering at least one pair");
-  if (!PROVIDERS.includes(v.provider) || v.provider === "chatgpt-sub" || !lookupRates(v.model, catalogRates(v.provider,v.model))) {
+  if (!PROVIDERS.includes(v.provider) || ["chatgpt-sub", "claude-sub", "gemini-sub"].includes(v.provider) || !lookupRates(v.model, catalogRates(v.provider,v.model))) {
     throw Error("Use a priced API model so Tack can enforce the budget.");
   }
   const cfg = { provider:v.provider, model:v.model, budget, perRun };

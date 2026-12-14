@@ -17,7 +17,8 @@ export function requiredReplay(output?: ProviderOutput) {
 export function contextBudget(provider: string, model: string, maxTokens: number | undefined,
   override?: number, advertised?: number) {
   const entry = catalogModel(provider === "gemini-sub" ? "gemini" : provider, model);
-  const window = override ?? advertised ?? entry?.contextWindow ?? DEFAULT_WINDOW;
+  const fallback = provider === "claude-sub" ? (/\[1m\]/i.test(model) ? 1_000_000 : 200_000) : DEFAULT_WINDOW;
+  const window = override ?? advertised ?? entry?.contextWindow ?? fallback;
   const output = Math.min(maxTokens ?? Math.min(32_000, Math.floor(window / 4)), entry?.maxTokens || Infinity);
   const input = window - output - Math.ceil(window / 10);
   if (!Number.isSafeInteger(window) || !Number.isSafeInteger(output) || output < 1 || input < 1) {

@@ -1,4 +1,5 @@
 import { ChatGPTAuth, readCreds } from "./chatgpt-auth.ts";
+import { probeClaudeCli } from "./claude-cli.ts";
 import { providerKey } from "./index.ts";
 import { effortLevels } from "./effort.ts";
 import { catalogModel } from "./catalog.ts";
@@ -10,6 +11,30 @@ const allowed = new Set(["off", "on", ...gatewayLevels]);
 function supported(items: unknown[]): string[] {
   const values = items.map(item => typeof item === "string" ? item : (item as { effort?: unknown })?.effort);
   return [...new Set(values.filter((v): v is string => typeof v === "string" && allowed.has(v)))];
+}
+
+/** Parses the `models` array advertised by Claude Code's `initialize` control response. */
+export function parseClaudeModels(rows: unknown): AccountModel[] {
+  if (!Array.isArray(rows)) return [];
+  const models = new Map<string, AccountModel>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const r = row as Record<string, unknown>;
+    const model = r.value;
+    if (typeof model !== "string" || !/^[~a-zA-Z0-9][a-zA-Z0-9._:/\[\]-]{0,159}$/.test(model) || models.has(model)) continue;
+    const displayName = typeof r.displayName === "string" ? r.displayName.slice(0, 100) : undefined;
+    const resolved = typeof r.resolvedModel === "string" ? r.resolvedModel.slice(0, 100) : undefined;
+    const label = displayName || resolved;
+    let levels: string[] | undefined;
+    if (r.supportsEffort === false) levels = [];
+    else if (Array.isArray(r.supportedEffortLevels)) levels = supported(r.supportedEffortLevels);
+    const limit = r.contextWindow ?? r.maxInputTokens;
+    const contextWindow = typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0
+      ? limit
+      : /\[1m\]/i.test(model) ? 1_000_000 : 200_000;
+    models.set(model, { model, label, levels, contextWindow });
+  }
+  return [...models.values()];
 }
 
 /** Only expose IDs and controls the endpoint advertises. The API-key catalog also has non-chat endpoints. */
@@ -100,6 +125,13 @@ export class AccountModels {
         if (!key) return;
         response = await get("https://api.anthropic.com/v1/models?limit=1000", { "x-api-key": key, "anthropic-version": "2023-06-01" });
         break;
+      }
+      case "claude-sub": {
+        const probe = await probeClaudeCli({ signal });
+        if (!probe) return;
+        const models = parseClaudeModels(probe.models);
+        if (!models.length) throw new Error("No supported models");
+        return models;
       }
       case "openrouter":
         response = await get("https://openrouter.ai/api/v1/models", {});

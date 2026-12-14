@@ -34,6 +34,7 @@ test("a model without a price falls back to the standard multipliers for its TTL
 
 test("each provider offers its own TTLs, default first", () => {
   expect(CACHE_TTLS["claude-api"]).toEqual(["5m", "1h"]);
+  expect(CACHE_TTLS["claude-sub"]).toEqual(["auto"]);
   expect(CACHE_TTLS["openai-api"]).toEqual(["30m", "12h"]);
   expect(CACHE_TTLS["chatgpt-sub"]).toEqual(["30m"]);
 });
