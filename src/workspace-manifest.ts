@@ -9,12 +9,17 @@ import { join, relative, sep } from "node:path";
 export interface WorkspaceFileEntry {
   size: number;
   mtimeMs: number;
+  ctimeMs: number;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  ino: bigint;
   sha256: string;
 }
 
 export interface WorkspaceSnapshot {
   files: Map<string, WorkspaceFileEntry>;
   truncated: boolean;
+  takenAtMs: number;
 }
 
 export interface WorkspaceDiff {
@@ -27,6 +32,7 @@ export interface WorkspaceDiff {
 
 const DEFAULT_MAX_FILES = 25_000;
 const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024;
+const RACY_WINDOW_MS = 2_000;
 const SKIP_DIRS = new Set([".git", ".harness", "node_modules"]);
 
 const sha256Hex = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
@@ -45,7 +51,7 @@ export function snapshotWorkspace(
   const maxFileBytes = opts.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   let truncated = false;
 
-  if (!existsSync(workspace)) return { files, truncated };
+  if (!existsSync(workspace)) return { files, truncated, takenAtMs: Date.now() };
 
   const walk = (dir: string): void => {
     if (truncated) return;
@@ -61,7 +67,7 @@ export function snapshotWorkspace(
       const full = join(dir, name);
       let st;
       try {
-        st = lstatSync(full);
+        st = lstatSync(full, { bigint: true });
       } catch {
         continue;
       }
@@ -74,21 +80,43 @@ export function snapshotWorkspace(
         return;
       }
       const rel = normalizeRel(relative(workspace, full));
+      const size = Number(st.size);
+      const mtimeMs = Number(st.mtimeMs);
+      const ctimeMs = Number(st.ctimeMs);
       if (st.isSymbolicLink()) {
         let target = "";
         try { target = readlinkSync(full); } catch { /* unreadable symlink */ }
-        files.set(rel, { size: 0, mtimeMs: st.mtimeMs, sha256: sha256Hex(`symlink:${target}`) });
+        files.set(rel, {
+          size: 0,
+          mtimeMs,
+          ctimeMs,
+          mtimeNs: st.mtimeNs,
+          ctimeNs: st.ctimeNs,
+          ino: st.ino,
+          sha256: sha256Hex(`symlink:${target}`),
+        });
         continue;
       }
       if (!st.isFile()) continue;
       const cached = opts.reuse?.files.get(rel);
-      if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+      const reuseTakenAtMs = opts.reuse?.takenAtMs;
+      // Git-style racy-clean window plus ctime/inode verification prevents coarse mtime ticks or utimes spoofing from hiding edits.
+      if (
+        cached &&
+        reuseTakenAtMs !== undefined &&
+        cached.size === size &&
+        cached.ino === st.ino &&
+        cached.mtimeNs === st.mtimeNs &&
+        cached.ctimeNs === st.ctimeNs &&
+        cached.mtimeMs < reuseTakenAtMs - RACY_WINDOW_MS &&
+        cached.ctimeMs < reuseTakenAtMs - RACY_WINDOW_MS
+      ) {
         files.set(rel, cached);
         continue;
       }
       let digest: string;
-      if (st.size > maxFileBytes) {
-        digest = sha256Hex(`large:${st.size}:${st.mtimeMs}`);
+      if (size > maxFileBytes) {
+        digest = sha256Hex(`large:${size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`);
       } else {
         try {
           digest = sha256Hex(readFileSync(full));
@@ -96,12 +124,20 @@ export function snapshotWorkspace(
           continue;
         }
       }
-      files.set(rel, { size: st.size, mtimeMs: st.mtimeMs, sha256: digest });
+      files.set(rel, {
+        size,
+        mtimeMs,
+        ctimeMs,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+        ino: st.ino,
+        sha256: digest,
+      });
     }
   };
 
   walk(workspace);
-  return { files, truncated };
+  return { files, truncated, takenAtMs: Date.now() };
 }
 
 /** Computes a deterministic, sorted diff manifest between two workspace snapshots. */

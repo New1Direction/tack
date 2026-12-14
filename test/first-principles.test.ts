@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generateSigningKey, signRun, verifyAttestation } from "../src/attest.ts";
 import { ExtensionHost, installExtensions, parseManifest } from "../src/extensions.ts";
@@ -241,7 +241,6 @@ test("workspace snapshot/diff manifest + Ed25519 keygen, --sign, and tack verify
   const snap1 = snapshotWorkspace(ws);
   writeFileSync(join(ws, "keep.txt"), "two\n");
   writeFileSync(join(ws, "added.txt"), "new\n");
-  const { rmSync } = await import("node:fs");
   rmSync(join(ws, "drop.txt"));
   const snap2 = snapshotWorkspace(ws, { reuse: snap1 });
   const delta = diffSnapshots(snap1, snap2);
@@ -249,6 +248,14 @@ test("workspace snapshot/diff manifest + Ed25519 keygen, --sign, and tack verify
   expect(delta.modified.map((m) => m.path)).toEqual(["keep.txt"]);
   expect(delta.deleted.map((d) => d.path)).toEqual(["drop.txt"]);
   expect(delta.manifest_sha256).toMatch(/^[0-9a-f]{64}$/);
+
+  const prevStat = statSync(join(ws, "keep.txt"));
+  const agedSnap = { ...snap2, takenAtMs: Date.now() + 10_000 };
+  await Bun.sleep(20);
+  writeFileSync(join(ws, "keep.txt"), "six\n");
+  utimesSync(join(ws, "keep.txt"), prevStat.atime, prevStat.mtime);
+  const snap3 = snapshotWorkspace(ws, { reuse: agedSnap });
+  expect(diffSnapshots(agedSnap, snap3).modified.map((m) => m.path)).toEqual(["keep.txt"]);
 
   const config = tmpWorkspace("tack-sign-cfg-");
   const keygen = await runCli(["keygen"], { TACK_CONFIG_DIR: config }, ws);
