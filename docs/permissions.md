@@ -29,7 +29,7 @@ Inside the sandbox, package-manager caches (npm, pip, Yarn, Bun, Go, uv and anyt
 
 ## Files and credentials
 
-The model's commands can't read credential files in your home folder (`~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles, keychains and similar) and don't get credential-looking environment variables such as `GITHUB_TOKEN`. `--keep-env NAME` passes one variable through when a task needs it.
+The model's commands can't read credential files in your home folder (`~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles, keychains and similar) and don't get credential-looking environment variables such as `GITHUB_TOKEN`. `--keep-env NAME` passes one variable through when a task needs it. Use `--deny-read PATH` to hide sensitive files or directories inside the workspace, or `--hide-dotenv` to hide `.env*` (except `.env.example`/`.sample`/`.template`/`.dist`) and private key/certificate files.
 
 Start Tack in a project directory. The default tool sandbox allows writes in the workspace and its per-run temporary directory. Existing Git metadata and the execution log are read-only. Protected home tool installations are not writable. Tack’s private configuration, including ChatGPT credentials and log receipts, is hidden. Shell networking is off by default. The host provider client still connects to the model. Tack stops if its sandbox probe fails. [Sandbox implementation](../src/sandbox.ts)
 

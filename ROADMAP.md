@@ -85,7 +85,7 @@ Steps are in order. Each ships as its own pull request with tests, and is done w
 
 ## 5. MCP, dogu-style
 
-**Status:** done. Local stdio servers (tested against a mock server and verified live against `@modelcontextprotocol/server-everything` via `scripts/live-mcp-check.ts`) and remote Streamable HTTP servers (`--url`, `--header`, secret injection) are supported. Extensions use the same named-secrets mechanism.
+**Status:** done. Local stdio servers (with optional `--allow-host` proxy isolation and `--allow-tool`/`--ask-tool`/`--deny-tool` per-tool policies, verified live against `@modelcontextprotocol/server-everything` via `scripts/live-mcp-check.ts`) and remote Streamable HTTP servers (`--url`, `--header`, secret injection) are supported. Extensions support `"persistent": true` and `"allowed_hosts"` via `NetProxy`, using the same named-secrets mechanism.
 
 - `tack mcp add <name> -- <command>` registers an MCP server in the config directory.
 - Each MCP tool appears to the model as a **command** inside the sandbox, `tack mcp <server> <tool> --json '<args>'`, listed in a short index like skills, rather than as dozens of tool schemas in every request.

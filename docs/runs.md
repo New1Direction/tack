@@ -57,7 +57,11 @@ tack verify ".harness/runs/<id>/log/execution.log.jsonl"
 
 Before an entry is hashed, Tack replaces known secret formats (API keys, tokens, private keys, seed phrases) with a `[REDACTED:kind]` marker. The entry records the kind and a short fingerprint, never the secret. A secret that a command prints still reaches the model during that run. Scrubbing keeps it out of the stored log. Earlier runs under `.harness/runs` are read-only to the model, so it can search them but not rewrite them. [Patterns](../src/redact.ts)
 
-Tack writes a receipt in its private config directory (`~/.config/tack`, or `$TACK_CONFIG_DIR`) when the run finishes. Nothing inside the sandbox can read that directory, so keys you keep there stay out of the model's reach. On first run Tack moves anything left in the old `~/.config/minimal-harness` into it. Verification binds the exact log bytes to their original location. For a copied, older, or unfinished log, `verify --chain-only` checks internal consistency. Anyone who controls both the log and the host receipt store controls this local check.
+Tack writes a receipt in its private config directory (`~/.config/tack`, or `$TACK_CONFIG_DIR`) when the run finishes, and records a `workspace_changes` diff manifest in `run_end`. To sign portable Ed25519 run attestations verifiable without local receipts, create a key pair with `tack keygen`, pass `--sign` (or `--signing-key <path>`) on a run to write `attestation.json`, and verify offline with `tack verify --pubkey ~/.config/tack/signing.pub ".harness/runs/<id>/log/execution.log.jsonl"`. For a copied, older, or unfinished log without an attestation, `verify --chain-only` checks internal consistency. Anyone who controls both the log and the host receipt store controls that local check.
+
+## Budget-sliced read-only subruns
+
+Pass `--subruns` to give the model a `subrun` tool for noisy file or log exploration without invalidating the parent's prompt cache. Each subrun is strictly read-only (`read`, `search`, and `cut` only; no edits, shell, MCP, extensions, or network), bounded to at most 8 turns by default (max 20) and `$0.25`, links its `execution.log.jsonl` back to the parent via `parent_subrun`, and returns only its final answer.
 
 ## Trim working context
 

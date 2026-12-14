@@ -253,7 +253,12 @@ export function check(o: Outcome, ref: Reference): Check {
     if (lostConfirmedOps) v.push(`lost operations: ${ref.toolOps.filter((op) => !f.toolOps.includes(op)).join(",")}`);
     wrongOrder = JSON.stringify(f.toolOps) !== JSON.stringify(ref.toolOps);
     if (wrongOrder) v.push(`tool order ${f.toolOps.join(",")} != ${ref.toolOps.join(",")}`);
-    if (JSON.stringify(effects(o.ws)) !== JSON.stringify(ref.effects) && !o.resolved.length) v.push(`effects ${effects(o.ws).join(",")}`);
+    if (JSON.stringify(effects(o.ws)) !== JSON.stringify(ref.effects) && !o.resolved.length) {
+      const bashOps = f.log
+        .filter((e) => e.event === "tool_exec" && e.name === "bash")
+        .map((e) => `${e.op}(exit=${e.exit_code},sig=${e.signal},err=${e.is_error}):${JSON.stringify(String(e.output ?? "").slice(0, 200))}`);
+      v.push(`effects ${effects(o.ws).join(",")} (A=${counter(o.ws, "A")},B=${counter(o.ws, "B")}) [${bashOps.join("; ")}]`);
+    }
     accountingError = JSON.stringify(f.usageSum) !== JSON.stringify(ref.usageSum) || f.modelTurns !== ref.modelTurns ||
       (f.end?.totals !== undefined && JSON.stringify(f.end.totals) !== JSON.stringify(ref.usageSum));
     if (accountingError) v.push(`accounting: log ${JSON.stringify(f.usageSum)} end ${JSON.stringify(f.end?.totals)} turns ${f.modelTurns}`);

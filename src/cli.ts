@@ -4,6 +4,7 @@ import { demo } from "./anim/demo.ts";
 import { savedChatModel } from "./chat-providers.ts";
 import { openChatView } from "./chat-view.ts";
 import { defaultChatWorkspace } from "./chat-workspace.ts";
+import { verifyAttestation } from "./attest.ts";
 import { buildSystemPrompt, parseCliArgs, USAGE } from "./cli-args.ts";
 import { extensionCommand } from "./cli-model.ts";
 import { migrateConfig } from "./config-migrate.ts";
@@ -124,9 +125,20 @@ async function main(): Promise<number> {
   }
   if (positionals.length <= 2 && cmd === "verify") {
     // Never start a run from a verify with a missing or empty path.
-    if (!arg) { err("Usage: tack verify [--chain-only] <path/to/execution.log.jsonl>"); return 2; }
-    const links = verifyChain(arg, { chainOnly: !!values["chain-only"] });
-    const what = values["chain-only"] ? "hash chain intact (receipt unchecked)" : "completion receipt verified";
+    if (!arg) { err("Usage: tack verify [--chain-only] [--pubkey <path>] <path/to/execution.log.jsonl>"); return 2; }
+    if (values.pubkey) {
+      const att = verifyAttestation(arg, String(values.pubkey));
+      if (!att.ok) {
+        process.stdout.write(`FAIL attestation: ${att.error}\n`);
+        return 1;
+      }
+      process.stdout.write(`OK attestation (${att.payload!.entries} entries, status ${att.payload!.status}, pubkey ${att.payload!.pubkey_fingerprint.slice(0, 12)}...)\n`);
+    }
+    if (arg.endsWith("attestation.json")) return values.pubkey ? 0 : (() => { err("pass --pubkey <path> to verify attestation.json"); return 2; })();
+    const links = verifyChain(arg, { chainOnly: !!values["chain-only"] || !!values.pubkey });
+    const what = values["chain-only"] ? "hash chain intact (receipt unchecked)"
+      : values.pubkey ? "hash chain + Ed25519 attestation verified"
+      : "completion receipt verified";
     links.forEach((r, i) => {
       const label = i === 0 ? "" : `parent ${r.runId}: `;
       if (r.ok) process.stdout.write(`${label}OK: ${r.entries} entries, ${what}\n`);

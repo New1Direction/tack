@@ -5,7 +5,7 @@ Tack's claim is that the model **can't escape** its sandbox, **can't lie** about
 ## What is enforced
 
 **Commands run in an OS sandbox, on by default.** Every `bash` command the model runs goes through `sandbox-exec` on macOS or bubblewrap on Linux.
-- **Reads are opt-in outside the project.** The default `workspace` sandbox (also `--sandbox log`) can read the workspace, a small set of system and runtime paths, and directories the person names with `--allow-read DIR`. Other projects, personal documents, temporary files outside the project, and Claude Code and Codex histories are not ambient inputs. Network access does not grant filesystem access.
+- **Reads are opt-in outside the project, and workspace secrets can be masked.** The default `workspace` sandbox (also `--sandbox log`) can read the workspace, a small set of system and runtime paths, and directories the person names with `--allow-read DIR`. Use `--deny-read PATH` or `--hide-dotenv` to mask in-workspace `.env*`, `.pem`, `.key`, and private key files from both file tools and sandboxed commands (even under `--sandbox none` for file tools). Other projects, personal documents, temporary files outside the project, and Claude Code and Codex histories are not ambient inputs. Network access does not grant filesystem access.
 - It can write only to the workspace and the run's scratch and request folders. Writes to any `.git` folder, earlier runs, the current run's log and transcript, and Tack's config are refused.
 - Network is off unless you start Tack with `--network` (everything) or `--allow-host` (only the hosts you list). With `--allow-host`, the sandbox can reach nothing but a proxy Tack runs outside it. The proxy lets a connection through only to a listed host, refuses a listed name that resolves to a local or cloud-metadata address, and logs every attempt, allowed or refused, in the sealed log.
 - Tack's config folder (`~/.config/tack`: keys, receipts, secrets) can't be read at all.
@@ -34,16 +34,13 @@ Tack's claim is that the model **can't escape** its sandbox, **can't lie** about
 
 **The log is sealed and verifiable.** Every model turn, tool call and full result goes into `execution.log.jsonl`, each entry hash-chained to the one before.
 - Known secret patterns (API keys, tokens, private keys, passwords in URLs, wallet seed phrases and others) and the values of your named secrets are replaced with their kind and a fingerprint before an entry is written.
-- When the run ends, Tack writes a SHA-256 digest of the whole log as a receipt in `~/.config/tack/receipts`, which the sandbox can't reach.
-- `tack verify` checks the chain and the receipt. For a resumed or branched run, it checks every parent too.
+- When the run ends, Tack writes a SHA-256 digest of the whole log as a receipt in `~/.config/tack/receipts`, which the sandbox can't reach, and seals a workspace diff manifest (`workspace_changes`) in `run_end`.
+- `tack verify` checks the chain and the receipt. For a resumed or branched run, it checks every parent too. With `tack keygen` and `--sign` (or `--signing-key`), Tack writes an Ed25519 signature over the log root, check outcome, and workspace diff manifest into `attestation.json`, verifiable offline with `tack verify --pubkey`.
 - Enforced by: the sandbox (the model can't write the log or the receipts) and the hashes.
 
 **Only Tack edits the context.** The model asks for a cut with `tack cut`; Tack applies it, and only when it pays for itself under the cache prices. The transcript is read-only to the model, so a cut can't skip that check. The full text stays in the log, so a cut loses nothing.
 
-**Extensions and MCP servers are sandboxed too,** even under `--sandbox none`.
-- Each runs in its own sandbox, with the same protections: the log and receipts are read-only or hidden, Tack's config is hidden, and network is off unless that extension or server is allowed it.
-- Each gets a clean environment with only the secrets it names.
-- Extensions load only from `~/.config/tack/extensions`, never from the workspace.
+- **Local extensions and local MCP servers are sandboxed too,** even under `--sandbox none`. Each runs in its own sandbox with the same protections: the log and receipts are read-only or hidden, Tack's config is hidden, network is off unless configured (`"network": true` or `allowed_hosts` / `--allow-host` through `NetProxy`), each gets only named secrets, and extensions load only from `~/.config/tack/extensions`. Remote `--url` MCP servers use HTTP outside the model's sandbox with per-tool policies (`--allow-tool`, `--ask-tool`, `--deny-tool`) and log redaction.
 
 **With the OS sandbox explicitly off, the workspace read boundary is off too.** Direct file-tool path checks still refuse private Tack state and known credential locations, and refuse writes to the transcript and log. These checks alone do not confine shell commands or recursive tools.
 

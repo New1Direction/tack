@@ -48,6 +48,12 @@ async function dispatch(): Promise<void> {
     process.exitCode = await upgradeCli(Bun.argv.slice(3));
     return;
   }
+  if (sub === "keygen") {
+    if (process.env.TACK_LOG) throw new Error("generate signing keys outside a run");
+    const { keygenCli } = await import("./attest.ts");
+    process.exitCode = keygenCli(Bun.argv.slice(3));
+    return;
+  }
   if (sub === "mcp") {
     const rest = Bun.argv.slice(3);
     const { mcpClientCli, mcpConfigCli } = await import("./mcp.ts");

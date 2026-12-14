@@ -66,6 +66,12 @@ export interface ToolRuntimeOptions {
   hiddenEnv?: string[];
   /** Credential-looking variables to pass to the model's commands anyway (`--keep-env`). Never provider keys. */
   keepEnv?: string[];
+  /** Restrict tool definitions and execution to read-only inspection (read, search, cut). */
+  readOnly?: boolean;
+  /** Offer the read-only, budget-sliced `subrun` delegation tool. */
+  subruns?: boolean;
+  /** Handler executing a child read-only subrun. */
+  onSubrun?: (req: { task: string; maxTurns?: number; maxCostUsd?: number }) => Promise<{ output: string; isError: boolean; extra: Record<string, unknown> }>;
 }
 
 /** kind "mcp" is a call to an MCP server whose policy is ask; the default is one command outside the sandbox. */
@@ -107,6 +113,22 @@ const CUT_TOOL: ToolDefinition = {
       list: { type: "boolean", description: "List the blocks instead of cutting." },
       blocks: { type: "array", items: { type: "string" }, description: "Block IDs to cut, e.g. [\"r12\", \"c12\"]." },
     },
+  },
+};
+
+const SUBRUN_TOOL: ToolDefinition = {
+  name: "subrun",
+  description:
+    "Run a read-only, budget-sliced child Tack run (read, search, cut only; no edits, shell, MCP, extensions, or network) " +
+    "to investigate noisy logs or many files without inflating the parent prompt cache. Returns only the child's final summary.",
+  input_schema: {
+    type: "object",
+    properties: {
+      task: { type: "string", description: "Self-contained investigation question for the child run." },
+      max_turns: { type: "integer", description: "Max turns for the child run (default 8, max 20)." },
+      max_cost_usd: { type: "number", description: "USD budget cap for the child run (default 0.25)." },
+    },
+    required: ["task"],
   },
 };
 
@@ -185,11 +207,17 @@ export function buildToolDefinitions(opts: ToolRuntimeOptions): ToolDefinition[]
       },
     },
   ];
+  if (opts.readOnly) {
+    const readOnlyTools = tools.filter(t => t.name === "read" || t.name === "search");
+    return opts.cutEnabled === false ? readOnlyTools : [...readOnlyTools, CUT_TOOL];
+  }
   if (opts.shell === false) {
     const fileTools = tools.filter(t => t.name === "read" || t.name === "edit");
-    return opts.cutEnabled === false ? fileTools : [...fileTools, CUT_TOOL];
+    const withCut = opts.cutEnabled === false ? fileTools : [...fileTools, CUT_TOOL];
+    return opts.subruns ? [...withCut, SUBRUN_TOOL] : withCut;
   }
-  return opts.sandbox.mode === "none" ? tools : [...tools, ESCAPE_TOOL];
+  const withEscape = opts.sandbox.mode === "none" ? tools : [...tools, ESCAPE_TOOL];
+  return opts.subruns ? [...withEscape, SUBRUN_TOOL] : withEscape;
 }
 
 const FILE_TOOL_TIMEOUT_MS = 65_000;
@@ -343,7 +371,7 @@ export class ToolRuntime extends FileTools {
   constructor(private readonly opts: ToolRuntimeOptions) {
     super(resolve(opts.workspace), opts.maxResultChars);
     this.sandbox = opts.sandbox;
-    this.definitions = [...buildToolDefinitions(opts), ...(opts.extensions?.definitions ?? [])];
+    this.definitions = [...buildToolDefinitions(opts), ...(opts.readOnly ? [] : (opts.extensions?.definitions ?? []))];
     const customKeys = Object.values(loadCustomProviders()).map((p) => p.keyEnv).filter(Boolean);
     const hidden = new Set([...SECRET_ENV, ...customKeys, ...(opts.hiddenEnv ?? [])]);
     const filtered = filterEnv(process.env, (opts.keepEnv ?? []).filter((k) => !hidden.has(k)));
@@ -412,7 +440,21 @@ export class ToolRuntime extends FileTools {
       if (!this.definitions.some(d => d.name === call.name)) {
         throw new Error(`Unknown tool "${call.name}". Tools: ${this.definitions.map(d => d.name).join(", ")}.`);
       }
+      if (this.opts.readOnly && !["read", "search", "cut"].includes(call.name)) {
+        throw new Error(`read-only sub-run cannot call ${call.name}`);
+      }
       switch (call.name) {
+        case "subrun": {
+          if (!this.opts.onSubrun) throw new Error("subrun is not enabled in this run");
+          const task = this.str(call.arguments, "task", true)!;
+          const maxTurns = typeof call.arguments.max_turns === "number" ? call.arguments.max_turns : undefined;
+          const maxCostUsd = typeof call.arguments.max_cost_usd === "number" ? call.arguments.max_cost_usd : undefined;
+          const r = await this.opts.onSubrun({ task, maxTurns, maxCostUsd });
+          output = r.output;
+          isError = r.isError;
+          extra = r.extra;
+          break;
+        }
         case "cut": {
           const list = call.arguments.list === true;
           const ids = Array.isArray(call.arguments.blocks) ? call.arguments.blocks.map(String) : [];

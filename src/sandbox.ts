@@ -14,6 +14,8 @@ export interface SandboxSpec {
   workspace: string;
   /** Canonical read-only directories explicitly granted by the caller. */
   allowRead?: readonly string[];
+  /** Canonical workspace subpaths hidden from reads and writes. */
+  denyRead?: readonly string[];
   logDir: string;
   /** Full network. With `proxy`, this is false and only the proxy's allowed hosts are reachable. */
   network: boolean;
@@ -117,6 +119,7 @@ export function checkPath(spec: SandboxSpec, path: string, write = false): strin
   const p = canonical(path);
   if (privateDirs().some(dir => within(dir, p))) throw new Error("Permission denied: private Tack state");
   if (credentialPaths().some(dir => within(dir, p))) throw new Error("Permission denied: credential files are hidden from the model");
+  if ((spec.denyRead ?? []).some(dir => within(dir, p))) throw new Error("Permission denied: path is hidden by --deny-read");
   if (!write) {
     if (spec.mode !== "none" && !readable(readPolicy(spec), p)) {
       throw new Error("Permission denied: outside the workspace and permitted read paths");
@@ -161,7 +164,9 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   const inbox = join(requests, "mcp");
   if (canonical(inbox) !== inbox) throw new Error("Unsafe sandbox MCP directory");
   const reads = readPolicy(spec);
+  const deniedReads = (spec.denyRead ?? []).map(p => canonical(p));
   const privatePaths = hiddenPaths();
+  const maskedPaths = [...new Set([...privatePaths, ...deniedReads])];
   const history = runHistory(spec);
   const locked = [...new Set([log, ...gitPaths(ws), ...homeDirs()])];
   if (spec.kind === "sandbox-exec") {
@@ -184,10 +189,10 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
       `(deny file-write* (subpath ${quote(run)}))`,
       `(allow file-write* (subpath ${quote(canonical(scratch))}) (subpath ${quote(requests)}))`,
       ...locked.map(p => `(deny file-write* (subpath ${quote(p)}))`),
-      ...privatePaths.map(p => `(deny file-read* file-write* process-exec (subpath ${quote(p)}))`)];
+      ...maskedPaths.map(p => `(deny file-read* file-write* process-exec (subpath ${quote(p)}))`)];
     // Keep the trusted names of the run, its log, and other protected directories stable.
     const ancestors = new Set<string>();
-    for (const protectedPath of [...locked, ...privatePaths, run, canonical(scratch), requests, inbox]) {
+    for (const protectedPath of [...locked, ...maskedPaths, run, canonical(scratch), requests, inbox]) {
       for (let dir = protectedPath; within(ws, dir); dir = dirname(dir)) {
         ancestors.add(dir);
         if (dir === ws) break;
@@ -238,7 +243,7 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   }
   scan(ws);
   for (const p of nested) if (within(ws, p) && existsSync(p) && canonical(p) === p) args.push("--ro-bind", p, p);
-  for (const p of privatePaths) {
+  for (const p of maskedPaths) {
     if (!readable(reads, p)) continue;
     const st = lstatSync(p, { throwIfNoEntry: false });
     if (st?.isDirectory()) args.push("--tmpfs", p, "--remount-ro", p);

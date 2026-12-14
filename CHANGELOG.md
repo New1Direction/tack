@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.0.0
+
+### Added
+
+- **Remote MCP servers (Streamable HTTP)**: Register remote HTTP/SSE MCP endpoints with `tack mcp add <name> --url <https://...> [--secret NAME]... [--header "Name: Value"]...`, propagating `Mcp-Session-Id` headers, sending `DELETE` on shutdown, lazily initializing only after policy checks, scrubbing secret values from logs, and running without requiring a local OS sandbox.
+- **Persistent extensions**: Set `"persistent": true` in `extension.json` to keep one sandboxed extension worker process alive across calls in a run (newline-delimited JSON IPC, automatic crash respawn, and clean shutdown on exit).
+- **Per-host `NetProxy` allowlists for extensions & local MCP servers**: Set `"allowed_hosts"` in `extension.json` or pass `--allow-host <HOST>` to `tack mcp add` to enforce outbound HTTP(S) allowlists through Tack's proxy and log every connection in `execution.log.jsonl`.
+- **Per-tool MCP policies**: Pass `--allow-tool <PAT>`, `--ask-tool <PAT>`, or `--deny-tool <PAT>` (supporting `*` wildcards) to override a server's default policy per tool.
+- **In-workspace read hiding**: Pass `--deny-read <PATH>` or `--hide-dotenv` to hide `.env*`, `.pem`, `.key`, and private keys inside the workspace from both file tools and OS sandbox commands while keeping `.env.example` readable.
+- **Workspace change manifests**: Every `run_end` seals a deterministic `workspace_changes` diff manifest (`added`, `modified`, `deleted`, `manifest_sha256`) covering all files modified on disk across `edit`, `bash`, and extensions.
+- **Ed25519 execution attestations**: Generate signing keys with `tack keygen`, sign completed runs with `--sign` or `--signing-key <path>` (`runDir/attestation.json`), and verify offline with `tack verify --pubkey <path>`.
+- **Read-only budget-sliced subruns**: Pass `--subruns` to let the model delegate exploratory reads/searches via the `subrun` tool into isolated read-only child runs (`read`, `search`, `cut` only) with strict turn/cost caps and parent-linked sealed logs.
+- **Custom provider headers & binary self-updates**: Pass repeatable `--header "Name: Value"` (with `${SECRET}` expansion) to `tack providers add`; install binaries with `install.sh` and update them with `tack upgrade`.
+
+### Improved
+
+- Decomposed [cli.ts](src/cli.ts) and [runner.ts](src/runner.ts) into focused modules (`cli-args.ts`, `cli-model.ts`, `runner-context.ts`, `runner-tools.ts`, `runner.ts`), and hardened macOS CI workflow retries.
+
 ## v0.9.0
 
 ### Added

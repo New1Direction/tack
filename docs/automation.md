@@ -38,7 +38,7 @@ The command runs in Bash with `pipefail`, a read-only project, a temporary home 
 
 ## Run in CI
 
-`--json` prints exactly one line on stdout when the run ends. It includes `reason`, `exit_code`, `result` (the final answer), `turns`, `cost_usd`, `log_intact`, and the transcript and log paths. Everything else goes to stderr. Exit code `0` indicates completion, `1` failure, `2` a run limit and `130` an interruption. A provider’s explicit refusal ends an unattended run with `reason` set to `refusal` and exit code 1. Tack keeps the explanation in `result` and discards any proposed tool calls from that reply.
+`--json` prints exactly one line on stdout when the run ends. It includes `reason`, `exit_code`, `result` (the final answer), `turns`, `cost_usd`, `workspace_diff_sha256`, `log_intact`, and the transcript and log paths (plus `attestation` when `--sign` or `--signing-key` is used). Everything else goes to stderr. Exit code `0` indicates completion, `1` failure, `2` a run limit and `130` an interruption. A provider’s explicit refusal ends an unattended run with `reason` set to `refusal` and exit code 1. Tack keeps the explanation in `result` and discards any proposed tool calls from that reply.
 
 The JSON `status` gives the overall outcome. The `reason` provides the detail. When a check ran, `check` summarizes its last result. Each attempt has a separate `check` event in the log.
 

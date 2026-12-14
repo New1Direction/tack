@@ -37,7 +37,8 @@ export const USAGE = `Tack
   tack --demo [tack|fire|status]  Preview animations (q or Esc exits)
   tack login chatgpt [--port 1455] [--no-browser]
   tack logout chatgpt
-  tack verify [--chain-only] <path/to/execution.log.jsonl>
+  tack keygen [--force] [--out <dir>]   Generate an Ed25519 key pair for signing execution attestations
+  tack verify [--chain-only] [--pubkey <path>] <path/to/execution.log.jsonl>
   tack providers [name]          List providers, or one provider's models and prices
   tack providers add <id> --base-url <url> [--model <m>]... [--wire chat|anthropic|responses] [--key-env NAME | --no-key] [--header "Name: Value"]... [--price in,out] [--effort l1,l2]
   tack providers remove <id>     Add or remove a persistent custom API provider
@@ -49,8 +50,8 @@ export const USAGE = `Tack
   tack --resume <run> [message]  Continue a past run in a new run (run: last, an ID, or the end of one)
   tack --branch <run> --at <id> [message]  New run from a past run, up to the turn of block c<id>/r<id>
   tack cut [--transcript FILE] --list | ID...
-  tack mcp add <name> [--policy allow|ask|deny] [--network] [--secret NAME]... -- <command> [args...]
-  tack mcp add <name> --url <https://...> [--policy allow|ask|deny] [--secret NAME]... [--header "Name: Value"]...
+  tack mcp add <name> [--policy allow|ask|deny] [--allow-tool PAT]... [--ask-tool PAT]... [--deny-tool PAT]... [--network | --allow-host HOST...] [--secret NAME]... -- <command> [args...]
+  tack mcp add <name> --url <https://...> [--policy allow|ask|deny] [--allow-tool PAT]... [--ask-tool PAT]... [--deny-tool PAT]... [--secret NAME]... [--header "Name: Value"]...
   tack mcp list | remove <name>  Manage MCP servers (local servers run in a sandbox; remote servers use HTTP)
   tack secret set NAME | list | rm NAME   Secrets for extensions and MCP servers (value on stdin)
 
@@ -77,8 +78,13 @@ Options
   --max-result-chars <n> Tool output kept in the transcript per call. Default 20000
   --sandbox <mode>       workspace (default) | log (workspace alias) | none (requires --network)
   --allow-read DIR       Also allow read-only access to this directory (relative to workspace; repeatable)
+  --deny-read PATH       Hide this workspace path from reads and writes (repeatable)
+  --hide-dotenv          Hide .env*, private key, and .pem/.key files inside the workspace (.env.example stays readable)
   --cut-nudge            From 40k tokens, suggest cutting the 3 largest older blocks (again every +30k, at most 3 times)
   --json                 For CI: print one JSON line with the outcome on stdout (other output goes to stderr)
+  --sign                 Sign an Ed25519 attestation bundle at run end (uses ~/.config/tack/signing.key)
+  --signing-key PATH     Sign the run attestation with a specific Ed25519 private key PEM
+  --subruns              Allow delegating read-only, budget-sliced subruns via the subrun tool
   --no-cut               Disable the cut command and its prompt guidance
   --no-project-instructions  Do not read AGENTS.md and CLAUDE.md from the workspace root
   --no-skills            Do not load skills from ~/.config/tack/skills or the workspace's .tack/skills
@@ -165,8 +171,16 @@ export function parseCliArgs(args: string[] = Bun.argv.slice(2)): { values: Valu
       "approve-unsandboxed": { type: "boolean" },
       "keep-env": { type: "string", multiple: true },
       "allow-read": { type: "string", multiple: true },
+      "deny-read": { type: "string", multiple: true },
+      "hide-dotenv": { type: "boolean" },
       "allow-host": { type: "string", multiple: true },
       "chain-only": { type: "boolean" },
+      sign: { type: "boolean" },
+      "signing-key": { type: "string" },
+      pubkey: { type: "string" },
+      subruns: { type: "boolean" },
+      force: { type: "boolean" },
+      out: { type: "string" },
       "no-network": { type: "boolean" },
       price: { type: "string" },
       "base-url": { type: "string" },
