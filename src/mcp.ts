@@ -44,6 +44,9 @@ const CALL_TIMEOUT_MS = 120_000;
 /** How long the model's command waits for a reply; covers an approval the person has to type. */
 const REPLY_WAIT_MS = 15 * 60_000;
 const POLL_MS = 100;
+const FAST_POLL_MS = 5;
+const BURST_POLL_MS = 10;
+const BURST_WINDOW_MS = 250;
 const MAX_STDERR = 4096;
 
 export const mcpConfigPath = (): string => join(configDir(), "mcp.json");
@@ -259,9 +262,12 @@ interface McpReply { text: string; is_error: boolean }
 export class McpBroker {
   private readonly servers = new Map<string, McpServer>();
   private timer?: Timer;
+  private burstTimer?: Timer;
   private watcher?: FSWatcher;
   private busy = false;
   private again = false;
+  private running = false;
+  private warmUntil = 0;
   private readonly dir: string;
   private readonly onExit = () => this.stop();
 
@@ -284,6 +290,7 @@ export class McpBroker {
   start(): void {
     if (canonical(this.dir) !== this.dir) throw new Error("Unsafe sandbox MCP directory");
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    this.running = true;
     try {
       this.watcher = watch(this.dir, (_ev, name) => {
         if (!name || String(name).endsWith(".req.json")) void this.poll();
@@ -301,12 +308,25 @@ export class McpBroker {
   }
 
   stop(): void {
+    this.running = false;
+    this.warmUntil = 0;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    if (this.burstTimer) clearTimeout(this.burstTimer);
+    this.burstTimer = undefined;
     this.watcher?.close();
     this.watcher = undefined;
     process.off("exit", this.onExit);
     for (const s of this.servers.values()) s.stop();
+  }
+
+  private scheduleBurst(): void {
+    if (!this.running || this.burstTimer || Date.now() >= this.warmUntil) return;
+    this.burstTimer = setTimeout(() => {
+      this.burstTimer = undefined;
+      void this.poll();
+    }, BURST_POLL_MS);
+    this.burstTimer.unref?.();
   }
 
   /** Handles every waiting request. Exposed for tests. */
@@ -317,6 +337,7 @@ export class McpBroker {
     }
     if (!existsSync(this.dir)) return;
     this.busy = true;
+    let handled = 0;
     try {
       do {
         this.again = false;
@@ -331,6 +352,7 @@ export class McpBroker {
           } finally {
             rmSync(path, { force: true });
           }
+          handled++;
           const reply = await this.handle(request);
           const out = join(this.dir, `${id}.reply.json`);
           const tmp = join(this.dir, `${randomUUID()}.part`);
@@ -340,6 +362,8 @@ export class McpBroker {
       } while (this.again && existsSync(this.dir));
     } finally {
       this.busy = false;
+      if (handled > 0) this.warmUntil = Date.now() + BURST_WINDOW_MS;
+      this.scheduleBurst();
     }
   }
 
@@ -402,10 +426,11 @@ function waitForReply(dir: string, replyName: string, replyPath: string, timeout
     let watcher: FSWatcher | undefined;
     let fallback: Timer | undefined;
     let deadline: Timer | undefined;
+    let delayMs = FAST_POLL_MS;
     const finish = (found: boolean) => {
       if (done) return;
       done = true;
-      clearInterval(fallback);
+      if (fallback) clearTimeout(fallback);
       clearTimeout(deadline);
       watcher?.close();
       resolve(found);
@@ -413,17 +438,25 @@ function waitForReply(dir: string, replyName: string, replyPath: string, timeout
     const check = () => {
       if (existsSync(replyPath)) finish(true);
     };
+    const scheduleFallback = () => {
+      if (done) return;
+      fallback = setTimeout(() => {
+        check();
+        delayMs = Math.min(POLL_MS, delayMs * 2);
+        scheduleFallback();
+      }, delayMs);
+    };
     try {
       watcher = watch(dir, (_ev, name) => {
         if (!name || String(name) === replyName) check();
       });
       watcher.on("error", () => {});
     } catch {
-      /* fallback interval handles platforms without watch support */
+      /* fallback timeout backoff below handles platforms without watch support */
     }
-    fallback = setInterval(check, POLL_MS);
     deadline = setTimeout(() => finish(existsSync(replyPath)), timeoutMs);
     check();
+    if (!done) scheduleFallback();
   });
 }
 

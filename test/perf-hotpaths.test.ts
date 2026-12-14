@@ -30,7 +30,7 @@ function capturingTerminal() {
       return () => {};
     },
   });
-  return { terminal: terminal as unknown as Terminal, written: () => out };
+  return { terminal: terminal as unknown as Terminal, written: () => out, reset: () => { out = ""; } };
 }
 
 test("McpBroker and mcpClientCli wake immediately via fs.watch without waiting for 100ms polls", async () => {
@@ -48,7 +48,7 @@ test("McpBroker and mcpClientCli wake immediately via fs.watch without waiting f
     try {
       const origWrite = process.stdout.write.bind(process.stdout);
       const t0 = performance.now();
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 10; i++) {
         let out = "";
         process.stdout.write = ((chunk: string | Uint8Array) => {
           out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
@@ -60,7 +60,7 @@ test("McpBroker and mcpClientCli wake immediately via fs.watch without waiting f
         expect(out.trim()).toBe("no MCP servers are configured");
       }
       const elapsed = performance.now() - t0;
-      expect(elapsed).toBeLessThan(400);
+      expect(elapsed).toBeLessThan(600);
     } finally {
       broker.stop();
     }
@@ -76,8 +76,9 @@ test("McpBroker and mcpClientCli wake immediately via fs.watch without waiting f
 });
 
 test("TuiChat.replyDelta coalesces rapid deltas, strips split escapes, and flushes before toolCall", async () => {
-  const { terminal, written } = capturingTerminal();
+  const { terminal, written, reset } = capturingTerminal();
   const chat = new TuiChat("/tmp/ws", "test-model", undefined, terminal);
+  reset();
   try {
     chat.replyDelta("First ");
     const md = chat["streaming"]!.md;
@@ -89,9 +90,10 @@ test("TuiChat.replyDelta coalesces rapid deltas, strips split escapes, and flush
     };
 
     const parts = [
-      "\x1b", "[2J", // split CSI clear
-      "\x1b]52;c;YWJj", "\x07", // split OSC52
       ...Array.from({ length: 196 }, (_, i) => `w${i} `),
+      "\x1b", "[2J\x1b[H\x1b[41;97m", // split CSI clear + fake banner
+      "\x1b]52;c;YWJj", "\x07", // split OSC52
+      "Tail",
     ];
     for (const p of parts) chat.replyDelta(p);
     expect(setTextCalls).toBeLessThanOrEqual(5);
@@ -102,8 +104,17 @@ test("TuiChat.replyDelta coalesces rapid deltas, strips split escapes, and flush
     const convText = chat["conversation"].render(100).join("\n");
     expect(convText).toContain("First");
     expect(convText).toContain("w195");
-    expect(written()).not.toContain("\x1b[2J");
-    expect(written()).not.toContain("]52;");
+    expect(convText).toContain("Tail");
+    expect(convText).not.toContain("\x1b[2J");
+    expect(convText).not.toContain("\x1b[41;97m");
+    expect(convText).not.toContain("]52;");
+    await Bun.sleep(50);
+    const out = written();
+    expect(out).toContain("w195");
+    expect(out).toContain("Tail");
+    expect(out).not.toContain("\x1b[41;97m");
+    expect(out).not.toContain("\x1b[2J\x1b[H\x1b[41");
+    expect(out).not.toContain("]52;");
   } finally {
     chat.close();
   }
