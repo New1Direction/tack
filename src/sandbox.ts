@@ -225,12 +225,15 @@ export function wrapCommand(spec: SandboxSpec, command: string[]): string[] {
   // Linux mount policy is path based. Include existing nested repositories and
   // linked worktrees below writable roots before granting control to the shell.
   const nested = new Set(locked);
+  const skip = new Set<string>([...privatePaths, ...(history ? [history.runs] : [run])]);
   function scan(dir: string) {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const child = join(dir, e.name);
       if (e.name === ".git") {
         for (const path of gitPaths(ws, dir)) nested.add(path);
-      } else if (e.isDirectory() && !nested.has(child) && !privatePaths.includes(child)) scan(child);
+      } else if (e.isDirectory() && e.name !== "node_modules" && !nested.has(child) && !skip.has(child)) {
+        scan(child);
+      }
     }
   }
   scan(ws);

@@ -142,7 +142,7 @@ export function mcpToolsList(tools: readonly ToolDefinition[]): Record<string, u
     name: shortToolName(t.name),
     description: truncateUtf8(t.description, MAX_TOOL_DESCRIPTION_BYTES),
     inputSchema: t.input_schema,
-    annotations: { readOnlyHint: false },
+    annotations: { readOnlyHint: t.name === "read" || t.name === "search" },
     _meta: { "anthropic/alwaysLoad": true, "anthropic/maxResultSizeChars": 500_000 },
   }));
 }
