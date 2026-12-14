@@ -14,7 +14,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 import { isolatedEnv, isolatedSpec, parseSecretNames } from "./extensions.ts";
 import type { ExecutionLog } from "./log.ts";
@@ -259,8 +259,11 @@ interface McpReply { text: string; is_error: boolean }
 export class McpBroker {
   private readonly servers = new Map<string, McpServer>();
   private timer?: Timer;
+  private watcher?: FSWatcher;
   private busy = false;
+  private again = false;
   private readonly dir: string;
+  private readonly onExit = () => this.stop();
 
   constructor(
     configs: Record<string, McpServerConfig>,
@@ -281,39 +284,60 @@ export class McpBroker {
   start(): void {
     if (canonical(this.dir) !== this.dir) throw new Error("Unsafe sandbox MCP directory");
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    try {
+      this.watcher = watch(this.dir, (_ev, name) => {
+        if (!name || String(name).endsWith(".req.json")) void this.poll();
+      });
+      this.watcher.unref?.();
+      this.watcher.on("error", () => {});
+    } catch {
+      /* fallback interval below handles platforms without watch support */
+    }
     this.timer = setInterval(() => void this.poll(), POLL_MS);
     this.timer.unref?.();
+    void this.poll();
     // Servers run in their own process groups; never leave one behind, even if Tack crashes.
-    process.once("exit", () => this.stop());
+    process.once("exit", this.onExit);
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    this.watcher?.close();
+    this.watcher = undefined;
+    process.off("exit", this.onExit);
     for (const s of this.servers.values()) s.stop();
   }
 
   /** Handles every waiting request. Exposed for tests. */
   async poll(): Promise<void> {
-    if (this.busy || !existsSync(this.dir)) return;
+    if (this.busy) {
+      this.again = true;
+      return;
+    }
+    if (!existsSync(this.dir)) return;
     this.busy = true;
     try {
-      for (const file of readdirSync(this.dir).filter((f) => f.endsWith(".req.json")).sort()) {
-        const id = file.slice(0, -".req.json".length);
-        const path = join(this.dir, file);
-        let request: McpRequest;
-        try {
-          request = JSON.parse(readRegularFile(path));
-        } catch {
-          continue; // still being written
-        } finally {
-          rmSync(path, { force: true });
+      do {
+        this.again = false;
+        for (const file of readdirSync(this.dir).filter((f) => f.endsWith(".req.json")).sort()) {
+          const id = file.slice(0, -".req.json".length);
+          const path = join(this.dir, file);
+          let request: McpRequest;
+          try {
+            request = JSON.parse(readRegularFile(path));
+          } catch {
+            continue; // still being written
+          } finally {
+            rmSync(path, { force: true });
+          }
+          const reply = await this.handle(request);
+          const out = join(this.dir, `${id}.reply.json`);
+          const tmp = join(this.dir, `${randomUUID()}.part`);
+          writeFileSync(tmp, JSON.stringify(reply), { flag: "wx" });
+          renameSync(tmp, out);
         }
-        const reply = await this.handle(request);
-        const out = join(this.dir, `${id}.reply.json`);
-        const tmp = join(this.dir, `${randomUUID()}.part`);
-        writeFileSync(tmp, JSON.stringify(reply), { flag: "wx" });
-        renameSync(tmp, out);
-      }
+      } while (this.again && existsSync(this.dir));
     } finally {
       this.busy = false;
     }
@@ -371,6 +395,38 @@ export function mcpSection(configs: Record<string, McpServerConfig>): string {
   return `\n\nMCP servers. Use their tools from bash: \`tack mcp ${"<server>"}\` lists a server's tools and arguments; \`tack mcp <server> <tool> --json '<arguments>'\` calls one (or give the JSON on stdin). Calls go through Tack and are logged.\n${lines.join("\n")}`;
 }
 
+function waitForReply(dir: string, replyName: string, replyPath: string, timeoutMs: number): Promise<boolean> {
+  if (existsSync(replyPath)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    let watcher: FSWatcher | undefined;
+    let fallback: Timer | undefined;
+    let deadline: Timer | undefined;
+    const finish = (found: boolean) => {
+      if (done) return;
+      done = true;
+      clearInterval(fallback);
+      clearTimeout(deadline);
+      watcher?.close();
+      resolve(found);
+    };
+    const check = () => {
+      if (existsSync(replyPath)) finish(true);
+    };
+    try {
+      watcher = watch(dir, (_ev, name) => {
+        if (!name || String(name) === replyName) check();
+      });
+      watcher.on("error", () => {});
+    } catch {
+      /* fallback interval handles platforms without watch support */
+    }
+    fallback = setInterval(check, POLL_MS);
+    deadline = setTimeout(() => finish(existsSync(replyPath)), timeoutMs);
+    check();
+  });
+}
+
 /** The model's side: `tack mcp ...` inside a run. Writes a request and prints the reply. */
 export async function mcpClientCli(args: string[], logPath: string): Promise<number> {
   const [server, tool, ...rest] = args;
@@ -404,16 +460,13 @@ export async function mcpClientCli(args: string[], logPath: string): Promise<num
     return 1;
   }
   const id = `${Date.now()}-${randomUUID()}`;
-  const req = join(dir, `${id}.req.json`), reply = join(dir, `${id}.reply.json`);
+  const replyName = `${id}.reply.json`;
+  const req = join(dir, `${id}.req.json`), reply = join(dir, replyName);
   writeFileSync(req + ".part", JSON.stringify(request));
   renameSync(req + ".part", req);
-  const deadline = Date.now() + REPLY_WAIT_MS;
-  while (!existsSync(reply)) {
-    if (Date.now() > deadline) {
-      process.stderr.write("no reply from Tack\n");
-      return 1;
-    }
-    await Bun.sleep(POLL_MS);
+  if (!(await waitForReply(dir, replyName, reply, REPLY_WAIT_MS))) {
+    process.stderr.write("no reply from Tack\n");
+    return 1;
   }
   const r = JSON.parse(readFileSync(reply, "utf8")) as McpReply;
   rmSync(reply, { force: true });

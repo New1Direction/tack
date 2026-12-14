@@ -33,6 +33,7 @@ import type { EscapeRequest } from "../tools.ts";
 import type { ToolCall, ToolResult } from "../types.ts";
 import { ApprovalGate, RawReads } from "./approval.ts";
 
+const STREAM_FLUSH_MS = 33;
 const selectTheme = { selectedPrefix: accent, selectedText: bold, description: muted, scrollInfo: muted, noMatch: muted };
 const markdownTheme = {
   highlightCode,
@@ -135,7 +136,7 @@ export class TuiChat implements ChatView {
   private selected = 0;
   private navigated = false;
   private approval?: { gate: ApprovalGate; handle: OverlayHandle; done: (approved: boolean) => void };
-  private streaming?: { md: Markdown; raw: string };
+  private streaming?: { md: Markdown; raw: string; dirty: boolean; lastFlush: number; timer?: ReturnType<typeof setTimeout> };
   private expanded = false;
   private usage = "";
   private status = "Ready";
@@ -247,6 +248,7 @@ export class TuiChat implements ChatView {
     this.running = undefined;
     this.finished = false;
     if (this.tui instanceof TuiAltScreen) this.tui.resetTextSelection();
+    this.clearStreamTimer();
     this.streaming = undefined;
     this.usage = "";
     this.expanded = false;
@@ -409,6 +411,24 @@ export class TuiChat implements ChatView {
     this.refresh();
   }
 
+  private clearStreamTimer(): void {
+    if (this.streaming?.timer) {
+      clearTimeout(this.streaming.timer);
+      this.streaming.timer = undefined;
+    }
+  }
+
+  private flushStream(): void {
+    const s = this.streaming;
+    if (!s) return;
+    this.clearStreamTimer();
+    if (!s.dirty) return;
+    s.dirty = false;
+    s.lastFlush = performance.now();
+    s.md.setText(sanitize(s.raw));
+    this.refresh();
+  }
+
   replyDelta(delta: string): void {
     if (!delta) return;
     this.live.progress();
@@ -417,15 +437,24 @@ export class TuiChat implements ChatView {
       this.spaceAfterTools();
       const md = new Markdown("", 2, 0, markdownTheme);
       this.conversation.addChild(md);
-      this.streaming = { md, raw: "" };
+      this.streaming = { md, raw: delta, dirty: true, lastFlush: 0 };
+      this.flushStream();
+      return;
     }
     this.streaming.raw += delta;
-    this.streaming.md.setText(sanitize(this.streaming.raw));
-    this.refresh();
+    this.streaming.dirty = true;
+    const elapsed = performance.now() - this.streaming.lastFlush;
+    if (elapsed >= STREAM_FLUSH_MS) {
+      this.flushStream();
+    } else if (!this.streaming.timer) {
+      this.streaming.timer = setTimeout(() => this.flushStream(), STREAM_FLUSH_MS - elapsed);
+      this.streaming.timer.unref?.();
+    }
   }
 
   replyReset(): void {
     if (!this.streaming) return;
+    this.clearStreamTimer();
     this.conversation.removeChild(this.streaming.md);
     this.state = reduce(this.state, { type: "Thinking" }, performance.now());
     this.streaming = undefined;
@@ -438,6 +467,7 @@ export class TuiChat implements ChatView {
     this.dashboard.reply = clean;
     this.dashboard.observe(clean);
     if (this.streaming) {
+      this.clearStreamTimer();
       this.streaming.md.setText(clean);
       this.streaming = undefined;
       this.conversation.addChild(new Spacer(1));
@@ -489,6 +519,8 @@ export class TuiChat implements ChatView {
 
   close = (): void => {
     if (this.closed) return;
+    this.clearStreamTimer();
+    this.streaming = undefined;
     this.closed = true;
     this.privateInput?.done(null);
     this.picker?.done(null);
@@ -505,6 +537,7 @@ export class TuiChat implements ChatView {
   /** Text streamed before a tool call stays as it is, with a blank line after it. */
   private endStream(): void {
     if (!this.streaming) return;
+    this.flushStream();
     this.streaming = undefined;
     this.conversation.addChild(new Spacer(1));
   }
