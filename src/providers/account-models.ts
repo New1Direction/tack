@@ -1,5 +1,6 @@
 import { ChatGPTAuth, readCreds } from "./chatgpt-auth.ts";
 import { probeClaudeCli } from "./claude-cli.ts";
+import { loadCustomProviders } from "./custom.ts";
 import { providerKey } from "./index.ts";
 import { effortLevels } from "./effort.ts";
 import { catalogModel } from "./catalog.ts";
@@ -136,8 +137,30 @@ export class AccountModels {
       case "openrouter":
         response = await get("https://openrouter.ai/api/v1/models", {});
         break;
-      default:
-        return;
+      case "deepseek": {
+        const key = providerKey("DEEPSEEK_API_KEY");
+        if (!key) return;
+        response = await get("https://api.deepseek.com/models", { authorization: `Bearer ${key}` });
+        break;
+      }
+      case "abliteration": {
+        const key = providerKey("ABLITERATION_API_KEY") ?? providerKey("ABLIT_KEY");
+        if (!key) return;
+        response = await get("https://api.abliteration.ai/v1/models", { authorization: `Bearer ${key}` });
+        break;
+      }
+      default: {
+        const custom = loadCustomProviders()[provider];
+        if (!custom || custom.wire !== "chat") return;
+        const headers: Record<string, string> = {};
+        if (custom.keyEnv) {
+          const key = providerKey(custom.keyEnv);
+          if (!key) return;
+          headers.authorization = `Bearer ${key}`;
+        }
+        response = await get(`${custom.baseUrl.replace(/\/+$/, "")}/models`, headers);
+        break;
+      }
     }
     if (!response.ok) throw new Error("Model lookup failed");
     const models = parseAccountModels(await response.json(), provider);

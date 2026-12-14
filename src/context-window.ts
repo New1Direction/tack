@@ -1,4 +1,4 @@
-import { catalogModel } from "./providers/catalog.ts";
+import { lookupModel } from "./providers/custom.ts";
 import { HttpError } from "./providers/http.ts";
 import { isRunNoteBlock } from "./run-note.ts";
 import type { ContentPart, Message, ProviderOutput, ToolDefinition } from "./types.ts";
@@ -16,7 +16,7 @@ export function requiredReplay(output?: ProviderOutput) {
 
 export function contextBudget(provider: string, model: string, maxTokens: number | undefined,
   override?: number, advertised?: number) {
-  const entry = catalogModel(provider === "gemini-sub" ? "gemini" : provider, model);
+  const entry = lookupModel(provider === "gemini-sub" ? "gemini" : provider, model);
   const fallback = provider === "claude-sub" ? (/\[1m\]/i.test(model) ? 1_000_000 : 200_000) : DEFAULT_WINDOW;
   const window = override ?? advertised ?? entry?.contextWindow ?? fallback;
   const output = Math.min(maxTokens ?? Math.min(32_000, Math.floor(window / 4)), entry?.maxTokens || Infinity);

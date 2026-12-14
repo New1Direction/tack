@@ -25,8 +25,9 @@ import { canonical, configDir, legacyConfigDir, within, privateDirs } from "./pa
 import { ExecutionLog, receiptStore } from "./log.ts";
 import { estimateCostUsd, lookupRates, parsePriceFlag, type Rates } from "./pricing.ts";
 import { loginChatGPT, logoutChatGPT } from "./providers/chatgpt-auth.ts";
-import { createProvider, DEFAULT_MODELS, defaultModel, PROVIDERS } from "./providers/index.ts";
+import { createProvider, DEFAULT_MODELS, defaultModel, allProviders } from "./providers/index.ts";
 import { CATALOG, catalogRates } from "./providers/catalog.ts";
+import { providersListing } from "./providers/custom.ts";
 import { AccountModels } from "./providers/account-models.ts";
 import { effortLevels } from "./providers/effort.ts";
 import { runNote } from "./run-note.ts";
@@ -79,6 +80,8 @@ const USAGE = `Tack
   tack logout chatgpt
   tack verify [--chain-only] <path/to/execution.log.jsonl>
   tack providers [name]          List providers, or one provider's models and prices
+  tack providers add <id> --base-url <url> [--model <m>]... [--wire chat|anthropic] [--key-env NAME | --no-key]
+  tack providers remove <id>     Add or remove a persistent custom API provider
   tack runs [--plain]            Browse runs in the workspace (Enter resumes one in a chat); --plain prints a table
   tack ... --on-unknown halt|skip|retry   What recovery does with a bash or MCP call whose outcome is unknown (default halt)
   tack recover [<run>] [--resolve t3.c0=skip|rerun]... [--kill-orphans] [--discard] [--recover-unsandboxed]
@@ -95,7 +98,7 @@ Options
   --provider <p>         claude-api (ANTHROPIC_API_KEY) | claude-sub (Claude plan, through the signed-in Claude Code CLI)
                          | openai-api (OPENAI_API_KEY) | chatgpt-sub (login chatgpt)
                          | gemini-sub (Gemini plan, through the signed-in Gemini CLI). Unattended default claude-api
-                         Also any provider from tack providers, or openai-compatible with --base-url
+                         Also any provider from tack providers, tack providers add, or openai-compatible with --base-url
   --model <m>            Default: ${Object.entries(DEFAULT_MODELS).map(([p, m]) => `${p}=${m}`).join(", ")}; catalog providers: their first model
   --base-url <url>       The provider's API address. Required for openai-compatible
   --effort <level>       Model-specific reasoning level. In chat, /effort lists the choices.
@@ -342,7 +345,7 @@ async function main(): Promise<number> {
   if (interactive) {
     if (values.check !== undefined || values["check-file"]) throw new Error("--check needs an unattended task");
     const name = (values.provider ?? "claude-api") as ProviderName;
-    if (!PROVIDERS.includes(name)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
+    if (!allProviders().includes(name)) throw new Error(`--provider must be one of ${allProviders().join(", ")}`);
     const workspace = canonical(values.workspace ?? ".");
     if (values.sandbox !== "none") assertWorkspace(workspace);
     if (explicitWorkspace && !statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) {
@@ -385,7 +388,7 @@ export async function extensionCommand(text: string, host: ExtensionHost | undef
 
 function modelConfig(values: Values) {
   const providerName = (values.provider ?? "claude-api") as ProviderName;
-  if (!PROVIDERS.includes(providerName)) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
+  if (!allProviders().includes(providerName)) throw new Error(`--provider must be one of ${allProviders().join(", ")}`);
   const model = (values.model as string | undefined) ?? defaultModel(providerName);
   if (!model) throw new Error(`--provider ${providerName} needs --model`);
   const priceOverride: Rates | undefined = values.price ? parsePriceFlag(values.price as string) : catalogRates(providerName, model);
@@ -1524,21 +1527,7 @@ async function runOnce(values: Values, task: string, chat?: Chat, prepare?: Prep
   return turnLimit(false);
 }
 
-/** `tack providers`: every provider with its key variable, or one catalog provider's models and prices. */
-export function providersListing(name?: string): string {
-  if (!name) {
-    const rows = PROVIDERS.map((p) => {
-      const c = CATALOG[p];
-      const key = c ? c.keyEnv : p === "claude-api" ? "ANTHROPIC_API_KEY" : p === "claude-sub" ? "signed-in Claude Code CLI" : p === "openai-api" ? "OPENAI_API_KEY" : p === "chatgpt-sub" ? "tack login chatgpt" : p === "gemini-sub" ? "signed-in Gemini CLI" : "--base-url, OPENAI_COMPATIBLE_API_KEY";
-      return `${p}\t${c ? c.name : "built in"}\t${key}\t${c ? Object.keys(c.models).length + " models" : ""}`;
-    });
-    return `provider\tname\tkey\tmodels\n${rows.join("\n")}\n`;
-  }
-  const c = CATALOG[name];
-  if (!c) throw new Error(`${name} is not a catalog provider; tack providers lists them`);
-  const rows = Object.entries(c.models).map(([id, m]) => `${id}\t${m.contextWindow ?? "?"}\t${m.cost ? `${m.cost.in}/${m.cost.out}` : "?"}\t${m.images ? "images" : ""}`);
-  return `${c.name} (${c.baseUrl}, key in ${c.keyEnv})\nmodel\tcontext\tUSD per M in/out\tinput\n${rows.join("\n")}\n`;
-}
+export { providersListing };
 
 /** The outcome of the last run, for --json. */
 let outcome: Record<string, unknown> | null = null;

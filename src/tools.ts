@@ -1,6 +1,7 @@
 import type { ExtensionHost } from "./extensions.ts";
 import { filterEnv } from "./env-filter.ts";
 import { CATALOG, OPENAI_COMPATIBLE_KEY_ENV } from "./providers/catalog.ts";
+import { loadCustomProviders } from "./providers/custom.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -26,6 +27,7 @@ const SECRET_ENV = [...new Set([
   "ANTHROPIC_AUTH_TOKEN",
   "OPENAI_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
+  "ABLIT_KEY",
   OPENAI_COMPATIBLE_KEY_ENV,
   ...Object.values(CATALOG).map((p) => p.keyEnv),
 ])];
@@ -342,7 +344,8 @@ export class ToolRuntime extends FileTools {
     super(resolve(opts.workspace), opts.maxResultChars);
     this.sandbox = opts.sandbox;
     this.definitions = [...buildToolDefinitions(opts), ...(opts.extensions?.definitions ?? [])];
-    const hidden = new Set([...SECRET_ENV, ...(opts.hiddenEnv ?? [])]);
+    const customKeys = Object.values(loadCustomProviders()).map((p) => p.keyEnv).filter(Boolean);
+    const hidden = new Set([...SECRET_ENV, ...customKeys, ...(opts.hiddenEnv ?? [])]);
     const filtered = filterEnv(process.env, (opts.keepEnv ?? []).filter((k) => !hidden.has(k)));
     const env: NodeJS.ProcessEnv = { ...filtered.env, GIT_TERMINAL_PROMPT: "0", PAGER: "cat", GIT_PAGER: "cat" };
     for (const k of [...hidden, ...CRASH_ENV]) delete env[k];

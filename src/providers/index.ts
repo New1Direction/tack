@@ -1,7 +1,8 @@
-import type { BuiltinProvider, Provider, ProviderName } from "../types.ts";
+import { BUILTIN_PROVIDERS, type BuiltinProvider, type Provider, type ProviderName } from "../types.ts";
 import { GeminiProvider } from "./gemini.ts";
 import { AnthropicProvider } from "./anthropic.ts";
 import { CATALOG, catalogModel, OPENAI_COMPATIBLE, OPENAI_COMPATIBLE_KEY_ENV } from "./catalog.ts";
+import { loadCustomProviders } from "./custom.ts";
 import { ChatCompletionsProvider } from "./chat-completions.ts";
 import { ChatGPTAuth } from "./chatgpt-auth.ts";
 import type { RetryOptions } from "./http.ts";
@@ -22,8 +23,12 @@ export function providerKey(name: string): string | undefined {
 const missingKey = (name: string, provider: string) =>
   new Error(`${name} is not set (needed for --provider ${provider}). Set it in the environment, or store it with: tack secret set ${name}`);
 
-const BUILTIN: BuiltinProvider[] = ["claude-api", "claude-sub", "openai-api", "chatgpt-sub", "gemini-sub"];
+const BUILTIN: BuiltinProvider[] = [...BUILTIN_PROVIDERS];
 export const PROVIDERS: ProviderName[] = [...BUILTIN, ...Object.keys(CATALOG).sort(), OPENAI_COMPATIBLE];
+
+export function allProviders(): ProviderName[] {
+  return [...BUILTIN, ...Object.keys(CATALOG).sort(), ...Object.keys(loadCustomProviders()).sort(), OPENAI_COMPATIBLE];
+}
 
 export const DEFAULT_MODELS: Record<BuiltinProvider, string> = {
   "claude-api": "claude-sonnet-5-5",
@@ -44,7 +49,10 @@ const CATALOG_DEFAULTS: Record<string, string> = {
 
 /** The model used when --model is not given, or undefined when the provider has no default (openai-compatible). */
 export function defaultModel(name: ProviderName): string | undefined {
-  return (DEFAULT_MODELS as Record<string, string>)[name] ?? CATALOG_DEFAULTS[name] ?? Object.keys(CATALOG[name]?.models ?? {})[0];
+  return (DEFAULT_MODELS as Record<string, string>)[name]
+    ?? CATALOG_DEFAULTS[name]
+    ?? Object.keys(CATALOG[name]?.models ?? {})[0]
+    ?? loadCustomProviders()[name]?.models[0];
 }
 
 export interface ProviderOptions {
@@ -82,20 +90,36 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
     }
   }
   const entry = CATALOG[name];
-  if (!entry) throw new Error(`--provider must be one of ${PROVIDERS.join(", ")}`);
-  const key = providerKey(entry.keyEnv);
-  if (!key) throw missingKey(entry.keyEnv, name);
-  const m = catalogModel(name, model);
-  const maxTokens = m?.maxTokens ? Math.min(opts.maxTokens, m.maxTokens) : opts.maxTokens;
-  if (m?.wire === "anthropic") {
-    return new AnthropicProvider(model, key, maxTokens, { onRetry: opts.onRetry }, opts.baseUrl ?? entry.anthropicBaseUrl ?? entry.baseUrl, "5m", name);
+  if (entry) {
+    const key = name === "abliteration" ? providerKey(entry.keyEnv) ?? providerKey("ABLIT_KEY") : providerKey(entry.keyEnv);
+    if (!key) throw missingKey(entry.keyEnv, name);
+    const m = catalogModel(name, model);
+    const maxTokens = m?.maxTokens ? Math.min(opts.maxTokens, m.maxTokens) : opts.maxTokens;
+    if (m?.wire === "anthropic") {
+      return new AnthropicProvider(model, key, maxTokens, { onRetry: opts.onRetry }, opts.baseUrl ?? entry.anthropicBaseUrl ?? entry.baseUrl, "5m", name);
+    }
+    if (m?.wire === "gemini") return new GeminiProvider(model, { apiKey: key, maxTokens, baseUrl: opts.baseUrl ?? entry.baseUrl, onRetry: opts.onRetry });
+    const compat = m?.compat ?? (name === "deepseek" ? { maxTokensField: "max_tokens", requiresReasoningContentOnAssistantMessages: true } : undefined);
+    return new ChatCompletionsProvider(name, model, {
+      baseUrl: opts.baseUrl ?? entry.baseUrl,
+      apiKey: key,
+      maxTokens,
+      compat,
+      onRetry: opts.onRetry,
+    });
   }
-  if (m?.wire === "gemini") return new GeminiProvider(model, { apiKey: key, maxTokens, baseUrl: opts.baseUrl ?? entry.baseUrl, onRetry: opts.onRetry });
+  const custom = loadCustomProviders()[name];
+  if (!custom) throw new Error(`--provider must be one of ${allProviders().join(", ")}`);
+  const key = custom.keyEnv ? providerKey(custom.keyEnv) : "";
+  if (custom.keyEnv && !key) throw missingKey(custom.keyEnv, name);
+  const maxTokens = custom.maxTokens ? Math.min(opts.maxTokens, custom.maxTokens) : opts.maxTokens;
+  if (custom.wire === "anthropic") {
+    return new AnthropicProvider(model, key ?? "", maxTokens, { onRetry: opts.onRetry }, opts.baseUrl ?? custom.baseUrl, "5m", name);
+  }
   return new ChatCompletionsProvider(name, model, {
-    baseUrl: opts.baseUrl ?? entry.baseUrl,
-    apiKey: key,
+    baseUrl: opts.baseUrl ?? custom.baseUrl,
+    apiKey: key ?? "",
     maxTokens,
-    compat: m?.compat,
     onRetry: opts.onRetry,
   });
 }

@@ -22,6 +22,10 @@ export function effortLevels(provider: string, model: string): string[] {
     if (model === "gemini-3-pro-preview") return ["low", "high"];
   }
   if (entry?.compat?.supportsReasoningEffort === false) return [];
+  if (id === "abliteration") {
+    return model === "abliterated-model-large-v2" ? ["low", "medium", "high", "xhigh", "max"] : ["none", "low", "medium", "high", "xhigh", "max"];
+  }
+  if (id === "deepseek") return model.includes("pro") ? ["off", "high", "max"] : ["off", "low", "high", "max"];
   if (id === "openai-api" || model.startsWith("openai/")) {
     const base = model.replace(/^openai\//, "").replace(/-\d{4}-\d\d-\d\d$/, "");
     if (base === "gpt-6.3-astra") return full;
