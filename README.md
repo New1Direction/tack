@@ -30,7 +30,13 @@ Try asking **“Run the tests and tell me what they cover.”**
 
 Use `/login` to connect an account, `/provider` to switch providers, `/model` to choose a model, and `/effort` to adjust reasoning. Type `/` for all commands.
 
-[Standalone binaries](https://github.com/New1Direction/tack/releases) are available for macOS and Linux on arm64 and x64.
+[Standalone binaries](https://github.com/New1Direction/tack/releases) are available for macOS and Linux on arm64 and x64. Or install directly with `install.sh`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/New1Direction/tack/main/install.sh | sh
+```
+
+Update an installed binary at any time with `tack upgrade`.
 
 ## Running a task
 

@@ -1,6 +1,6 @@
 import { ChatGPTAuth, readCreds } from "./chatgpt-auth.ts";
 import { probeClaudeCli } from "./claude-cli.ts";
-import { loadCustomProviders } from "./custom.ts";
+import { loadCustomProviders, mergeHeaders, resolveHeaders } from "./custom.ts";
 import { providerKey } from "./index.ts";
 import { effortLevels } from "./effort.ts";
 import { catalogModel } from "./catalog.ts";
@@ -152,13 +152,19 @@ export class AccountModels {
       default: {
         const custom = loadCustomProviders()[provider];
         if (!custom || custom.wire === "anthropic") return;
-        const headers: Record<string, string> = {};
+        const base: Record<string, string> = {};
         if (custom.keyEnv) {
           const key = providerKey(custom.keyEnv);
           if (!key) return;
-          headers.authorization = `Bearer ${key}`;
+          base.authorization = `Bearer ${key}`;
         }
-        response = await get(`${custom.baseUrl.replace(/\/+$/, "")}/models`, headers);
+        let extra: Record<string, string>;
+        try {
+          extra = resolveHeaders(custom.headers, providerKey, provider);
+        } catch {
+          return;
+        }
+        response = await get(`${custom.baseUrl.replace(/\/+$/, "")}/models`, mergeHeaders(base, extra));
         break;
       }
     }

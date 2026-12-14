@@ -10,9 +10,14 @@ import { AccountModels } from "../src/providers/account-models.ts";
 import { CATALOG, catalogModel } from "../src/providers/catalog.ts";
 import {
   customProvidersPath,
+  headerSecretNames,
   loadCustomProviders,
+  mergeHeaders,
+  parseHeaderEntry,
+  parseHeaders,
   providersCli,
   providersListing,
+  resolveHeaders,
   saveCustomProviders,
 } from "../src/providers/custom.ts";
 import { effortLevels, reasoningFields } from "../src/providers/effort.ts";
@@ -560,4 +565,103 @@ test("in-chat /provider add wizard configures custom provider + hidden key, and 
   } finally {
     chat.close();
   }
+});
+
+test("custom provider --header parses, validates, resolves secrets across wires & /models, and strips from bash", async () => {
+  expect(parseHeaderEntry("X-Gateway-Auth: Bearer ${GW_SECRET}")).toEqual(["X-Gateway-Auth", "Bearer ${GW_SECRET}"]);
+  expect(() => parseHeaderEntry("Content-Type: text/plain")).toThrow("override content-type");
+  expect(() => parseHeaderEntry("X-Bad: line1\nline2")).toThrow("single-line");
+  expect(() => parseHeaderEntry("X-Bad: ${lowercase}")).toThrow("capitals");
+  expect(headerSecretNames(parseHeaders(["X-A: ${ONE}", "X-B: static ${TWO} ${ONE}"]))).toEqual(["ONE", "TWO"]);
+  expect(mergeHeaders({ "content-type": "application/json", authorization: "Bearer a" }, { Authorization: "Bearer b", "X-Org": "tack" })).toEqual({
+    "content-type": "application/json",
+    authorization: "Bearer b",
+    "x-org": "tack",
+  });
+  expect(() => resolveHeaders({ "X-Key": "${MISSING_HDR_SECRET}" }, () => undefined, "--provider gw")).toThrow("MISSING_HDR_SECRET is not set");
+
+  const gwSecret = "gateway-header-secret-7766";
+  let sawChatHeaders: Record<string, string> = {};
+  const chatApi = serveMock({
+    async fetch(req) {
+      req.headers.forEach((v, k) => { sawChatHeaders[k] = v; });
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Headers ok." }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join("");
+      return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  stops.push(chatApi.stop);
+
+  const ws = tmpWorkspace("tack-custom-hdr-");
+  const addCode = providersCli([
+    "add", "hdr-gw",
+    "--base-url", chatApi.url,
+    "--model", "gw-model",
+    "--no-key",
+    "--header", "X-Gateway-Key: ${GW_HDR_SECRET}",
+    "--header", "X-Org-Id: acme",
+  ]);
+  expect(addCode).toBe(0);
+  expect(providersListing("hdr-gw")).toContain("headers X-Gateway-Key, X-Org-Id");
+  expect(providersListing("hdr-gw")).not.toContain(gwSecret);
+
+  setSecret("GW_HDR_SECRET", gwSecret);
+
+  globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+    expect(String(url)).toBe(`${chatApi.url}/models`);
+    const hdrs = init?.headers as Record<string, string>;
+    expect(hdrs["x-gateway-key"]).toBe(gwSecret);
+    expect(hdrs["x-org-id"]).toBe("acme");
+    return Response.json({ data: [{ id: "gw-model" }] });
+  }) as unknown as typeof fetch;
+  expect((await new AccountModels(false).list("hdr-gw", true))?.map((m) => m.model)).toEqual(["gw-model"]);
+  globalThis.fetch = savedFetch;
+
+  const r = await cli([...fixtureSandbox, "--provider", "hdr-gw", "--json", "-w", ws, "go"], {}, ws);
+  expect(r.code).toBe(0);
+  expect(sawChatHeaders["x-gateway-key"]).toBe(gwSecret);
+  expect(sawChatHeaders["x-org-id"]).toBe("acme");
+  expect(sawChatHeaders["content-type"]).toBe("application/json");
+
+  // Also confirm Anthropic & Responses custom providers send configured headers.
+  let antHeaders: Record<string, string> = {};
+  const antApi = serveMock({
+    async fetch(req) {
+      req.headers.forEach((v, k) => { antHeaders[k] = v; });
+      return new Response(
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1 } } })}\n\n` +
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n` +
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } })}\n\n` +
+        `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } })}\n\n` +
+        `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  stops.push(antApi.stop);
+  expect(providersCli(["add", "hdr-ant", "--base-url", antApi.url, "--wire", "anthropic", "--model", "m", "--no-key", "--header", "X-Custom-Ant: yes"])).toBe(0);
+  await createProvider("hdr-ant", "m", { maxTokens: 100, onRetry: undefined, runId: "r-ant" }).call("sys", [], []);
+  expect(antHeaders["x-custom-ant"]).toBe("yes");
+
+  let respHeaders: Record<string, string> = {};
+  const respApi = responsesServer({
+    token: () => true,
+    script: () => [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+  });
+  stops.push(respApi.stop);
+  expect(providersCli(["add", "hdr-resp", "--base-url", respApi.url, "--wire", "responses", "--model", "m", "--no-key", "--header", "X-Custom-Resp: ok"])).toBe(0);
+  const saved = globalThis.fetch;
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+    const h = (init?.headers ?? {}) as Record<string, string>;
+    respHeaders = { ...h };
+    return saved(url, init);
+  }) as typeof fetch;
+  try {
+    await createProvider("hdr-resp", "m", { maxTokens: 100, onRetry: undefined, runId: "r-resp" }).call("sys", [], []);
+  } finally {
+    globalThis.fetch = saved;
+  }
+  expect(respHeaders["x-custom-resp"]).toBe("ok");
 });

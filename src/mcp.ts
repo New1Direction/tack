@@ -19,6 +19,8 @@ import { dirname, join } from "node:path";
 import { isolatedEnv, isolatedSpec, parseSecretNames } from "./extensions.ts";
 import type { ExecutionLog } from "./log.ts";
 import { canonical, configDir } from "./paths.ts";
+import { headerSecretNames, mergeHeaders, parseHeaders, resolveHeaders } from "./providers/custom.ts";
+import { readSse } from "./providers/http.ts";
 import { readRegularFile } from "./transcript-file.ts";
 import { killGroup } from "./proc.ts";
 import { requestsDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
@@ -29,7 +31,9 @@ export type McpPolicy = "allow" | "ask" | "deny";
 const POLICIES: readonly McpPolicy[] = ["allow", "ask", "deny"];
 
 export interface McpServerConfig {
-  command: string[];
+  command?: string[];
+  url?: string;
+  headers?: Record<string, string>;
   description: string;
   network: boolean;
   policy: McpPolicy;
@@ -38,6 +42,7 @@ export interface McpServerConfig {
 
 const SERVER_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 const RESERVED_NAMES = new Set(["add", "list", "remove"]);
+const MCP_BLOCKED_HEADERS = new Set(["content-type", "accept", "mcp-session-id", "mcp-protocol-version", "content-length", "host"]);
 const PROTOCOL_VERSION = "2025-06-18";
 const START_TIMEOUT_MS = 30_000;
 const CALL_TIMEOUT_MS = 120_000;
@@ -56,16 +61,50 @@ const mcpRequests = (logDir: string) => join(requestsDir(logDir), "mcp");
 export function parseServer(name: string, raw: unknown): McpServerConfig {
   if (!SERVER_NAME_RE.test(name) || RESERVED_NAMES.has(name)) throw new Error(`server name ${name} must be lowercase letters, digits and dashes, and not add, list or remove`);
   const o = (raw ?? {}) as Record<string, unknown>;
-  if (!Array.isArray(o.command) || !o.command.length || !o.command.every((c) => typeof c === "string" && c)) throw new Error(`${name}: command must be a non-empty list of strings`);
   const policy = (o.policy ?? "ask") as McpPolicy;
   if (!POLICIES.includes(policy)) throw new Error(`${name}: policy must be allow, ask or deny`);
   if (o.network !== undefined && typeof o.network !== "boolean") throw new Error(`${name}: network must be true or false`);
+  const description = typeof o.description === "string" ? o.description.slice(0, 160) : "";
+  const explicitSecrets = parseSecretNames(o.secrets);
+
+  if (o.command !== undefined && o.url !== undefined) {
+    throw new Error(`${name}: specify command or url, not both`);
+  }
+  if (o.url !== undefined) {
+    if (typeof o.url !== "string" || !o.url.trim()) throw new Error(`${name}: url must be a non-empty http(s) URL`);
+    let parsed: URL;
+    try { parsed = new URL(o.url.trim()); } catch { throw new Error(`${name}: invalid url "${o.url}"`); }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error(`${name}: url must use https:// or http:// (got ${parsed.protocol})`);
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error(`${name}: url must not include credentials; store secrets with tack secret set`);
+    }
+    if (o.network === false) throw new Error(`${name}: remote MCP server requires network`);
+    const headers = parseHeaders(o.headers, `${name}: header`, MCP_BLOCKED_HEADERS);
+    const headerSecrets = headerSecretNames(headers);
+    const secrets = [...new Set([...explicitSecrets, ...headerSecrets])];
+    if (secrets.length > 1 && !headerSecrets.length) {
+      throw new Error(`${name}: multiple secrets on a remote server require --header templates (e.g. --header "X-Key: \${SECRET}")`);
+    }
+    return {
+      url: parsed.toString(),
+      ...(Object.keys(headers).length ? { headers } : {}),
+      description,
+      network: true,
+      policy,
+      secrets,
+    };
+  }
+
+  if (o.headers !== undefined) throw new Error(`${name}: headers require --url`);
+  if (!Array.isArray(o.command) || !o.command.length || !o.command.every((c) => typeof c === "string" && c)) throw new Error(`${name}: command must be a non-empty list of strings`);
   return {
     command: o.command as string[],
-    description: typeof o.description === "string" ? o.description.slice(0, 160) : "",
+    description,
     network: o.network === true,
     policy,
-    secrets: parseSecretNames(o.secrets),
+    secrets: explicitSecrets,
   };
 }
 
@@ -83,6 +122,7 @@ function saveMcpConfig(servers: Record<string, McpServerConfig>): void {
 
 const MCP_USAGE = `usage:
   tack mcp add <name> [--policy allow|ask|deny] [--network] [--secret NAME]... [--description TEXT] -- <command> [args...]
+  tack mcp add <name> --url <https://...> [--policy allow|ask|deny] [--secret NAME]... [--header "Name: Value"]... [--description TEXT]
   tack mcp list
   tack mcp remove <name>
 `;
@@ -92,8 +132,12 @@ export function mcpConfigCli(args: string[]): number {
   const [op, name] = args;
   const servers = loadMcpConfig();
   if (op === "list" && args.length === 1) {
-    const lines = Object.entries(servers).map(([n, s]) =>
-      `${n}  policy=${s.policy}  network=${s.network ? "on" : "off"}${s.secrets.length ? `  secrets=${s.secrets.join(",")}` : ""}\n  ${s.command.join(" ")}${s.description ? `\n  ${s.description}` : ""}\n`);
+    const lines = Object.entries(servers).map(([n, s]) => {
+      const target = s.url
+        ? `${s.url}${s.headers && Object.keys(s.headers).length ? `  headers=${Object.keys(s.headers).join(",")}` : ""}`
+        : s.command!.join(" ");
+      return `${n}  policy=${s.policy}  network=${s.network ? "on" : "off"}${s.secrets.length ? `  secrets=${s.secrets.join(",")}` : ""}\n  ${target}${s.description ? `\n  ${s.description}` : ""}\n`;
+    });
     process.stdout.write(lines.join("") || "no MCP servers (tack mcp add <name> -- <command>)\n");
     return 0;
   }
@@ -106,17 +150,26 @@ export function mcpConfigCli(args: string[]): number {
   }
   if (op === "add" && name) {
     const dash = args.indexOf("--");
-    if (dash < 0 || dash === args.length - 1) throw new Error("give the server's command after --");
-    const opts = args.slice(2, dash);
-    const entry: Record<string, unknown> = { command: args.slice(dash + 1), secrets: [] as string[] };
+    if (dash === args.length - 1) throw new Error("give the server's command after --");
+    const opts = dash >= 0 ? args.slice(2, dash) : args.slice(2);
+    const entry: Record<string, unknown> = { secrets: [] as string[], headers: [] as string[] };
     for (let i = 0; i < opts.length; i++) {
       const o = opts[i];
       if (o === "--network") entry.network = true;
       else if (o === "--policy") entry.policy = opts[++i];
       else if (o === "--secret") (entry.secrets as string[]).push(opts[++i] ?? "");
+      else if (o === "--url") entry.url = opts[++i] ?? "";
+      else if (o === "--header") (entry.headers as string[]).push(opts[++i] ?? "");
       else if (o === "--description") entry.description = opts[++i];
       else throw new Error(`unknown option ${o}\n${MCP_USAGE}`);
     }
+    if (dash >= 0) {
+      if (entry.url !== undefined) throw new Error("use --url or -- <command>, not both");
+      entry.command = args.slice(dash + 1);
+    } else if (entry.url === undefined) {
+      throw new Error("give --url <url> or the server's command after --");
+    }
+    if (!(entry.headers as string[]).length) delete entry.headers;
     const server = parseServer(name, entry);
     saveMcpConfig({ ...servers, [name]: server });
     process.stdout.write(`added ${name} (policy ${server.policy}, network ${server.network ? "on" : "off"})\n`);
@@ -130,8 +183,35 @@ export function mcpConfigCli(args: string[]): number {
 
 interface McpTool { name: string; description?: string; inputSchema?: unknown }
 
+interface McpTransport {
+  readonly name: string;
+  readonly config: McpServerConfig;
+  readonly started: boolean;
+  listTools(): Promise<McpTool[]>;
+  callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }>;
+  stop(): void;
+}
+
+function formatMcpToolResult(r: {
+  content?: Array<Record<string, unknown>>;
+  structuredContent?: unknown;
+  isError?: boolean;
+}): { text: string; isError: boolean } {
+  const parts = (r.content ?? []).map((c) => {
+    if (c.type === "text") return String(c.text ?? "");
+    if (c.type === "resource") {
+      const res = (c.resource ?? {}) as Record<string, unknown>;
+      return typeof res.text === "string" ? res.text : `[resource ${String(res.uri ?? "")}]`;
+    }
+    if (c.type === "resource_link") return `[resource ${String(c.uri ?? "")}]`;
+    return `[${String(c.type)} ${String(c.mimeType ?? "")} omitted]`;
+  });
+  if (!parts.length && r.structuredContent !== undefined) parts.push(JSON.stringify(r.structuredContent));
+  return { text: parts.join("\n"), isError: r.isError === true };
+}
+
 /** One running MCP server: a long-lived stdio process in its own sandbox, speaking JSON-RPC lines. */
-class McpServer {
+class McpServer implements McpTransport {
   private proc?: ChildProcess;
   private starting?: Promise<void>;
   private nextId = 1;
@@ -151,7 +231,7 @@ class McpServer {
 
   private async spawnAndInit(): Promise<void> {
     const spec = isolatedSpec(this.run, this.config.network);
-    const argv = wrapCommand(spec, this.config.command);
+    const argv = wrapCommand(spec, this.config.command!);
     const proc = spawn(argv[0]!, argv.slice(1), {
       cwd: spec.workspace, env: isolatedEnv(spec, readSecrets(this.config.secrets)), stdio: ["pipe", "pipe", "pipe"], detached: true,
     });
@@ -232,23 +312,148 @@ class McpServer {
     const r = (await this.request("tools/call", { name, arguments: args }, CALL_TIMEOUT_MS)) as {
       content?: Array<Record<string, unknown>>; structuredContent?: unknown; isError?: boolean;
     };
-    const parts = (r.content ?? []).map((c) => {
-      if (c.type === "text") return String(c.text ?? "");
-      if (c.type === "resource") {
-        const res = (c.resource ?? {}) as Record<string, unknown>;
-        return typeof res.text === "string" ? res.text : `[resource ${String(res.uri ?? "")}]`;
-      }
-      if (c.type === "resource_link") return `[resource ${String(c.uri ?? "")}]`;
-      return `[${String(c.type)} ${String(c.mimeType ?? "")} omitted]`;
-    });
-    if (!parts.length && r.structuredContent !== undefined) parts.push(JSON.stringify(r.structuredContent));
-    return { text: parts.join("\n"), isError: r.isError === true };
+    return formatMcpToolResult(r);
   }
 
   stop(): void {
     const pid = this.proc?.pid;
     this.failAll(new Error(`server ${this.name} stopped`));
     if (pid) killGroup(pid);
+  }
+}
+
+/** A remote MCP server over Streamable HTTP (JSON and SSE replies, Mcp-Session-Id propagation). */
+class RemoteMcpServer implements McpTransport {
+  private starting?: Promise<void>;
+  private nextId = 1;
+  private sessionId?: string;
+  private tools?: McpTool[];
+  private isStarted = false;
+
+  constructor(readonly name: string, readonly config: McpServerConfig) {}
+
+  get started(): boolean { return this.isStarted; }
+
+  private start(): Promise<void> {
+    this.starting ??= this.init().catch((e) => {
+      this.starting = undefined;
+      throw e;
+    });
+    return this.starting;
+  }
+
+  private buildHeaders(base: Record<string, string>): Record<string, string> {
+    const secrets = readSecrets(this.config.secrets);
+    const withSession = this.sessionId ? { ...base, "mcp-session-id": this.sessionId } : base;
+    const resolved = resolveHeaders(this.config.headers, (k) => secrets[k], `MCP server ${this.name}`);
+    const headers = mergeHeaders(withSession, resolved, ["content-type", "accept", "mcp-session-id", "mcp-protocol-version"]);
+    const templated = new Set(headerSecretNames(this.config.headers));
+    if (this.config.secrets.length === 1 && !headers.authorization && !templated.has(this.config.secrets[0]!)) {
+      headers.authorization = `Bearer ${secrets[this.config.secrets[0]!]}`;
+    }
+    return headers;
+  }
+
+  private async post(body: unknown, timeoutMs: number, allowEmpty = false): Promise<Response> {
+    const resp = await fetch(this.config.url!, {
+      method: "POST",
+      headers: this.buildHeaders({
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": PROTOCOL_VERSION,
+      }),
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const sid = resp.headers.get("mcp-session-id");
+    if (sid) this.sessionId = sid;
+    if (!resp.ok && !(allowEmpty && resp.status === 405)) {
+      throw new Error(`HTTP ${resp.status}: ${(await resp.text()).slice(0, 500)}`);
+    }
+    return resp;
+  }
+
+  private async rpc(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    const id = this.nextId++;
+    const resp = await this.post({ jsonrpc: "2.0", id, method, params }, timeoutMs);
+    type RpcMsg = { id?: unknown; result?: unknown; error?: { message?: string }; method?: string };
+    const extract = (payload: unknown): { matched: true; result: unknown } | { matched: false } => {
+      const items = Array.isArray(payload) ? payload : [payload];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const msg = item as RpcMsg;
+        if (msg.id === id && !msg.method) {
+          if (msg.error) throw new Error(msg.error.message ?? "server error");
+          return { matched: true, result: msg.result };
+        }
+      }
+      return { matched: false };
+    };
+    if (resp.headers.get("content-type")?.includes("text/event-stream")) {
+      for await (const ev of readSse(resp)) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(ev.data); } catch { continue; }
+        const hit = extract(parsed);
+        if (hit.matched) {
+          await resp.body?.cancel().catch(() => {});
+          return hit.result;
+        }
+      }
+      throw new Error(`server ${this.name} SSE stream ended without a reply to ${method}`);
+    }
+    const data = await resp.json();
+    const hit = extract(data);
+    if (!hit.matched) throw new Error(`server ${this.name} gave no matching JSON-RPC reply to ${method}`);
+    return hit.result;
+  }
+
+  private async init(): Promise<void> {
+    await this.rpc("initialize", {
+      protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "tack", version: "0" },
+    }, START_TIMEOUT_MS);
+    await this.post({ jsonrpc: "2.0", method: "notifications/initialized" }, START_TIMEOUT_MS, true)
+      .then((r) => r.body?.cancel().catch(() => {}));
+    this.isStarted = true;
+  }
+
+  async listTools(): Promise<McpTool[]> {
+    await this.start();
+    if (this.tools) return this.tools;
+    const tools: McpTool[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = (await this.rpc("tools/list", cursor ? { cursor } : {}, CALL_TIMEOUT_MS)) as { tools?: McpTool[]; nextCursor?: string };
+      tools.push(...(r.tools ?? []));
+      cursor = r.nextCursor;
+    } while (cursor);
+    this.tools = tools;
+    return tools;
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+    await this.start();
+    const r = (await this.rpc("tools/call", { name, arguments: args }, CALL_TIMEOUT_MS)) as {
+      content?: Array<Record<string, unknown>>; structuredContent?: unknown; isError?: boolean;
+    };
+    return formatMcpToolResult(r);
+  }
+
+  stop(): void {
+    const sid = this.sessionId;
+    this.sessionId = undefined;
+    this.starting = undefined;
+    this.tools = undefined;
+    this.isStarted = false;
+    if (sid && this.config.url) {
+      let headers: Record<string, string>;
+      try {
+        headers = this.buildHeaders({ "mcp-session-id": sid, "mcp-protocol-version": PROTOCOL_VERSION });
+      } catch {
+        headers = { "mcp-session-id": sid, "mcp-protocol-version": PROTOCOL_VERSION };
+      }
+      fetch(this.config.url, { method: "DELETE", headers, redirect: "error", signal: AbortSignal.timeout(2000) }).catch(() => {});
+    }
   }
 }
 
@@ -260,7 +465,7 @@ interface McpReply { text: string; is_error: boolean }
  * handled once, in order, logged as an mcp_call event, and answered with a reply file.
  */
 export class McpBroker {
-  private readonly servers = new Map<string, McpServer>();
+  private readonly servers = new Map<string, McpTransport>();
   private timer?: Timer;
   private burstTimer?: Timer;
   private watcher?: FSWatcher;
@@ -277,7 +482,9 @@ export class McpBroker {
     private readonly log: ExecutionLog,
     private readonly approve?: (request: EscapeRequest) => Promise<EscapeDecision>,
   ) {
-    for (const [name, config] of Object.entries(configs)) this.servers.set(name, new McpServer(name, config, run));
+    for (const [name, config] of Object.entries(configs)) {
+      this.servers.set(name, config.url ? new RemoteMcpServer(name, config) : new McpServer(name, config, run));
+    }
     this.dir = mcpRequests(canonical(log.dir));
   }
 

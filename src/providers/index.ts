@@ -2,7 +2,7 @@ import { BUILTIN_PROVIDERS, type BuiltinProvider, type Provider, type ProviderNa
 import { GeminiProvider } from "./gemini.ts";
 import { AnthropicProvider } from "./anthropic.ts";
 import { CATALOG, catalogModel, OPENAI_COMPATIBLE, OPENAI_COMPATIBLE_KEY_ENV } from "./catalog.ts";
-import { loadCustomProviders } from "./custom.ts";
+import { loadCustomProviders, resolveHeaders } from "./custom.ts";
 import { ChatCompletionsProvider } from "./chat-completions.ts";
 import { ChatGPTAuth } from "./chatgpt-auth.ts";
 import type { RetryOptions } from "./http.ts";
@@ -112,16 +112,17 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
   if (!custom) throw new Error(`--provider must be one of ${allProviders().join(", ")}`);
   const key = custom.keyEnv ? providerKey(custom.keyEnv) : "";
   if (custom.keyEnv && !key) throw missingKey(custom.keyEnv, name);
+  const headers = resolveHeaders(custom.headers, providerKey, `--provider ${name}`);
   const maxTokens = custom.maxTokens ? Math.min(opts.maxTokens, custom.maxTokens) : opts.maxTokens;
   if (custom.wire === "anthropic") {
-    return new AnthropicProvider(model, key ?? "", maxTokens, { onRetry: opts.onRetry }, opts.baseUrl ?? custom.baseUrl, "5m", name);
+    return new AnthropicProvider(model, key ?? "", maxTokens, { onRetry: opts.onRetry }, opts.baseUrl ?? custom.baseUrl, "5m", name, headers);
   }
   if (custom.wire === "responses") {
     return new ResponsesProvider(
       name,
       model,
       { token: async () => key ?? "" },
-      { onRetry: opts.onRetry, cacheKey: opts.runId, cacheTtl: opts.cacheTtl },
+      { onRetry: opts.onRetry, cacheKey: opts.runId, cacheTtl: opts.cacheTtl, headers },
       opts.baseUrl ?? custom.baseUrl,
     );
   }
@@ -129,6 +130,7 @@ export function createProvider(name: ProviderName, model: string, opts: Provider
     baseUrl: opts.baseUrl ?? custom.baseUrl,
     apiKey: key ?? "",
     maxTokens,
+    headers,
     onRetry: opts.onRetry,
   });
 }

@@ -1,13 +1,16 @@
 /**
- * Reruns a CI run once when a macOS job was cancelled before running any step: GitHub never gave it a machine,
- * so the 15-minute timeout cancelled it with nothing tested. Real test failures are never rerun, nor runs that
- * a newer push replaced (our concurrency rule cancels those on purpose), nor a run already on its second try.
+ * Reruns a CI run up to twice (attempts 1 and 2) when a macOS job was cancelled before running any step:
+ * GitHub never gave it a machine, so the timeout cancelled it with nothing tested. Real test failures are
+ * never rerun, nor runs that a newer push replaced (our concurrency rule cancels those on purpose), nor
+ * a run that has reached MAX_ATTEMPTS.
  *
  *   GITHUB_REPOSITORY=owner/repo RUN_ID=123 bun scripts/ci-rerun-stuck.ts [--dry-run]
  *
  * Called by .github/workflows/rerun-stuck.yml when the Test or Action workflow finishes. Needs `gh` and a token
  * with actions: write.
  */
+
+export const MAX_ATTEMPTS = 3;
 
 export interface Job { name: string; conclusion: string | null; steps?: { name: string }[] }
 export interface Run { id: number; run_attempt: number; conclusion: string | null; head_branch: string; workflow_id: number }
@@ -17,7 +20,7 @@ export interface Verdict { rerun: boolean; why: string }
 /** Decides from the run, its jobs and the newest run of the same workflow on the same branch. */
 export function decide(run: Run, jobs: readonly Job[], newestRunId: number): Verdict {
   if (run.conclusion !== "failure" && run.conclusion !== "cancelled") return { rerun: false, why: `the run ended ${run.conclusion}` };
-  if (run.run_attempt > 1) return { rerun: false, why: `already on attempt ${run.run_attempt}` };
+  if (run.run_attempt >= MAX_ATTEMPTS) return { rerun: false, why: `already on attempt ${run.run_attempt}` };
   if (newestRunId !== run.id) return { rerun: false, why: `run ${newestRunId} replaced it` };
   const failed = jobs.filter((j) => j.conclusion === "failure");
   if (failed.length) return { rerun: false, why: `a job really failed: ${failed.map((j) => j.name).join(", ")}` };

@@ -49,7 +49,9 @@ function installProbe(config: string, network = false) {
 
 test("manifests are checked: names, reserved tools and commands, at least one tool or command", () => {
   const base = { name: "x", command: ["run"], tools: [{ name: "t", description: "d" }] };
-  expect(parseManifest(base)).toMatchObject({ name: "x", version: "0.0.0", network: false });
+  expect(parseManifest(base)).toMatchObject({ name: "x", version: "0.0.0", network: false, persistent: false });
+  expect(parseManifest({ ...base, persistent: true }).persistent).toBe(true);
+  expect(() => parseManifest({ ...base, persistent: "yes" })).toThrow("persistent");
   expect(() => parseManifest({ ...base, name: "Bad" })).toThrow("lowercase");
   expect(() => parseManifest({ ...base, tools: [{ name: "bash", description: "d" }] })).toThrow("invalid or taken");
   expect(() => parseManifest({ ...base, tools: [], commands: [{ name: "sandbox", description: "d" }] })).toThrow("invalid or taken");
@@ -152,4 +154,92 @@ test.skipIf(!hasSandbox || !hasLoopback)("an extension whose manifest allows the
   expect(exec.output).toContain("write log: BLOCKED");
   expect(exec.output).toContain("read config: BLOCKED");
   expect(exec).toMatchObject({ network: true, sandbox: "workspace" });
+}, 60_000);
+
+const PERSISTENT_WORKER = `
+import { readFileSync } from "node:fs";
+import * as readline from "node:readline";
+let count = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  const req = JSON.parse(line);
+  if (req.kind === "command" && req.name === "crash") process.exit(2);
+  if (req.kind === "tool" && req.name === "probe_cfg") {
+    let blocked = false;
+    try { readFileSync(req.arguments.config + "/planted.txt", "utf8"); } catch { blocked = true; }
+    console.log(JSON.stringify({ id: req.id, text: "cfg_blocked=" + blocked, is_error: false }));
+    continue;
+  }
+  count++;
+  const detail = req.kind === "command" ? req.args : (req.arguments?.text ?? "");
+  console.log(JSON.stringify({ id: req.id, text: "pid=" + process.pid + " count=" + count + " " + detail, is_error: false }));
+}
+`;
+
+test.skipIf(!hasSandbox)("persistent extension keeps one sandboxed worker across calls, respawns after exit, and stops cleanly", async () => {
+  const config = tmpWorkspace("tack-ext-persist-");
+  writeFileSync(join(config, "planted.txt"), "secret");
+  const dir = join(config, "extensions", "stateful");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "worker.js"), PERSISTENT_WORKER);
+  writeFileSync(join(dir, "extension.json"), JSON.stringify({
+    name: "stateful", version: "2.0.0", command: [process.execPath, "./worker.js"], network: false, persistent: true,
+    tools: [
+      { name: "inc", description: "Increment in-memory counter", input_schema: { type: "object", properties: { text: { type: "string" } } } },
+      { name: "probe_cfg", description: "Probe config isolation", input_schema: { type: "object", properties: { config: { type: "string" } } } },
+    ],
+    commands: [
+      { name: "inc-cmd", description: "Increment via command" },
+      { name: "crash", description: "Exit worker" },
+    ],
+  }));
+
+  const ws = tmpWorkspace();
+  const runDir = join(ws, ".harness", "runs", "r1");
+  mkdirSync(runDir, { recursive: true });
+  const log = new ExecutionLog(join(runDir, "log"));
+  const { extensions, skipped } = installExtensions(join(runDir, "extensions"), join(config, "extensions"));
+  expect(skipped).toEqual([]);
+  const host = new ExtensionHost(extensions, { mode: "none", kind: detectSandboxKind(), workspace: ws, logDir: log.dir, network: true });
+  try {
+    const r1 = await host.callTool("inc", { text: "a" });
+    const r2 = await host.runCommand("inc-cmd", "b");
+    const r3 = await host.callTool("inc", { text: "c" });
+    const pid1 = /pid=(\d+)/.exec(r1.text)?.[1];
+    expect(pid1).toBeTruthy();
+    expect(r1.text).toBe(`pid=${pid1} count=1 a`);
+    expect(r2.text).toBe(`pid=${pid1} count=2 b`);
+    expect(r3.text).toBe(`pid=${pid1} count=3 c`);
+    expect(r1.meta).toMatchObject({ persistent: true, sandbox: "workspace", network: false });
+
+    expect((await host.callTool("probe_cfg", { config })).text).toBe("cfg_blocked=true");
+
+    const dead = await host.runCommand("crash", "");
+    expect(dead.isError).toBe(true);
+    const r4 = await host.callTool("inc", { text: "after" });
+    const pid2 = /pid=(\d+)/.exec(r4.text)?.[1];
+    expect(pid2).toBeTruthy();
+    expect(r4.text).toBe(`pid=${pid2} count=1 after`);
+  } finally {
+    host.stop();
+  }
+
+  // Also check end-to-end CLI run records persistent: true in run_start.
+  const api = anthropicServer((turn) => {
+    if (turn === 1) return { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "inc", input: { text: "first" } }] };
+    if (turn === 2) return { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t2", name: "inc", input: { text: "second" } }] };
+    return { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] };
+  });
+  stops.push(api.stop);
+  const ws2 = tmpWorkspace("tack-ext-persist-e2e-");
+  const r = await runCli(["--provider", "claude-api", "--json", "-w", ws2, "use persistent extension"],
+    { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url, TACK_CONFIG_DIR: config }, ws2);
+  expect(r.code).toBe(0);
+  const entries = readLog(outcomeOf(r).log as string);
+  expect(entries[0]!.extensions).toEqual([expect.objectContaining({ name: "stateful", persistent: true })]);
+  const calls = entries.filter((e) => e.event === "tool_exec" && e.name === "inc");
+  expect(calls).toHaveLength(2);
+  expect(String(calls[0]!.output)).toContain("count=1 first");
+  expect(String(calls[1]!.output)).toContain("count=2 second");
 }, 60_000);

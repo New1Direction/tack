@@ -1,5 +1,6 @@
 import type { Message, ModelResponse, Provider, ProviderName, StreamHandlers, ToolCall, ToolDefinition } from "../types.ts";
 import type { CacheTtl } from "../cache-policy.ts";
+import { mergeHeaders } from "./custom.ts";
 import { fetchWithRetry, HttpError, readSse, type RetryOptions } from "./http.ts";
 
 type Item = Record<string, unknown>;
@@ -125,6 +126,7 @@ export class ResponsesProvider implements Provider {
       cacheKey: string;
       /** "12h" asks for the 12-hour cache (2.5x write price); the default "30m" sends nothing extra. */
       cacheTtl?: CacheTtl;
+      headers?: Record<string, string>;
     },
     private readonly baseUrl = process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
   ) {}
@@ -153,13 +155,13 @@ export class ResponsesProvider implements Provider {
             const tok = await this.auth.token();
             return {
               method: "POST",
-              headers: {
+              headers: mergeHeaders({
                 "content-type": "application/json",
                 ...(tok ? { authorization: `Bearer ${tok}` } : {}),
                 // Same key as prompt_cache_key: routes every turn of one run to the same cache.
                 "session-id": this.opts.cacheKey,
                 "x-client-request-id": this.opts.cacheKey,
-              },
+              }, this.opts.headers),
               body,
             };
           },

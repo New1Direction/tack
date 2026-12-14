@@ -20,6 +20,7 @@ An extension adds tools the model can call and commands you can type in chat (`/
   "version": "0.1.0",
   "command": ["bun", "./main.js"],
   "network": false,
+  "persistent": false,
   "tools": [{ "name": "shout", "description": "Return the text in capitals",
               "input_schema": { "type": "object", "properties": { "text": { "type": "string" } } } }],
   "commands": [{ "name": "ping", "description": "Replies pong" }]
@@ -28,7 +29,7 @@ An extension adds tools the model can call and commands you can type in chat (`/
 
 Tack starts `command` from the workspace directory for each call. Arguments starting with `./` resolve inside the extension folder. The program receives one JSON request on stdin, such as `{"kind":"tool","name":"shout","arguments":{"text":"hello"}}` or `{"kind":"command","name":"ping","args":""}`. It returns one JSON line on stdout, such as `{"text":"HELLO","is_error":false}`.
 
-Each call uses a fresh sandboxed process. In-memory state and connections end with the call. To remember something, write it to a file in the workspace, or put it in the reply so the model has it.
+By default, each call uses a fresh sandboxed process. Set `"persistent": true` in `extension.json` to keep one sandboxed worker alive across calls in a run, speaking newline-delimited JSON requests (`{"id":1,"kind":...}`) and replies (`{"id":1,"text":"...","is_error":false}`). In-memory state ends when the run ends or the worker exits. To remember something across runs, write it to a file in the workspace, or put it in the reply so the model has it.
 
 ### Extension permissions
 
@@ -43,6 +44,8 @@ Each call uses a fresh sandboxed process. In-memory state and connections end wi
 
 ```sh
 tack mcp add github --policy ask --network --secret GITHUB_TOKEN --description "GitHub issues and PRs" -- github-mcp-server stdio
+tack mcp add linear --url https://mcp.linear.app/mcp --policy ask --secret LINEAR_KEY --description "Linear issues"
+tack mcp add gw --url https://mcp.example.com/mcp --policy allow --header "X-Api-Key: \${GW_KEY}"
 printf %s "$TOKEN" | tack secret set GITHUB_TOKEN
 tack mcp list            # tack mcp remove <name>
 ```
@@ -59,7 +62,8 @@ tack mcp github list_issues --json '{"repo": "o/r"}'   # call one (or give the J
 
 - The command hands its request to Tack through the run folder. Tack, outside the sandbox, checks the server's policy, calls the server, records the call in the sealed log as `mcp_call`, and returns the result.
 - With `allow`, Tack runs the call. With `ask`, it asks you to type `yes` each time. Unattended runs deny these requests unless started with `--approve-unsandboxed`. With `deny`, Tack refuses the request before starting the server.
-- **Every server runs in its own OS sandbox,** using the extension profile. Logs and receipts are read-only or hidden, `~/.config/tack` is hidden, and the server has the same workspace access as the model’s commands. Network access requires `--network`. Keep server programs outside `~/.config/tack`, which servers can't read either.
-- A server gets a clean environment with only the secrets it names. Servers can't see each other's secrets, and the model's commands see none.
+- **Local stdio servers run in their own OS sandbox,** using the extension profile. Logs and receipts are read-only or hidden, `~/.config/tack` is hidden, and the server has the same workspace access as the model’s commands. Network access requires `--network`. Keep server programs outside `~/.config/tack`, which servers can't read either.
+- **Remote Streamable HTTP servers (`--url`)** are called by Tack outside the model’s sandbox (supporting JSON and SSE replies and `Mcp-Session-Id`). With one `--secret` and no custom `Authorization` header, Tack sends `Authorization: Bearer <secret>`. Secret-backed headers (`--header "X-Key: \${NAME}"`) stay out of the model's environment and are scrubbed from the execution log.
+- A server gets only the secrets it names. Servers can't see each other's secrets, and the model's commands see none.
 - Servers start on first use and stop when the run ends. Requests from a server back to the client (sampling, roots, elicitation) are refused.
-- MCP needs the OS sandbox and the shell. Tack skips servers if either is unavailable. `--no-mcp` skips them.
+- Local MCP servers need the OS sandbox and the shell; remote HTTP servers only need `--no-shell` off. `--no-mcp` skips all servers.

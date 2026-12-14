@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { migrateConfig } from "../config-migrate.ts";
 import { configDir } from "../paths.ts";
 import { parsePriceFlag, type Rates } from "../pricing.ts";
+import { addSecretValues } from "../redact.ts";
 import { SECRET_NAME_RE, storedSecret } from "../secrets.ts";
 import { BUILTIN_PROVIDERS } from "../types.ts";
 import { CATALOG, OPENAI_COMPATIBLE, catalogModel, catalogRates, type CatalogModel, type CatalogProvider } from "./catalog.ts";
@@ -32,12 +33,17 @@ export interface CustomProviderConfig {
   maxTokens: number | null;
   cost?: CustomCost | null;
   efforts?: string[];
+  headers?: Record<string, string>;
 }
 
 const PROVIDER_ID_RE = /^[a-z][a-z0-9-]{0,39}$/;
 const RESERVED_IDS = new Set(["add", "list", "remove", ...BUILTIN_PROVIDERS, OPENAI_COMPATIBLE]);
 const MODEL_ID_BAD = /[\s\x00-\x1f\x7f]/;
 const ALLOWED_EFFORTS = new Set(["off", "on", "none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HEADER_CTRL = /[\r\n\0]/;
+const HEADER_SECRET_RE = /\$\{([^}]*)\}/g;
+const DEFAULT_BLOCKED_HEADERS = new Set(["content-type", "content-length", "host"]);
 
 export const customProvidersPath = (): string => join(configDir(), "providers.json");
 
@@ -101,6 +107,111 @@ function parseEfforts(raw: unknown, label: string): string[] {
   return out;
 }
 
+/** Validates one "Name: Value" header string and any ${SECRET} references. */
+export function parseHeaderEntry(
+  raw: string,
+  label = "header",
+  blocked: ReadonlySet<string> = DEFAULT_BLOCKED_HEADERS,
+): [string, string] {
+  if (typeof raw !== "string") throw new Error(`${label} must be "Name: Value"`);
+  const colon = raw.indexOf(":");
+  if (colon <= 0) throw new Error(`${label} must be "Name: Value"`);
+  const name = raw.slice(0, colon).trim();
+  const value = raw.slice(colon + 1).trim();
+  if (!name || HEADER_CTRL.test(name) || !HEADER_NAME_RE.test(name)) {
+    throw new Error(`${label} name "${name}" is not a valid HTTP header name`);
+  }
+  if (blocked.has(name.toLowerCase())) {
+    throw new Error(`${label} cannot override ${name.toLowerCase()}`);
+  }
+  if (!value || HEADER_CTRL.test(value) || value.length > 1024) {
+    throw new Error(`${label} "${name}" must have a single-line value under 1024 characters`);
+  }
+  for (const m of value.matchAll(HEADER_SECRET_RE)) {
+    const secret = m[1] ?? "";
+    if (!SECRET_NAME_RE.test(secret)) {
+      throw new Error(`${label} secret reference "\${${secret}}" must use capitals, digits and _ (like API_KEY)`);
+    }
+  }
+  return [name, value];
+}
+
+/** Validates a list of "--header Name: Value" flags or an object of header templates. */
+export function parseHeaders(
+  raw: unknown,
+  label = "header",
+  blocked: ReadonlySet<string> = DEFAULT_BLOCKED_HEADERS,
+): Record<string, string> {
+  if (raw === undefined || raw === null) return {};
+  const entries: Array<[string, string]> = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) entries.push(parseHeaderEntry(item, label, blocked));
+  } else if (typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v !== "string") throw new Error(`${label} "${k}" value must be a string`);
+      entries.push(parseHeaderEntry(`${k}: ${v}`, label, blocked));
+    }
+  } else {
+    throw new Error(`${label} must be "Name: Value"`);
+  }
+  const byLower = new Map<string, [string, string]>();
+  for (const [k, v] of entries) byLower.set(k.toLowerCase(), [k, v]);
+  return Object.fromEntries(byLower.values());
+}
+
+/** Secret variable names referenced via ${SECRET} in configured header templates. */
+export function headerSecretNames(headers?: Record<string, string>): string[] {
+  if (!headers) return [];
+  const names = new Set<string>();
+  for (const value of Object.values(headers)) {
+    for (const m of value.matchAll(HEADER_SECRET_RE)) {
+      if (m[1] && SECRET_NAME_RE.test(m[1])) names.add(m[1]);
+    }
+  }
+  return [...names];
+}
+
+/** Expands ${SECRET} templates using lookup() and registers resolved secret values for log scrubbing. */
+export function resolveHeaders(
+  headers: Record<string, string> | undefined,
+  lookup: (name: string) => string | undefined,
+  label: string,
+): Record<string, string> {
+  if (!headers) return {};
+  const out: Record<string, string> = {};
+  for (const [name, template] of Object.entries(headers)) {
+    const value = template.replace(HEADER_SECRET_RE, (_m, secret: string) => {
+      const resolved = lookup(secret);
+      if (!resolved) {
+        throw new Error(`${secret} is not set (needed for ${label} header ${name}). Set it in the environment, or store it with: tack secret set ${secret}`);
+      }
+      addSecretValues([resolved]);
+      return resolved;
+    });
+    if (HEADER_CTRL.test(value)) throw new Error(`${label} header ${name} resolved to an invalid control character`);
+    out[name] = value;
+  }
+  return out;
+}
+
+/** Case-insensitively merges extra headers onto base headers, preserving locked keys. */
+export function mergeHeaders(
+  base: Record<string, string>,
+  extra?: Record<string, string>,
+  locked: readonly string[] = ["content-type"],
+): Record<string, string> {
+  const lockedSet = new Set(locked.map((k) => k.toLowerCase()));
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) out[k.toLowerCase()] = v;
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      const lower = k.toLowerCase();
+      if (!lockedSet.has(lower)) out[lower] = v;
+    }
+  }
+  return out;
+}
+
 /** Validates one custom provider record from providers.json or CLI options. */
 export function parseCustomProvider(id: string, raw: unknown): CustomProviderConfig {
   if (!PROVIDER_ID_RE.test(id)) {
@@ -143,6 +254,7 @@ export function parseCustomProvider(id: string, raw: unknown): CustomProviderCon
     : "";
   const cost = parseCost(o.cost, `${id}: price`);
   const efforts = parseEfforts(o.efforts, `${id}: effort`);
+  const headers = parseHeaders(o.headers, `${id}: header`);
   return {
     name: cleanName || id,
     baseUrl,
@@ -153,6 +265,7 @@ export function parseCustomProvider(id: string, raw: unknown): CustomProviderCon
     maxTokens: parsePositiveInt(o.maxTokens, `${id}: maxTokens`),
     ...(cost ? { cost } : {}),
     ...(efforts.length ? { efforts } : {}),
+    ...(Object.keys(headers).length ? { headers } : {}),
   };
 }
 
@@ -257,7 +370,8 @@ export function providersListing(name?: string): string {
   const cus = custom[name];
   if (cus) {
     const effortNote = cus.efforts?.length ? `, effort ${cus.efforts.join(",")}` : "";
-    const header = `${cus.name} (${cus.baseUrl}, wire ${cus.wire}, key ${cus.keyEnv ? `in ${cus.keyEnv}` : "none"}${effortNote})`;
+    const headerNote = cus.headers && Object.keys(cus.headers).length ? `, headers ${Object.keys(cus.headers).join(", ")}` : "";
+    const header = `${cus.name} (${cus.baseUrl}, wire ${cus.wire}, key ${cus.keyEnv ? `in ${cus.keyEnv}` : "none"}${effortNote}${headerNote})`;
     if (!cus.models.length) {
       const priceNote = cus.cost ? ` · price ${cus.cost.in}/${cus.cost.out} USD/M` : "";
       return `${header}\n(no pinned models; use --model <id> or /model${cus.wire === "anthropic" ? "" : " to query /models"}${priceNote})\n`;
@@ -272,7 +386,7 @@ export function providersListing(name?: string): string {
 const PROVIDERS_USAGE = `usage:
   tack providers [list]
   tack providers <name>
-  tack providers add <id> --base-url <url> [--model <m>]... [--wire chat|anthropic|responses] [--key-env NAME | --no-key] [--name TITLE] [--context-window N] [--max-tokens N] [--price in,out[,cacheRead[,cacheWrite]]] [--effort l1,l2,...]
+  tack providers add <id> --base-url <url> [--model <m>]... [--wire chat|anthropic|responses] [--key-env NAME | --no-key] [--header "Name: Value"]... [--name TITLE] [--context-window N] [--max-tokens N] [--price in,out[,cacheRead[,cacheWrite]]] [--effort l1,l2,...]
   tack providers remove <id>
 `;
 
@@ -297,7 +411,7 @@ export function providersCli(args: string[]): number {
       return 2;
     }
     const opts = args.slice(2);
-    const entry: Record<string, unknown> = { models: [] as string[], efforts: [] as string[] };
+    const entry: Record<string, unknown> = { models: [] as string[], efforts: [] as string[], headers: [] as string[] };
     let sawNoKey = false;
     let sawKeyEnv = false;
     for (let i = 0; i < opts.length; i++) {
@@ -311,6 +425,7 @@ export function providersCli(args: string[]): number {
       else if (flag === "--wire") entry.wire = nextValue();
       else if (flag === "--key-env") { entry.keyEnv = nextValue(); sawKeyEnv = true; }
       else if (flag === "--no-key") { entry.keyEnv = ""; sawNoKey = true; }
+      else if (flag === "--header") (entry.headers as string[]).push(nextValue());
       else if (flag === "--name") entry.name = nextValue();
       else if (flag === "--context-window") entry.contextWindow = nextValue();
       else if (flag === "--max-tokens") entry.maxTokens = nextValue();
@@ -323,8 +438,11 @@ export function providersCli(args: string[]): number {
     const existing = loadCustomProviders();
     saveCustomProviders({ ...existing, [id]: cfg });
     process.stdout.write(`added ${id} (${cfg.baseUrl}, wire ${cfg.wire}, key ${cfg.keyEnv || "none"})\n`);
-    if (cfg.keyEnv && !process.env[cfg.keyEnv] && !storedSecret(cfg.keyEnv)) {
-      process.stdout.write(`set its key before use: tack secret set ${cfg.keyEnv}  (or use /login ${id} in chat)\n`);
+    const needed = [...new Set([...(cfg.keyEnv ? [cfg.keyEnv] : []), ...headerSecretNames(cfg.headers)])];
+    const missing = needed.filter((k) => !process.env[k] && !storedSecret(k));
+    if (missing.length) {
+      const cmds = missing.map((k) => `tack secret set ${k}`).join("; ");
+      process.stdout.write(`set missing secret(s) before use: ${cmds}${cfg.keyEnv && missing.includes(cfg.keyEnv) ? `  (or use /login ${id} in chat)` : ""}\n`);
     }
     return 0;
   }

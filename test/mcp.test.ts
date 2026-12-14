@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import { ExtensionHost, installExtensions } from "../src/extensions.ts";
 import { ExecutionLog } from "../src/log.ts";
-import { loadMcpConfig, parseServer } from "../src/mcp.ts";
+import { loadMcpConfig, McpBroker, mcpClientCli, parseServer } from "../src/mcp.ts";
 import { detectSandboxKind } from "../src/sandbox.ts";
 import { readSecrets, setSecret } from "../src/secrets.ts";
 import { hasLoopback, hasSandbox } from "./host.ts";
@@ -244,3 +244,170 @@ for (const [label, args] of [["workspace", []], ["none", ["--sandbox", "none", "
     expect((await runCli(["verify", log], { TACK_CONFIG_DIR: config }, ws)).code).toBe(0);
   }, 90_000);
 }
+
+test("remote MCP config validates URLs, network, headers and multiple secrets", () => {
+  expect(parseServer("remote", { url: "https://mcp.example.com/mcp" })).toEqual({
+    url: "https://mcp.example.com/mcp", description: "", network: true, policy: "ask", secrets: [],
+  });
+  expect(parseServer("remote", {
+    url: "https://mcp.example.com/mcp",
+    policy: "allow",
+    headers: { "X-Api-Key": "${REMOTE_KEY}", "X-Org": "acme" },
+  })).toEqual({
+    url: "https://mcp.example.com/mcp",
+    headers: { "X-Api-Key": "${REMOTE_KEY}", "X-Org": "acme" },
+    description: "",
+    network: true,
+    policy: "allow",
+    secrets: ["REMOTE_KEY"],
+  });
+  expect(() => parseServer("remote", { url: "https://user:pass@mcp.example.com/mcp" })).toThrow("credentials");
+  expect(() => parseServer("remote", { url: "https://mcp.example.com/mcp", command: ["x"] })).toThrow("not both");
+  expect(() => parseServer("remote", { url: "https://mcp.example.com/mcp", network: false })).toThrow("requires network");
+  expect(() => parseServer("local", { command: ["x"], headers: { "X-Test": "1" } })).toThrow("headers require --url");
+  expect(() => parseServer("remote", { url: "https://mcp.example.com/mcp", secrets: ["A_KEY", "B_KEY"] })).toThrow("multiple secrets");
+  expect(() => parseServer("remote", { url: "https://mcp.example.com/mcp", headers: { "Mcp-Session-Id": "bad" } })).toThrow("override mcp-session-id");
+});
+
+test.skipIf(!hasSandbox || !hasLoopback)("remote Streamable HTTP MCP servers work (JSON + SSE), inject secrets/headers, propagate session-id and scrub logs", async () => {
+  const config = tmpWorkspace("tack-rmcp-config-");
+  const ws = tmpWorkspace("tack-rmcp-ws-");
+  mkdirSync(join(config, "secrets"), { recursive: true, mode: 0o700 });
+  const GATEWAY_SECRET = "gw-secret-99887766";
+  const BEARER_SECRET = "bearer-secret-11223344";
+  writeFileSync(join(config, "secrets", "GW_TOKEN"), GATEWAY_SECRET, { mode: 0o600 });
+  writeFileSync(join(config, "secrets", "REMOTE_BEARER"), BEARER_SECRET, { mode: 0o600 });
+
+  const seen: Array<{ method: string; rpcMethod?: string; sid?: string | null; headers: Record<string, string> }> = [];
+  const deletedSessions: string[] = [];
+  let blockedHits = 0;
+
+  const remoteServer = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path === "/denied" || path === "/ask") {
+        blockedHits++;
+        return new Response("should not be hit", { status: 500 });
+      }
+      if (req.method === "DELETE") {
+        const sid = req.headers.get("mcp-session-id");
+        if (sid) deletedSessions.push(sid);
+        return new Response(null, { status: 204 });
+      }
+      const body = (await req.json()) as { id?: number; method: string; params?: Record<string, unknown> };
+      const hdrs: Record<string, string> = {};
+      req.headers.forEach((v, k) => { hdrs[k] = v; });
+      seen.push({ method: req.method, rpcMethod: body.method, sid: req.headers.get("mcp-session-id"), headers: hdrs });
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202, headers: { "mcp-session-id": "sess-123" } });
+      }
+      if (body.method === "initialize") {
+        return Response.json(
+          { jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "remote", version: "1" } } },
+          { headers: { "mcp-session-id": "sess-123" } },
+        );
+      }
+      if (body.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [
+              { name: "echo", description: "JSON echo", inputSchema: { type: "object" } },
+              { name: "stream_echo", description: "SSE echo", inputSchema: { type: "object" } },
+            ],
+          },
+        });
+      }
+      if (body.method === "tools/call") {
+        const name = String(body.params?.name ?? "");
+        const args = (body.params?.arguments ?? {}) as { text?: string };
+        if (name === "stream_echo") {
+          const payload = JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: `sse:${args.text ?? ""}:hdr=${hdrs["x-gateway-key"] ?? ""}` }] } });
+          return new Response(`event: message\ndata: ${payload}\n\n`, {
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { content: [{ type: "text", text: `json:${args.text ?? ""}:auth=${hdrs.authorization ?? ""}` }] },
+        });
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "unknown method" } });
+    },
+  });
+  stops.push(() => remoteServer.stop(true));
+  const base = `http://127.0.0.1:${remoteServer.port}`;
+
+  expect((await runCli([
+    "mcp", "add", "rjson", "--url", `${base}/mcp`, "--policy", "allow", "--secret", "REMOTE_BEARER", "--description", "Bearer remote",
+  ], { TACK_CONFIG_DIR: config }, ws)).code).toBe(0);
+  expect((await runCli([
+    "mcp", "add", "rsse", "--url", `${base}/sse`, "--policy", "allow", "--header", "X-Gateway-Key: ${GW_TOKEN}", "--header", "X-Org: tack",
+  ], { TACK_CONFIG_DIR: config }, ws)).code).toBe(0);
+  expect((await runCli(["mcp", "add", "rdeny", "--url", `${base}/denied`, "--policy", "deny"], { TACK_CONFIG_DIR: config }, ws)).code).toBe(0);
+  expect((await runCli(["mcp", "add", "rask", "--url", `${base}/ask`, "--policy", "ask"], { TACK_CONFIG_DIR: config }, ws)).code).toBe(0);
+
+  const listOut = (await runCli(["mcp", "list"], { TACK_CONFIG_DIR: config }, ws)).stdout;
+  expect(listOut).toContain(`${base}/sse  headers=X-Gateway-Key,X-Org`);
+  expect(listOut).not.toContain(GATEWAY_SECRET);
+
+  const api = anthropicServer((turn) => {
+    if (turn === 1) {
+      const command = [
+        "tack mcp",
+        "tack mcp rjson",
+        `tack mcp rjson echo --json '{"text":"hi"}'`,
+        `tack mcp rsse stream_echo --json '{"text":"stream"}'`,
+        `tack mcp rdeny echo --json '{"text":"x"}'; echo "deny:$?"`,
+        `tack mcp rask echo --json '{"text":"x"}'; echo "ask:$?"`,
+      ].join("; ");
+      return { stop_reason: "tool_use", content: [{ type: "tool_use", id: "t1", name: "bash", input: { command } }] };
+    }
+    return { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] };
+  });
+  stops.push(api.stop);
+
+  const r = await runCli(
+    ["--provider", "claude-api", "--json", "-w", ws, "call remote mcp"],
+    { ANTHROPIC_API_KEY: "test-key", ANTHROPIC_BASE_URL: api.url, TACK_CONFIG_DIR: config },
+    ws,
+  );
+  expect(r.code).toBe(0);
+  const log = outcomeOf(r).log as string;
+  const entries = readLog(log);
+  const raw = readFileSync(log, "utf8");
+  const bash = entries.find((e) => e.event === "tool_exec" && e.name === "bash")!.output as string;
+
+  expect(bash).toContain("json:hi:auth=Bearer [REDACTED:configured_secret]");
+  expect(bash).toContain("sse:stream:hdr=[REDACTED:configured_secret]");
+  expect(bash).toContain("deny:1");
+  expect(bash).toContain("ask:1");
+  expect(blockedHits).toBe(0);
+  expect(raw).not.toContain(GATEWAY_SECRET);
+  expect(raw).not.toContain(BEARER_SECRET);
+  expect(raw).toContain("[REDACTED:configured_secret]");
+  expect(seen.some((s) => s.rpcMethod === "tools/call" && s.sid === "sess-123" && s.headers["x-org"] === "tack")).toBe(true);
+  expect(entries[0]!.mcp).toEqual(expect.arrayContaining([expect.objectContaining({ name: "rsse", url: `${base}/sse`, policy: "allow" })]));
+  expect((await runCli(["verify", log], { TACK_CONFIG_DIR: config }, ws)).code).toBe(0);
+
+  // Verify RemoteMcpServer.stop() sends DELETE with mcp-session-id deterministically in-process.
+  const savedCfg = process.env.TACK_CONFIG_DIR;
+  process.env.TACK_CONFIG_DIR = config;
+  const log2 = new ExecutionLog(join(ws, ".harness", "runs", "r-del", "log"));
+  const broker = new McpBroker({ rjson: loadMcpConfig(join(config, "mcp.json")).rjson! },
+    { mode: "none", kind: null, workspace: ws, logDir: log2.dir, network: true }, log2);
+  broker.start();
+  try {
+    expect(await mcpClientCli(["rjson", "echo", "--json", '{"text":"bye"}'], log2.path)).toBe(0);
+  } finally {
+    broker.stop();
+    process.env.TACK_CONFIG_DIR = savedCfg;
+  }
+  const deadline = Date.now() + 500;
+  while (!deletedSessions.includes("sess-123") && Date.now() < deadline) await Bun.sleep(10);
+  expect(deletedSessions).toContain("sess-123");
+}, 60_000);

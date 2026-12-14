@@ -42,6 +42,12 @@ async function dispatch(): Promise<void> {
     process.exitCode = providersCli(Bun.argv.slice(3));
     return;
   }
+  if (sub === "upgrade") {
+    if (process.env.TACK_LOG) throw new Error("upgrade Tack outside a run");
+    const { upgradeCli } = await import("./upgrade.ts");
+    process.exitCode = await upgradeCli(Bun.argv.slice(3));
+    return;
+  }
   if (sub === "mcp") {
     const rest = Bun.argv.slice(3);
     const { mcpClientCli, mcpConfigCli } = await import("./mcp.ts");

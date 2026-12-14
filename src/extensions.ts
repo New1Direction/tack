@@ -14,12 +14,13 @@
  * - The protocol is one JSON request on stdin and one JSON reply on stdout. It has no way to change
  *   the sandbox, write the log or the transcript.
  */
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { configDir } from "./paths.ts";
 import { readSecrets, SECRET_NAME_RE } from "./secrets.ts";
-import { runProcess } from "./proc.ts";
+import { killGroup, runProcess } from "./proc.ts";
 import { cacheEnv, scratchDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
 import type { ToolDefinition } from "./types.ts";
 
@@ -32,6 +33,8 @@ interface Manifest {
   /** argv to run. Entries starting with "./" are files in the extension's folder. */
   command: string[];
   network: boolean;
+  /** Keep one sandboxed process alive across calls, speaking JSON lines over stdin/stdout. */
+  persistent?: boolean;
   /** Names of secrets (tack secret set NAME) given to this extension, and only to it, through its environment. */
   secrets: string[];
   tools: ExtensionTool[];
@@ -58,6 +61,7 @@ const MAX_FILES = 500;
 const MAX_BYTES = 20 * 1024 * 1024;
 const CALL_TIMEOUT_MS = 120_000;
 const MAX_REPLY_BYTES = 4 << 20;
+const MAX_STDERR_BYTES = 4096;
 
 export const extensionsDir = () => join(configDir(), "extensions");
 
@@ -75,6 +79,7 @@ export function parseManifest(raw: unknown): Manifest {
   const command = m.command;
   if (!Array.isArray(command) || !command.length || !command.every((c) => typeof c === "string" && c)) throw new Error("command must be a non-empty list of strings");
   if (m.network !== undefined && typeof m.network !== "boolean") throw new Error("network must be true or false");
+  if (m.persistent !== undefined && typeof m.persistent !== "boolean") throw new Error("persistent must be true or false");
   const secrets = parseSecretNames(m.secrets);
   const tools = (Array.isArray(m.tools) ? m.tools : []).map((t, i) => {
     const o = (t ?? {}) as Record<string, unknown>;
@@ -91,7 +96,7 @@ export function parseManifest(raw: unknown): Manifest {
     return { name: cn, description: str(o.description, `commands[${i}].description`) };
   });
   if (!tools.length && !commands.length) throw new Error("an extension needs at least one tool or command");
-  return { name, version: typeof m.version === "string" ? m.version : "0.0.0", command: command as string[], network: m.network === true, secrets, tools, commands };
+  return { name, version: typeof m.version === "string" ? m.version : "0.0.0", command: command as string[], network: m.network === true, persistent: m.persistent === true, secrets, tools, commands };
 }
 
 /** Validates a list of secret names from a manifest or the MCP config. */
@@ -199,10 +204,162 @@ export function installExtensions(dest: string, source = extensionsDir()): Exten
 
 export interface ExtensionReply { text: string; isError: boolean; meta: Record<string, unknown> }
 
-/** Runs extension calls, each in its own sandboxed process. */
+/** One long-lived sandboxed extension process speaking JSON lines over stdin/stdout. */
+class PersistentWorker {
+  private proc?: ChildProcess;
+  private chain: Promise<void> = Promise.resolve();
+  private nextId = 1;
+  private buf = "";
+  private stderr = "";
+  private active?: { id: number; finish: (reply: ExtensionReply) => void };
+
+  constructor(private readonly ext: Extension, private readonly spec: SandboxSpec) {}
+
+  private meta(extra: { exit_code?: number | null; timed_out?: boolean } = {}): Record<string, unknown> {
+    return {
+      extension: this.ext.name, version: this.ext.version, sandbox: this.spec.mode,
+      network: this.spec.network, exit_code: extra.exit_code ?? null, timed_out: extra.timed_out ?? false, persistent: true,
+    };
+  }
+
+  private killCurrent(reason: string, extra: { exit_code?: number | null; timed_out?: boolean } = {}): void {
+    const pid = this.proc?.pid;
+    this.proc = undefined;
+    this.buf = "";
+    const pending = this.active;
+    this.active = undefined;
+    try { pending?.finish({ text: reason, isError: true, meta: this.meta(extra) }); } catch { /* already settled */ }
+    if (pid) killGroup(pid);
+  }
+
+  private ensureProc(): Promise<void> {
+    if (this.proc) return Promise.resolve();
+    const argv = this.ext.command.map((a) => (a.startsWith("./") ? join(this.ext.dir, a.slice(2)) : a));
+    const env = isolatedEnv(this.spec, { ...readSecrets(this.ext.secrets), TACK_EXTENSION_DIR: this.ext.dir });
+    this.buf = "";
+    this.stderr = "";
+    return new Promise((resolve, reject) => {
+      const wrapped = wrapCommand(this.spec, argv);
+      const proc = spawn(wrapped[0]!, wrapped.slice(1), {
+        cwd: this.spec.workspace, env, stdio: ["pipe", "pipe", "pipe"], detached: true,
+      });
+      let settled = false;
+      this.proc = proc;
+      proc.stdout!.setEncoding("utf8").on("data", (chunk: string) => this.onData(chunk));
+      proc.stderr!.setEncoding("utf8").on("data", (chunk: string) => { this.stderr = (this.stderr + chunk).slice(-MAX_STDERR_BYTES); });
+      proc.stdin!.on("error", () => { /* reported via exit/waiter */ });
+      proc.on("error", (e) => {
+        if (!settled) {
+          settled = true;
+          this.proc = undefined;
+          reject(new Error(`extension ${this.ext.name} could not start: ${e.message}`));
+        } else {
+          this.killCurrent(`extension ${this.ext.name} failed: ${e.message}`);
+        }
+      });
+      proc.on("exit", (code, signal) => {
+        const detail = this.stderr.trim().slice(-2000);
+        const msg = `extension ${this.ext.name} exited (${signal ?? code})${detail ? `:\n${detail}` : ""}`;
+        if (!settled) {
+          settled = true;
+          this.proc = undefined;
+          reject(new Error(msg));
+        } else if (this.proc === proc) {
+          this.killCurrent(msg, { exit_code: code });
+        }
+      });
+      queueMicrotask(() => {
+        if (!settled && this.proc === proc) {
+          settled = true;
+          resolve();
+        }
+      });
+    });
+  }
+
+  private onData(chunk: string): void {
+    this.buf += chunk;
+    if (Buffer.byteLength(this.buf) > MAX_REPLY_BYTES) {
+      this.killCurrent(`extension ${this.ext.name} reply exceeded ${MAX_REPLY_BYTES} bytes`);
+      return;
+    }
+    let nl: number;
+    while ((nl = this.buf.indexOf("\n")) >= 0) {
+      const line = this.buf.slice(0, nl).trim();
+      this.buf = this.buf.slice(nl + 1);
+      if (!line || !this.active) continue;
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const raw = JSON.parse(line);
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+      } catch {
+        const detail = (this.stderr.trim() || line).slice(-2000);
+        this.killCurrent(`extension ${this.ext.name} gave invalid JSON reply${detail ? `:\n${detail}` : ""}`);
+        return;
+      }
+      if (!parsed) {
+        this.killCurrent(`extension ${this.ext.name} gave non-object reply`);
+        return;
+      }
+      if (parsed.id !== undefined && parsed.id !== this.active.id) continue;
+      if (typeof parsed.text !== "string") {
+        const detail = (this.stderr.trim() || line).slice(-2000);
+        this.killCurrent(`extension ${this.ext.name} gave no valid reply${detail ? `:\n${detail}` : ""}`);
+        return;
+      }
+      const pending = this.active;
+      this.active = undefined;
+      pending.finish({ text: parsed.text, isError: parsed.is_error === true, meta: this.meta() });
+    }
+  }
+
+  private async sendOnce(request: Record<string, unknown>): Promise<ExtensionReply> {
+    try {
+      await this.ensureProc();
+    } catch (e) {
+      return { text: e instanceof Error ? e.message : String(e), isError: true, meta: this.meta() };
+    }
+    const id = this.nextId++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.active?.id !== id) return;
+        this.killCurrent(`extension ${this.ext.name} timed out after ${CALL_TIMEOUT_MS / 1000}s`, { timed_out: true });
+      }, CALL_TIMEOUT_MS);
+      this.active = {
+        id,
+        finish: (reply) => {
+          clearTimeout(timer);
+          resolve(reply);
+        },
+      };
+      try {
+        this.proc!.stdin!.write(JSON.stringify({ id, ...request }) + "\n");
+      } catch (e) {
+        this.killCurrent(`extension ${this.ext.name} stdin write failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    });
+  }
+
+  call(request: Record<string, unknown>): Promise<ExtensionReply> {
+    const run = this.chain.then(() => this.sendOnce(request));
+    this.chain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  stop(): void {
+    const proc = this.proc;
+    try { proc?.stdin?.end(); } catch { /* ignore */ }
+    this.killCurrent(`extension ${this.ext.name} stopped`);
+  }
+}
+
+/** Runs extension calls, each in its own sandboxed process (or a persistent sandboxed worker when configured). */
 export class ExtensionHost {
   private readonly byTool = new Map<string, Extension>();
   private readonly byCommand = new Map<string, Extension>();
+  private readonly workers = new Map<string, PersistentWorker>();
+  private exitHooked = false;
+  private readonly onExit = () => this.stop();
 
   constructor(readonly extensions: Extension[], private readonly sandbox: SandboxSpec) {
     for (const e of extensions) {
@@ -234,14 +391,35 @@ export class ExtensionHost {
     return this.call(this.byCommand.get(name)!, { kind: "command", name, args });
   }
 
+  stop(): void {
+    if (this.exitHooked) {
+      process.off("exit", this.onExit);
+      this.exitHooked = false;
+    }
+    for (const w of this.workers.values()) w.stop();
+    this.workers.clear();
+  }
+
   private async call(e: Extension, request: Record<string, unknown>): Promise<ExtensionReply> {
     const spec = this.specFor(e);
+    if (e.persistent) {
+      let worker = this.workers.get(e.name);
+      if (!worker) {
+        worker = new PersistentWorker(e, spec);
+        this.workers.set(e.name, worker);
+        if (!this.exitHooked) {
+          process.once("exit", this.onExit);
+          this.exitHooked = true;
+        }
+      }
+      return worker.call(request);
+    }
     const argv = e.command.map((a) => (a.startsWith("./") ? join(e.dir, a.slice(2)) : a));
     const env = isolatedEnv(spec, { ...readSecrets(e.secrets), TACK_EXTENSION_DIR: e.dir });
     const r = await runProcess(wrapCommand(spec, argv), {
       cwd: spec.workspace, env, input: JSON.stringify(request), timeoutMs: CALL_TIMEOUT_MS, maxCaptureBytes: MAX_REPLY_BYTES,
     });
-    const meta = { extension: e.name, version: e.version, sandbox: spec.mode, network: spec.network, exit_code: r.exitCode, timed_out: r.timedOut };
+    const meta = { extension: e.name, version: e.version, sandbox: spec.mode, network: spec.network, exit_code: r.exitCode, timed_out: r.timedOut, persistent: false };
     if (r.spawnError) return { text: `extension ${e.name} could not start: ${r.spawnError}`, isError: true, meta };
     if (r.timedOut) return { text: `extension ${e.name} timed out after ${CALL_TIMEOUT_MS / 1000}s`, isError: true, meta };
     let reply: Record<string, unknown> | null = null;
