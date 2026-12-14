@@ -16,14 +16,15 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
-import { isolatedEnv, isolatedSpec, parseSecretNames } from "./extensions.ts";
+import { isolatedEnv, isolatedSpec, parseSecretNames, startScopedProxy } from "./extensions.ts";
 import type { ExecutionLog } from "./log.ts";
+import { parseHostRule, type NetEvent, type NetProxy } from "./net-proxy.ts";
 import { canonical, configDir } from "./paths.ts";
 import { headerSecretNames, mergeHeaders, parseHeaders, resolveHeaders } from "./providers/custom.ts";
 import { readSse } from "./providers/http.ts";
 import { readRegularFile } from "./transcript-file.ts";
 import { killGroup } from "./proc.ts";
-import { requestsDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
+import { requestsDir, wrapCommand, type SandboxProxy, type SandboxSpec } from "./sandbox.ts";
 import { readSecrets } from "./secrets.ts";
 import type { EscapeDecision, EscapeRequest } from "./tools.ts";
 
@@ -36,11 +37,14 @@ export interface McpServerConfig {
   headers?: Record<string, string>;
   description: string;
   network: boolean;
+  allowedHosts?: string[];
   policy: McpPolicy;
+  toolPolicies?: Record<string, McpPolicy>;
   secrets: string[];
 }
 
 const SERVER_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
+const TOOL_PATTERN_RE = /^[a-zA-Z0-9_.*:-]{1,80}$/;
 const RESERVED_NAMES = new Set(["add", "list", "remove"]);
 const MCP_BLOCKED_HEADERS = new Set(["content-type", "accept", "mcp-session-id", "mcp-protocol-version", "content-length", "host"]);
 const PROTOCOL_VERSION = "2025-06-18";
@@ -57,6 +61,43 @@ const MAX_STDERR = 4096;
 export const mcpConfigPath = (): string => join(configDir(), "mcp.json");
 const mcpRequests = (logDir: string) => join(requestsDir(logDir), "mcp");
 
+const POLICY_RANK: Record<McpPolicy, number> = { deny: 3, ask: 2, allow: 1 };
+
+export function matchToolPattern(pattern: string, tool: string): boolean {
+  if (pattern === tool) return true;
+  if (!pattern.includes("*")) return false;
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
+  return new RegExp(`^${escaped}$`).test(tool);
+}
+
+/** Resolves effective policy for one tool call: exact match -> most specific wildcard (ties -> strictest) -> server default. */
+export function resolveToolPolicy(config: McpServerConfig, tool: string): McpPolicy {
+  const map = config.toolPolicies;
+  if (!map) return config.policy;
+  if (Object.hasOwn(map, tool)) return map[tool]!;
+  let best: { literal: number; policy: McpPolicy } | undefined;
+  for (const [pat, pol] of Object.entries(map)) {
+    if (!pat.includes("*") || !matchToolPattern(pat, tool)) continue;
+    const literal = pat.replaceAll("*", "").length;
+    if (!best || literal > best.literal || (literal === best.literal && POLICY_RANK[pol] > POLICY_RANK[best.policy])) {
+      best = { literal, policy: pol };
+    }
+  }
+  return best?.policy ?? config.policy;
+}
+
+function parseToolPolicies(raw: unknown, server: string): Record<string, McpPolicy> {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${server}: toolPolicies must be an object mapping tool patterns to allow, ask, or deny`);
+  const out: Record<string, McpPolicy> = {};
+  for (const [pat, pol] of Object.entries(raw as Record<string, unknown>)) {
+    if (!TOOL_PATTERN_RE.test(pat)) throw new Error(`${server}: invalid tool pattern "${pat}"`);
+    if (typeof pol !== "string" || !POLICIES.includes(pol as McpPolicy)) throw new Error(`${server}: tool policy for ${pat} must be allow, ask or deny`);
+    out[pat] = pol as McpPolicy;
+  }
+  return out;
+}
+
 /** Validates one server entry from mcp.json. */
 export function parseServer(name: string, raw: unknown): McpServerConfig {
   if (!SERVER_NAME_RE.test(name) || RESERVED_NAMES.has(name)) throw new Error(`server name ${name} must be lowercase letters, digits and dashes, and not add, list or remove`);
@@ -66,11 +107,21 @@ export function parseServer(name: string, raw: unknown): McpServerConfig {
   if (o.network !== undefined && typeof o.network !== "boolean") throw new Error(`${name}: network must be true or false`);
   const description = typeof o.description === "string" ? o.description.slice(0, 160) : "";
   const explicitSecrets = parseSecretNames(o.secrets);
+  const toolPolicies = parseToolPolicies(o.toolPolicies, name);
+
+  let allowedHosts: string[] = [];
+  if (o.allowedHosts !== undefined) {
+    if (!Array.isArray(o.allowedHosts) || !o.allowedHosts.every((h) => typeof h === "string")) {
+      throw new Error(`${name}: allowedHosts must be a list of host rules`);
+    }
+    allowedHosts = o.allowedHosts.map((h) => { parseHostRule(h); return h; });
+  }
 
   if (o.command !== undefined && o.url !== undefined) {
     throw new Error(`${name}: specify command or url, not both`);
   }
   if (o.url !== undefined) {
+    if (allowedHosts.length) throw new Error(`${name}: --allow-host applies only to local stdio servers, not remote --url servers`);
     if (typeof o.url !== "string" || !o.url.trim()) throw new Error(`${name}: url must be a non-empty http(s) URL`);
     let parsed: URL;
     try { parsed = new URL(o.url.trim()); } catch { throw new Error(`${name}: invalid url "${o.url}"`); }
@@ -93,17 +144,21 @@ export function parseServer(name: string, raw: unknown): McpServerConfig {
       description,
       network: true,
       policy,
+      ...(Object.keys(toolPolicies).length ? { toolPolicies } : {}),
       secrets,
     };
   }
 
   if (o.headers !== undefined) throw new Error(`${name}: headers require --url`);
+  if (o.network === true && allowedHosts.length > 0) throw new Error(`${name}: use --network or --allow-host, not both`);
   if (!Array.isArray(o.command) || !o.command.length || !o.command.every((c) => typeof c === "string" && c)) throw new Error(`${name}: command must be a non-empty list of strings`);
   return {
     command: o.command as string[],
     description,
     network: o.network === true,
+    ...(allowedHosts.length ? { allowedHosts } : {}),
     policy,
+    ...(Object.keys(toolPolicies).length ? { toolPolicies } : {}),
     secrets: explicitSecrets,
   };
 }
@@ -121,8 +176,8 @@ function saveMcpConfig(servers: Record<string, McpServerConfig>): void {
 }
 
 const MCP_USAGE = `usage:
-  tack mcp add <name> [--policy allow|ask|deny] [--network] [--secret NAME]... [--description TEXT] -- <command> [args...]
-  tack mcp add <name> --url <https://...> [--policy allow|ask|deny] [--secret NAME]... [--header "Name: Value"]... [--description TEXT]
+  tack mcp add <name> [--policy allow|ask|deny] [--allow-tool PAT]... [--ask-tool PAT]... [--deny-tool PAT]... [--network | --allow-host HOST...] [--secret NAME]... [--description TEXT] -- <command> [args...]
+  tack mcp add <name> --url <https://...> [--policy allow|ask|deny] [--allow-tool PAT]... [--ask-tool PAT]... [--deny-tool PAT]... [--secret NAME]... [--header "Name: Value"]... [--description TEXT]
   tack mcp list
   tack mcp remove <name>
 `;
@@ -136,7 +191,11 @@ export function mcpConfigCli(args: string[]): number {
       const target = s.url
         ? `${s.url}${s.headers && Object.keys(s.headers).length ? `  headers=${Object.keys(s.headers).join(",")}` : ""}`
         : s.command!.join(" ");
-      return `${n}  policy=${s.policy}  network=${s.network ? "on" : "off"}${s.secrets.length ? `  secrets=${s.secrets.join(",")}` : ""}\n  ${target}${s.description ? `\n  ${s.description}` : ""}\n`;
+      const net = s.allowedHosts?.length ? `allow-host(${s.allowedHosts.join(",")})` : s.network ? "on" : "off";
+      const tools = s.toolPolicies && Object.keys(s.toolPolicies).length
+        ? `  tools=${Object.entries(s.toolPolicies).map(([k, v]) => `${k}:${v}`).join(",")}`
+        : "";
+      return `${n}  policy=${s.policy}  network=${net}${tools}${s.secrets.length ? `  secrets=${s.secrets.join(",")}` : ""}\n  ${target}${s.description ? `\n  ${s.description}` : ""}\n`;
     });
     process.stdout.write(lines.join("") || "no MCP servers (tack mcp add <name> -- <command>)\n");
     return 0;
@@ -152,12 +211,16 @@ export function mcpConfigCli(args: string[]): number {
     const dash = args.indexOf("--");
     if (dash === args.length - 1) throw new Error("give the server's command after --");
     const opts = dash >= 0 ? args.slice(2, dash) : args.slice(2);
-    const entry: Record<string, unknown> = { secrets: [] as string[], headers: [] as string[] };
+    const entry: Record<string, unknown> = { secrets: [] as string[], headers: [] as string[], allowedHosts: [] as string[], toolPolicies: {} as Record<string, McpPolicy> };
     for (let i = 0; i < opts.length; i++) {
       const o = opts[i];
       if (o === "--network") entry.network = true;
       else if (o === "--policy") entry.policy = opts[++i];
       else if (o === "--secret") (entry.secrets as string[]).push(opts[++i] ?? "");
+      else if (o === "--allow-host") (entry.allowedHosts as string[]).push(opts[++i] ?? "");
+      else if (o === "--allow-tool") (entry.toolPolicies as Record<string, McpPolicy>)[opts[++i] ?? ""] = "allow";
+      else if (o === "--ask-tool") (entry.toolPolicies as Record<string, McpPolicy>)[opts[++i] ?? ""] = "ask";
+      else if (o === "--deny-tool") (entry.toolPolicies as Record<string, McpPolicy>)[opts[++i] ?? ""] = "deny";
       else if (o === "--url") entry.url = opts[++i] ?? "";
       else if (o === "--header") (entry.headers as string[]).push(opts[++i] ?? "");
       else if (o === "--description") entry.description = opts[++i];
@@ -170,9 +233,11 @@ export function mcpConfigCli(args: string[]): number {
       throw new Error("give --url <url> or the server's command after --");
     }
     if (!(entry.headers as string[]).length) delete entry.headers;
+    if (!(entry.allowedHosts as string[]).length) delete entry.allowedHosts;
+    if (!Object.keys(entry.toolPolicies as Record<string, McpPolicy>).length) delete entry.toolPolicies;
     const server = parseServer(name, entry);
     saveMcpConfig({ ...servers, [name]: server });
-    process.stdout.write(`added ${name} (policy ${server.policy}, network ${server.network ? "on" : "off"})\n`);
+    process.stdout.write(`added ${name} (policy ${server.policy}, network ${server.allowedHosts?.length ? `allow-host:${server.allowedHosts.join(",")}` : server.network ? "on" : "off"})\n`);
     const missing = server.secrets.filter((s) => { try { readSecrets([s]); return false; } catch { return true; } });
     if (missing.length) process.stdout.write(`set its secrets before use: ${missing.map((s) => `tack secret set ${s}`).join("; ")}\n`);
     return 0;
@@ -213,6 +278,7 @@ function formatMcpToolResult(r: {
 /** One running MCP server: a long-lived stdio process in its own sandbox, speaking JSON-RPC lines. */
 class McpServer implements McpTransport {
   private proc?: ChildProcess;
+  private proxy?: NetProxy;
   private starting?: Promise<void>;
   private nextId = 1;
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: Timer }>();
@@ -220,7 +286,12 @@ class McpServer implements McpTransport {
   private stderr = "";
   private tools?: McpTool[];
 
-  constructor(readonly name: string, readonly config: McpServerConfig, private readonly run: SandboxSpec) {}
+  constructor(
+    readonly name: string,
+    readonly config: McpServerConfig,
+    private readonly run: SandboxSpec,
+    private readonly onNetwork?: (e: NetEvent) => void,
+  ) {}
 
   get started(): boolean { return !!this.proc; }
 
@@ -230,7 +301,13 @@ class McpServer implements McpTransport {
   }
 
   private async spawnAndInit(): Promise<void> {
-    const spec = isolatedSpec(this.run, this.config.network);
+    let proxySpec: SandboxProxy | undefined;
+    if (this.config.allowedHosts?.length) {
+      const started = await startScopedProxy(this.config.allowedHosts, this.run.kind, (e) => this.onNetwork?.(e));
+      this.proxy = started.proxy;
+      proxySpec = started.spec;
+    }
+    const spec = isolatedSpec(this.run, this.config.network, proxySpec);
     const argv = wrapCommand(spec, this.config.command!);
     const proc = spawn(argv[0]!, argv.slice(1), {
       cwd: spec.workspace, env: isolatedEnv(spec, readSecrets(this.config.secrets)), stdio: ["pipe", "pipe", "pipe"], detached: true,
@@ -289,6 +366,8 @@ class McpServer implements McpTransport {
     for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(e); }
     this.pending.clear();
     this.proc = undefined;
+    this.proxy?.stop();
+    this.proxy = undefined;
     this.starting = undefined;
     this.tools = undefined;
   }
@@ -483,7 +562,9 @@ export class McpBroker {
     private readonly approve?: (request: EscapeRequest) => Promise<EscapeDecision>,
   ) {
     for (const [name, config] of Object.entries(configs)) {
-      this.servers.set(name, config.url ? new RemoteMcpServer(name, config) : new McpServer(name, config, run));
+      this.servers.set(name, config.url
+        ? new RemoteMcpServer(name, config)
+        : new McpServer(name, config, run, (e) => this.log.append({ event: "network", source: "mcp", server: name, ...e })));
     }
     this.dir = mcpRequests(canonical(log.dir));
   }
@@ -588,22 +669,32 @@ export class McpBroker {
     }
     const server = req.server ? this.servers.get(req.server) : undefined;
     if (!server) return finish(`no MCP server named ${req.server ?? ""}. Servers: ${this.names.join(", ") || "none"}`, true);
-    const policy = server.config.policy;
-    if (policy === "deny") return finish(`MCP server ${server.name} is set to deny; its tools can't be used in this run`, true, { decision: "denied", decided_by: "policy" });
+    const defaultPolicy = server.config.policy;
+    const hasAllowOrAskOverride = Object.values(server.config.toolPolicies ?? {}).some((p) => p === "allow" || p === "ask");
     try {
       if (req.op === "tools") {
+        if (defaultPolicy === "deny" && !hasAllowOrAskOverride) {
+          return finish(`MCP server ${server.name} is set to deny; its tools can't be used in this run`, true, { decision: "denied", decided_by: "policy" });
+        }
         const tools = await server.listTools();
         return finish(tools.map((t) => `${t.name}: ${t.description ?? ""}\n  arguments: ${JSON.stringify(t.inputSchema ?? {})}`).join("\n") || "this server has no tools", false);
       }
       if (req.op !== "call" || !req.tool) return finish("unknown request", true);
+      const policy = resolveToolPolicy(server.config, req.tool);
+      if (policy === "deny") {
+        const msg = defaultPolicy === "deny" && !hasAllowOrAskOverride
+          ? `MCP server ${server.name} is set to deny; its tools can't be used in this run`
+          : `MCP tool ${server.name}.${req.tool} is set to deny; it can't be used in this run`;
+        return finish(msg, true, { decision: "denied", decided_by: "policy" });
+      }
       const args = req.arguments ?? {};
       if (policy === "ask") {
         const decision = this.approve
-          ? await this.approve({ command: `MCP ${server.name} ${req.tool} ${JSON.stringify(args)}`, reason: `MCP server ${server.name} asks before each call`, cwd: "", kind: "mcp" })
+          ? await this.approve({ command: `MCP ${server.name} ${req.tool} ${JSON.stringify(args)}`, reason: `MCP server ${server.name} asks before calling ${req.tool}`, cwd: "", kind: "mcp" })
           : { approved: false, by: "unattended" as const };
         if (!decision.approved) {
           return finish(decision.by === "unattended"
-            ? `denied: MCP server ${server.name} needs approval for each call, and this run is unattended`
+            ? `denied: MCP server ${server.name} (${req.tool}) needs approval for each call, and this run is unattended`
             : `denied by the person: ${server.name} ${req.tool} was not called`, true, { decision: "denied", decided_by: decision.by });
         }
         entry.decision = "approved";
@@ -622,7 +713,13 @@ export class McpBroker {
 export function mcpSection(configs: Record<string, McpServerConfig>): string {
   const names = Object.keys(configs);
   if (!names.length) return "";
-  const lines = names.map((n) => `- ${n}: ${configs[n]!.description || "(no description)"}${configs[n]!.policy === "ask" ? " (the person approves each call)" : ""}`);
+  const lines = names.map((n) => {
+    const c = configs[n]!;
+    const overrides = c.toolPolicies && Object.keys(c.toolPolicies).length
+      ? ` (tool policies: ${Object.entries(c.toolPolicies).map(([k, v]) => `${k}=${v}`).join(", ")})`
+      : "";
+    return `- ${n}: ${c.description || "(no description)"}${c.policy === "ask" ? " (the person approves each call)" : ""}${overrides}`;
+  });
   return `\n\nMCP servers. Use their tools from bash: \`tack mcp ${"<server>"}\` lists a server's tools and arguments; \`tack mcp <server> <tool> --json '<arguments>'\` calls one (or give the JSON on stdin). Calls go through Tack and are logged.\n${lines.join("\n")}`;
 }
 

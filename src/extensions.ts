@@ -18,11 +18,26 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { NetProxy, parseHostRule, type NetEvent } from "./net-proxy.ts";
 import { configDir } from "./paths.ts";
 import { readSecrets, SECRET_NAME_RE } from "./secrets.ts";
 import { killGroup, runProcess } from "./proc.ts";
-import { cacheEnv, scratchDir, wrapCommand, type SandboxSpec } from "./sandbox.ts";
+import { cacheEnv, proxyEnv, scratchDir, wrapCommand, type SandboxProxy, type SandboxSpec } from "./sandbox.ts";
 import type { ToolDefinition } from "./types.ts";
+
+/** Starts a per-process proxy for `allowed_hosts` (extensions or local MCP servers) and tears it down cleanly. */
+export async function startScopedProxy(
+  hosts: readonly string[],
+  kind: SandboxSpec["kind"],
+  onEvent: (e: NetEvent) => void,
+): Promise<{ proxy: NetProxy; spec: SandboxProxy }> {
+  const rules = hosts.map(parseHostRule);
+  const proxy = new NetProxy(rules, onEvent);
+  const endpoint = await proxy.start(kind === "bwrap");
+  const bridge = [process.execPath, ...(import.meta.dir.startsWith("/$bunfs/") ? [] : [join(import.meta.dir, "index.ts")]), "net-bridge"];
+  const spec: SandboxProxy = { ...endpoint, hosts: [...hosts], ...(endpoint.socket ? { bridge } : {}) };
+  return { proxy, spec };
+}
 
 export interface ExtensionTool { name: string; description: string; input_schema: Record<string, unknown> }
 export interface ExtensionCommand { name: string; description: string }
@@ -33,6 +48,8 @@ interface Manifest {
   /** argv to run. Entries starting with "./" are files in the extension's folder. */
   command: string[];
   network: boolean;
+  /** Allow-listed outbound hosts enforced through NetProxy (mutually exclusive with network: true). */
+  allowed_hosts?: string[];
   /** Keep one sandboxed process alive across calls, speaking JSON lines over stdin/stdout. */
   persistent?: boolean;
   /** Names of secrets (tack secret set NAME) given to this extension, and only to it, through its environment. */
@@ -53,7 +70,7 @@ export interface ExtensionsResult {
 }
 
 /** Names the model or the person already use; an extension can't take them. */
-const RESERVED_TOOLS = new Set(["read", "edit", "search", "bash", "bash_outside_sandbox", "cut"]);
+const RESERVED_TOOLS = new Set(["read", "edit", "search", "bash", "bash_outside_sandbox", "cut", "subrun"]);
 const RESERVED_COMMANDS = new Set(["sandbox", "exit", "quit", "help", "model", "provider", "login", "cd", "clear", "compact", "effort", "reasoning"]);
 const NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
 const TOOL_RE = /^[a-z][a-z0-9_]{0,47}$/;
@@ -80,6 +97,16 @@ export function parseManifest(raw: unknown): Manifest {
   if (!Array.isArray(command) || !command.length || !command.every((c) => typeof c === "string" && c)) throw new Error("command must be a non-empty list of strings");
   if (m.network !== undefined && typeof m.network !== "boolean") throw new Error("network must be true or false");
   if (m.persistent !== undefined && typeof m.persistent !== "boolean") throw new Error("persistent must be true or false");
+  let allowedHosts: string[] = [];
+  if (m.allowed_hosts !== undefined) {
+    if (!Array.isArray(m.allowed_hosts) || !m.allowed_hosts.every((h) => typeof h === "string")) {
+      throw new Error("allowed_hosts must be a list of host rules");
+    }
+    allowedHosts = m.allowed_hosts.map((h) => { parseHostRule(h); return h; });
+  }
+  if (m.network === true && allowedHosts.length > 0) {
+    throw new Error("use network: true or allowed_hosts, not both");
+  }
   const secrets = parseSecretNames(m.secrets);
   const tools = (Array.isArray(m.tools) ? m.tools : []).map((t, i) => {
     const o = (t ?? {}) as Record<string, unknown>;
@@ -96,7 +123,17 @@ export function parseManifest(raw: unknown): Manifest {
     return { name: cn, description: str(o.description, `commands[${i}].description`) };
   });
   if (!tools.length && !commands.length) throw new Error("an extension needs at least one tool or command");
-  return { name, version: typeof m.version === "string" ? m.version : "0.0.0", command: command as string[], network: m.network === true, persistent: m.persistent === true, secrets, tools, commands };
+  return {
+    name,
+    version: typeof m.version === "string" ? m.version : "0.0.0",
+    command: command as string[],
+    network: m.network === true,
+    ...(allowedHosts.length ? { allowed_hosts: allowedHosts } : {}),
+    persistent: m.persistent === true,
+    secrets,
+    tools,
+    commands,
+  };
 }
 
 /** Validates a list of secret names from a manifest or the MCP config. */
@@ -113,14 +150,15 @@ export function parseSecretNames(v: unknown): string[] {
  * --sandbox none, with its own network setting. Logs and receipts are read-only or hidden and the
  * config directory (secrets, receipts, keys) is hidden, as for the model's commands.
  */
-export function isolatedSpec(run: SandboxSpec, network: boolean): SandboxSpec {
-  return { ...run, mode: run.mode === "none" ? "workspace" : run.mode, network, proxy: undefined };
+export function isolatedSpec(run: SandboxSpec, network: boolean, proxy?: SandboxProxy): SandboxSpec {
+  return { ...run, mode: run.mode === "none" ? "workspace" : run.mode, network: proxy ? false : network, proxy };
 }
 
 /** A clean environment: no API keys, no Tack variables, nothing from the person's shell but PATH, HOME and locale; plus its own secrets. */
 export function isolatedEnv(spec: SandboxSpec, extra: Record<string, string>): NodeJS.ProcessEnv {
   return {
     ...cacheEnv(spec),
+    ...(spec.proxy ? proxyEnv(spec.proxy) : {}),
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME, LANG: process.env.LANG ?? "C.UTF-8",
     TMPDIR: scratchDir(spec), TACK_WORKSPACE: spec.workspace, ...extra,
   };
@@ -358,10 +396,15 @@ export class ExtensionHost {
   private readonly byTool = new Map<string, Extension>();
   private readonly byCommand = new Map<string, Extension>();
   private readonly workers = new Map<string, PersistentWorker>();
+  private readonly proxies = new Map<string, { proxy: NetProxy; spec: SandboxProxy }>();
   private exitHooked = false;
   private readonly onExit = () => this.stop();
 
-  constructor(readonly extensions: Extension[], private readonly sandbox: SandboxSpec) {
+  constructor(
+    readonly extensions: Extension[],
+    private readonly sandbox: SandboxSpec,
+    private readonly onNetwork?: (extension: string, e: NetEvent) => void,
+  ) {
     for (const e of extensions) {
       for (const t of e.tools) this.byTool.set(t.name, e);
       for (const c of e.commands) this.byCommand.set(c.name, e);
@@ -380,7 +423,15 @@ export class ExtensionHost {
 
   /** The sandbox an extension always runs in. */
   specFor(e: Extension): SandboxSpec {
-    return isolatedSpec(this.sandbox, e.network);
+    return isolatedSpec(this.sandbox, e.network, this.proxies.get(e.name)?.spec);
+  }
+
+  private async ensureSpec(e: Extension): Promise<SandboxSpec> {
+    if (e.allowed_hosts?.length && !this.proxies.has(e.name)) {
+      const started = await startScopedProxy(e.allowed_hosts, this.sandbox.kind, (ev) => this.onNetwork?.(e.name, ev));
+      this.proxies.set(e.name, started);
+    }
+    return this.specFor(e);
   }
 
   callTool(name: string, args: Record<string, unknown>): Promise<ExtensionReply> {
@@ -398,10 +449,12 @@ export class ExtensionHost {
     }
     for (const w of this.workers.values()) w.stop();
     this.workers.clear();
+    for (const p of this.proxies.values()) p.proxy.stop();
+    this.proxies.clear();
   }
 
   private async call(e: Extension, request: Record<string, unknown>): Promise<ExtensionReply> {
-    const spec = this.specFor(e);
+    const spec = await this.ensureSpec(e);
     if (e.persistent) {
       let worker = this.workers.get(e.name);
       if (!worker) {

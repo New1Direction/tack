@@ -1,7 +1,42 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { canonical, hiddenPaths, homePaths, within } from "./paths.ts";
 import type { SandboxSpec } from "./sandbox.ts";
+
+const SECRET_FILE_RE = /^(?:\.env(?:\..+)?|id_rsa|id_ed25519|.*\.(?:pem|key))$/i;
+const SAFE_DOTENV_RE = /^\.env\.(?:example|sample|template|dist)$/i;
+
+/** In-workspace paths hidden from reads and writes (even under --sandbox none). */
+export function denyReads(workspace: string, paths: readonly string[], hideDotenv = false): string[] {
+  const ws = canonical(workspace);
+  const out = new Set<string>();
+  for (const raw of paths) {
+    if (!raw.trim()) throw new Error("--deny-read needs a workspace path");
+    const target = resolve(ws, raw);
+    const p = canonical(target);
+    if (!within(ws, target) || !within(ws, p)) {
+      throw new Error(`--deny-read must be inside the workspace: ${raw}`);
+    }
+    if (p === ws) throw new Error("--deny-read cannot hide the entire workspace");
+    if (within(join(ws, ".harness"), p)) throw new Error(`--deny-read cannot target .harness: ${raw}`);
+    out.add(p);
+  }
+  if (hideDotenv && existsSync(ws)) {
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === ".git" || entry.name === ".harness" || entry.name === "node_modules") continue;
+        const p = join(dir, entry.name);
+        if (entry.isSymbolicLink() || lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+        if (entry.isDirectory()) walk(p);
+        else if (entry.isFile() && SECRET_FILE_RE.test(entry.name) && !SAFE_DOTENV_RE.test(entry.name)) {
+          out.add(canonical(p));
+        }
+      }
+    };
+    walk(ws);
+  }
+  return [...out].sort();
+}
 
 /** Grants are directories, not glob patterns. Resolve relative to -w, not the launcher's cwd. */
 export function readGrants(workspace: string, paths: readonly string[]): string[] {

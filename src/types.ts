@@ -4,7 +4,7 @@ export type BuiltinProvider = (typeof BUILTIN_PROVIDERS)[number];
 /** A built-in provider, a catalog provider (see providers/catalog.ts) or "openai-compatible". */
 export type ProviderName = string;
 
-export type ToolName = "read" | "edit" | "search" | "bash" | "bash_outside_sandbox" | "cut";
+export type ToolName = "read" | "edit" | "search" | "bash" | "bash_outside_sandbox" | "cut" | "subrun";
 
 export interface ToolDefinition {
   name: ToolName;
