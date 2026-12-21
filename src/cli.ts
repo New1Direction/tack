@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { demo } from "./anim/demo.ts";
 import { savedChatModel } from "./chat-providers.ts";
@@ -39,7 +39,18 @@ function exitWithOutcome(exitCode: number): never {
     const line = JSON.stringify({ status: statusFor(String(result.reason)), ...result, exit_code: exitCode }) + "\n";
     // An immediate exit can discard a pending pipe write. Emit just one result even if interrupted.
     writingOutcome = true;
-    process.stdout.write(line, (error) => process.exit(error ? 1 : exitCode));
+    process.stdout.write(line, (error) => {
+      if (!error) process.exit(exitCode);
+      // The run is over and its result is only here, so write to the descriptor itself before giving up. The
+      // leading newline ends whatever part of the first write got through; readers take the last line.
+      try {
+        writeSync(1, `\n${line}`);
+      } catch (e) {
+        err(`[harness] could not write the result: ${error.message}; ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      }
+      process.exit(exitCode);
+    });
   }
   return undefined as never;
 }

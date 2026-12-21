@@ -53,6 +53,44 @@ test("--json waits for a pending stdout write on both success and failure", () =
   expect(bad.outcome()).toMatchObject({ reason: "fatal", exit_code: 1 });
 });
 
+test("--json still prints the outcome when the stdout stream reports a write error", () => {
+  const broken = join(root, "broken.mjs");
+  writeFileSync(broken, `
+    import "./mock.mjs";
+    process.stdout.write = (chunk, done) => {
+      setImmediate(() => done(Object.assign(new Error("resource temporarily unavailable"), { code: "EAGAIN" })));
+      return false;
+    };
+  `);
+  const ok = cli(tmpWorkspace(), ["answer"], [end], "", broken);
+  expect(ok.outcome()).toMatchObject({ reason: "completed", result: "done", exit_code: 0 });
+  expect(ok.code).toBe(0);
+});
+
+test("--json says why when nothing is left to read the outcome", () => {
+  // A real pipe whose reader has gone: the run waits for the marker the reader leaves on its way out.
+  const dir = tmpWorkspace(), gone = join(dir, "gone"), late = join(root, "late.mjs");
+  writeFileSync(late, `
+    import "./mock.mjs";
+    import { existsSync } from "node:fs";
+    const reply = globalThis.fetch;
+    globalThis.fetch = async (...args) => {
+      while (!existsSync(${JSON.stringify(gone)})) await Bun.sleep(5);
+      await Bun.sleep(50);
+      return reply(...args);
+    };
+  `);
+  const p = Bun.spawnSync(["bash", "-c", `set -o pipefail; "$@" | { exec 0<&-; : > '${gone}'; }`, "bash",
+    process.execPath, "--preload", late, CLI, "--json", "--no-mcp", "--no-extensions", "--no-skills",
+    "--sandbox", "none", "--network", "--price", "2,10", "answer"], {
+    cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    env: { PATH: process.env.PATH, HOME: root, TACK_CONFIG_DIR: join(root, "config"),
+      ANTHROPIC_API_KEY: "test", ANTHROPIC_BASE_URL: "https://example.invalid", REPLIES: JSON.stringify([end]) },
+  });
+  expect(p.stderr.toString()).toContain("could not write the result");
+  expect(p.exitCode).toBe(1);
+}, 20_000);
+
 test("recovery with a different cwd always edits the workspace the journal named", () => {
   for (const flag of ["implicit", "relative", "absolute"]) {
     const base = tmpWorkspace(), a = join(base, "A"), b = join(base, "B");
